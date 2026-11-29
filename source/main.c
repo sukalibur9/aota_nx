@@ -3586,9 +3586,27 @@ int main(int argc, char *argv[]) {
   }
 
 
-  /* Build #360: SystemInfo's CPU topology is forced to the real homebrew shape
-   * (3 cores 0-2, all "big", mask 0x7), instead of trusting Unity's own
+  /* Build #360/#361: SystemInfo's CPU topology is forced to the real homebrew
+   * shape (3 cores 0-2, all "big", mask 0x7), instead of trusting Unity's own
    * classification of our synthetic /proc + /sys nodes.
+   *
+   * #360 was WRONG and its log test proves the real struct layout: it stored
+   * x0 = 3 | 7<<32 and x1 = 0, and Unity then printed
+   *     Unity: SystemInfo CPU = ARM64, Cores = 10, Memory = 512mb
+   *     Unity: SystemInfo ARM big.LITTLE configuration: 3 big (mask: 0x0), 7 little (mask: 0x0)
+   * i.e. low dword of x0 = bigCount, high dword of x0 = littleCount
+   * (Cores = +0x123f900 = bigCount + littleCount = 10), and x1 = bigMask |
+   * littleMask<<32 (both 0 here). With 10 worker threads whose affinity mask was
+   * 0x0, asset loading went racing: 366x "referenced script ... is missing",
+   * 358x "different serialization layout", 19x "Internal-ErrorShader.shader
+   * could not be loaded", then a load of [x8 + w2*8] with w2 = -1 in
+   * libunity+0xc43dd8 (virtual-method table lookup, x0 object's first field was
+   * 0xffffffff80000000) -> data abort esr=0x92000004 far=0xfffffffffffffff8.
+   * So #361 writes x0 = 3 (big) / 0 (little) and x1 = 0x7 (bigMask) / 0
+   * (littleMask), which is exactly what test #352 and #358 printed when the
+   * gatherer happened to classify correctly:
+   *     Cores = 3, Memory = 512mb
+   *     3 big (mask: 0x7), 0 little (mask: 0x0)
    *
    * Why #358 was not enough: #358 replaced the big.LITTLE *filter* word load at
    * +0x123f108 with `mov w9, #-1`, and test #359 had that patch applied
@@ -3605,7 +3623,8 @@ int main(int argc, char *argv[]) {
    *   +0x123f900  pthread_once(+0x17dca40, init +0x123f718) then
    *               w0 = [0x17dc988] + [0x17dc990]      <- bigCount + littleCount
    *   +0x123f718  init: bl +0x123ef18 (gatherer), stp x0,x1,[0x17dc988]
-   *               x0 = bigCount | bigMask<<32, x1 = littleCount | littleMask<<32
+   *               x0 = bigCount | littleCount<<32, x1 = bigMask | littleMask<<32
+   *               (layout confirmed by the #360 log test, see above)
    *   +0x123ef18  gatherer ends by classifying (bl +0x123e8fc) and returning
    *               that pair through the #358 filter block at +0x123f104.
    * The gatherer's inputs are provably identical in the healthy and the broken
@@ -3622,11 +3641,11 @@ int main(int argc, char *argv[]) {
    *
    * Fix: short-circuit the gatherer's return, not its inputs. At +0x123f104 the
    * five words that compute/apply the filter become
-   *     mov  x0, #3                 ; bigCount   = 3
-   *     movk x0, #7, lsl #32        ; bigMask    = 0x7 (cores 0,1,2)
-   *     mov  x1, xzr                ; littleCount= 0, littleMask = 0
-   *     lsr  x8, x1, #0x20          ; (x8 must mirror x1's high word for the
-   *                                 ;  epilogue at +0x123f168)
+   *     mov  x0, #3                 ; bigCount    = 3, littleCount = 0
+   *     mov  x1, #7                 ; bigMask     = 0x7 (cores 0,1,2),
+   *                                 ; littleMask  = 0
+   *     nop
+   *     nop
    *     b    +0x123f144             ; straight to the return path
    * so both readers (+0x123f718's cache and every later getter) see 3 cores /
    * 0x7 no matter what the /proc + /sys parse produced. The struct build and the
@@ -3644,12 +3663,12 @@ int main(int argc, char *argv[]) {
     const uint32_t stock_spare = 0xF81F0FFEu;  /* str x30, [sp, #-0x10]!  @+0x123f5fc */
     const uint32_t stock_bl    = 0x940004CDu;  /* bl +0x1240934            @+0x123f600 */
     const uint32_t stock_adrp  = 0xB00025E8u;  /* adrp x8, #0x16fc000      @+0x123f104 */
-    /* +0x123f104: force bigCount=3 / bigMask=0x7 / little 0, then return. */
+    /* +0x123f104: force bigCount=3/little=0, bigMask=0x7/littleMask=0, return. */
     const uint32_t topo[5] = {
-      0xD2800060u,   /* mov  x0, #3                */
-      0xF2C000E0u,   /* movk x0, #7, lsl #32       */
-      0xAA1F03E1u,   /* mov  x1, xzr               */
-      0xD360FC28u,   /* lsr  x8, x1, #0x20         */
+      0xD2800060u,   /* mov  x0, #3                ; 3 big, 0 little */
+      0xD28000E1u,   /* mov  x1, #7                ; big mask 0x7   */
+      0xD503201Fu,   /* nop                        */
+      0xD503201Fu,   /* nop                        */
       0x1400000Cu,   /* b    +0x123f144            */
     };
     /* +0x123f5fc: systemMemorySize() -> 512 MB. */
@@ -3659,9 +3678,9 @@ int main(int argc, char *argv[]) {
     uintptr_t msite = ub + 0x123f5fcu;
     if (*(volatile uint32_t *)site == stock_adrp) {
       so_patch_code((void *)site, topo, sizeof topo);
-      debugPrintf("[cpu360] topology pinned: 3 big (mask 0x7), 0 little @libunity+0x123f104\n");
+      debugPrintf("[cpu361] topology pinned: 3 big (mask 0x7), 0 little @libunity+0x123f104\n");
     } else {
-      debugPrintf("[cpu360] SKIP topology pin: +0x123f104 = 0x%08x, not `adrp x8,#0x16fc000`\n",
+      debugPrintf("[cpu361] SKIP topology pin: +0x123f104 = 0x%08x, not `adrp x8,#0x16fc000`\n",
                   *(volatile uint32_t *)site);
     }
     if (*(volatile uint32_t *)msite == stock_spare &&
