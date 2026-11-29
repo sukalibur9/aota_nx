@@ -152,9 +152,13 @@ export INCLUDE := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
                   -I$(PORTLIBS)/include/SDL2 -I$(CURDIR)/$(BUILD)
 export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
-.PHONY: all clean
-all: $(BUILD)
+.PHONY: all clean stamp
+# The build stamp in util.c uses __DATE__/__TIME__, so its object has to be
+# recompiled on every build (a stale util.o made #361 report #360's timestamp).
+all: stamp $(BUILD)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+stamp:
+	@touch $(TOPDIR)/source/util.c
 $(BUILD):
 	@mkdir -p $@
 clean:

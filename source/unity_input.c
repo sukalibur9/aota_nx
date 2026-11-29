@@ -128,6 +128,18 @@ int input_owns_class(const char *cls){
 int input_owns_recv(const void *recv){
   const UEvent *e = recv; return e && e->tag==UI_TAG;
 }
+/* [inp362] android.view.InputEvent.getDevice() -- libunity asks the EVENT which
+ * InputDevice produced it, once per injected event and BEFORE getDeviceId()
+ * (libunity 0x12946e8 resolves android/view/InputEvent.getDevice
+ * ()Landroid/view/InputDevice;). #361 logged 653 of those calls, all answered
+ * with the phone device 0 (sources=0x1103, keyboard|touchscreen), while the
+ * events themselves carried device 1 and SOURCE_GAMEPAD -- so every pad key and
+ * every SOURCE_JOYSTICK motion event was attributed to the panel and never
+ * became a joystick input. Answer with the id the event was built with. */
+int input_event_device(const void *recv){
+  const UEvent *e = recv;
+  return (e && e->tag==UI_TAG) ? e->device : 0;
+}
 /* For instanceof classification by nativeInjectEvent: true if our handle is a
  * MotionEvent (vs KeyEvent). Caller must have checked input_owns_recv first. */
 int input_recv_is_motion(const void *recv){

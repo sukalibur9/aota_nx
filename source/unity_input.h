@@ -83,6 +83,8 @@ void *unity_motionevent_obtain(void *src);
 /* dispatch hooks (called from jni_fake.c's dispatch_int / dispatch_float) */
 int       input_owns_class(const char *cls);
 int       input_owns_recv (const void *recv);   /* true if recv is our event handle */
+/* [inp362] Android device id this event was built with (InputEvent.getDevice()). */
+int       input_event_device(const void *recv);
 int       input_recv_is_motion(const void *recv); /* true if recv is a MotionEvent */
 
 /* [351] nativeInjectEvent's classification answer. obj must be one of our

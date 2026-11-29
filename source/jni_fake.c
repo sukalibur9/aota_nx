@@ -1988,6 +1988,33 @@ static int indev_tag_is(const void *p, uint32_t tag) {
          *(const uint32_t *)p == tag;
 }
 
+static void indev_fill_range(int i, FakeInputDevice *d) {
+  FakeMotionRange *r = &g_idev_ranges[i];
+  r->tag    = TAG_MRANGE;
+  r->axis   = k_idev_axes[i].axis;
+  r->min    = k_idev_axes[i].min;
+  r->max    = k_idev_axes[i].max;
+  r->flat   = 0.05f;
+  r->fuzz   = 0.0f;
+  r->res    = 0.0f;
+  r->source = d->sources;
+}
+
+/* [inp362] getMotionRange(int): the singular lookup. #361 never answered it
+ * (only getMotionRanges had a branch), so a caller asking per axis -- Rewired's
+ * Android helper does this for every element it builds -- got null and dropped
+ * that element. Same axes, same values as the list. */
+static void *indev_motion_range(FakeInputDevice *d, int axis) {
+  const int n = (int)(sizeof k_idev_axes / sizeof k_idev_axes[0]);
+  if (!d || d->id == 0) return NULL;           /* the panel has no axes */
+  for (int i = 0; i < n; i++) {
+    if (k_idev_axes[i].axis != axis) continue;
+    if (g_idev_ranges[i].tag != TAG_MRANGE) indev_fill_range(i, d);
+    return &g_idev_ranges[i];
+  }
+  return NULL;
+}
+
 /* Build the list our own getters can walk: a TAG_OBJARR of FakeMotionRange. */
 static void *indev_motion_ranges(FakeInputDevice *d) {
   const int n = (int)(sizeof k_idev_axes / sizeof k_idev_axes[0]);
@@ -1999,16 +2026,8 @@ static void *indev_motion_ranges(FakeInputDevice *d) {
   a->items = calloc(count ? count : 1, sizeof(void *));
   if (!a->items) { free(a); return NULL; }
   for (int i = 0; i < count; i++) {
-    FakeMotionRange *r = &g_idev_ranges[i];
-    r->tag    = TAG_MRANGE;
-    r->axis   = k_idev_axes[i].axis;
-    r->min    = k_idev_axes[i].min;
-    r->max    = k_idev_axes[i].max;
-    r->flat   = 0.05f;
-    r->fuzz   = 0.0f;
-    r->res    = 0.0f;
-    r->source = d->sources;
-    a->items[i] = r;
+    indev_fill_range(i, d);
+    a->items[i] = &g_idev_ranges[i];
   }
   debugPrintf("[inp343] InputDevice(%d).getMotionRanges -> %d ranges "
               "(was empty in #342)\n", d->id, count);
@@ -2093,6 +2112,8 @@ static void *indev_object(void *recv, const FakeID *id, va_list va) {
     return jni_make_string(d->id ? "switch-pro" : "switch-touch");
   if (!strcmp(n, "getMotionRanges"))
     return indev_motion_ranges(d);   /* [inp343] real axes, was empty */
+  if (!strcmp(n, "getMotionRange")) /* [inp362] single-axis lookup */
+    return indev_motion_range(d, va_arg(va, int));
   if (!strcmp(n, "getKeyCharacterMap"))
     return jni_make_object("android/view/KeyCharacterMap");
   return NULL;
@@ -2168,21 +2189,43 @@ static void *dispatch_object(void *recv, const FakeID *id, va_list va) {
                 dev_id, dev, ((FakeInputDevice *)dev)->sources);
     return dev;
   }
-  /* Static, so the receiver is a bare class label: key on name + shape. */
+  /* [inp362] android.view.InputEvent.getDevice() -- the InputDevice that
+   * produced THIS event. libunity resolves the no-arg form on
+   * android/view/InputEvent (disasm 0x12946e8: class android/view/InputEvent,
+   * name 'getDevice', sig '()Landroid/view/InputDevice;') and asks it once per
+   * injected event, BEFORE getDeviceId(). The receiver is our UEvent handle, so
+   * the answer is taken from the event itself. Until #361 this branch answered
+   * a hard-coded device 0: 653 calls, every one sources=0x1103
+   * (keyboard|touchscreen), while the events carried device 1 and
+   * SOURCE_GAMEPAD. That is why a pad key reached Unity's getters but was never
+   * classified as a joystick button, and why the SOURCE_JOYSTICK motion events
+   * only had getPointerCount/getHistorySize read and never getAxisValue. */
   if (nx_inp_bridge_on() && !strcmp(id->name, "getDevice") &&
       !strncmp(id->sig, "()Landroid/view/InputDevice;", 27)) {
-    /* No-arg overload seen in the same trace: the touch/current device. */
-    void *dev = indev_for(0);
-    debugPrintf("[inp336] InputDevice.getDevice() -> %p sources=0x%x\n",
-                dev, ((FakeInputDevice *)dev)->sources);
+    const int dev_id = input_owns_recv(recv) ? input_event_device(recv) : 0;
+    void *dev = indev_for(dev_id);
+    static unsigned n_log;
+    if (n_log++ < 24)
+      debugPrintf("[inp362] InputEvent.getDevice() -> %p sources=0x%x "
+                  "(event device=%d)\n",
+                  dev, ((FakeInputDevice *)dev)->sources, dev_id);
     return dev;
   }
+  /* [inp362] InputDevice.getDevice(I), both shapes: the native lookup uses
+   * '(I)Landroid/view/InputDevice;', Rewired's managed Android helper reaches
+   * the same static through AndroidJavaObject with '(I)Ljava/lang/Object;'.
+   * #361 showed the managed call as
+   *     [jni] UNMATCHED -> null: android/view/InputDevice.getDevice(I)Ljava/lang/Object;
+   * immediately after getDeviceIds answered [0,1], so the helper had a device
+   * list and then a null for every entry. */
   if (nx_inp_bridge_on() && !strcmp(id->name, "getDevice") &&
-      !strncmp(id->sig, "(I)Landroid/view/InputDevice;", 28)) {
+      !strncmp(id->sig, "(I)", 3)) {
     int dev_id = va_arg(va, int);
     void *dev = indev_for(dev_id);
-    debugPrintf("[inp336] InputDevice.getDevice(%d) -> %p sources=0x%x\n",
-                dev_id, dev, ((FakeInputDevice *)dev)->sources);
+    static unsigned n_log;
+    if (n_log++ < 24)
+      debugPrintf("[inp362] InputDevice.getDevice(%d) -> %p sources=0x%x\n",
+                  dev_id, dev, ((FakeInputDevice *)dev)->sources);
     return dev;
   }
   /* [inp343] MATCH BY NAME ONLY. #342 required the signature "()[I", but the
