@@ -1645,6 +1645,31 @@ static uintptr_t g_md365_base, g_md365_len;
 uintptr_t nx_md365_base(void) { return g_md365_base; }
 uintptr_t nx_md365_len(void) { return g_md365_len; }
 
+/* Build #366: the #365 probe keyed on the fd captured at open() and never
+ * fired -- the engine dups the fd (`[io] dup(13) -> 14`) before mapping, so
+ * `md=0x0 magic=00000000` in reg365.log said nothing about the metadata. The
+ * metadata is now recognised by its exact length, and its content is hashed
+ * (FNV-1a 64) at the moment it is read. The expected value is the hash of the
+ * packaged 15,167,624-byte global-metadata.dat, so a MISMATCH here means the
+ * bytes il2cpp parses are not the shipped metadata -- a partially written
+ * extraction or a runtime clobber -- and that is the only known way to reach
+ * "every Behaviour's script is Unknown". */
+#define NX366_META_BYTES 15167624u
+#define NX366_META_FNV   0x4b2768a77992cedbull
+static uint8_t  *g_md366_base;
+static size_t    g_md366_len;
+static uint64_t  g_md366_fnv;
+static int       g_md366_ready;
+uintptr_t nx_md366_base(void) { return (uintptr_t)g_md366_base; }
+size_t    nx_md366_len(void)  { return g_md366_len; }
+int       nx_md366_ready(void){ return g_md366_ready; }
+uint64_t  nx_md366_fnv(void)  { return g_md366_fnv; }
+static uint64_t md366_fnv1a(const uint8_t *p, size_t n) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+  return h;
+}
+
 void rc_mark(int fd, int on);                    /* asset read cache (defined below) */
 long rc_pread_pub(int fd, void *buf, size_t count, unsigned long long off);
 int open_fake(const char *path, int flags, ...) {
@@ -3103,6 +3128,19 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     const uint32_t *mw = (const uint32_t *)q;
     debugPrintf("[md365] metadata mapped base=%p len=%zu magic=%08x %08x %08x %08x\n",
                 q, len, mw[0], mw[1], mw[2], mw[3]);
+  }
+  /* #366: the metadata is identified by size, not by fd (the engine dup()s it). */
+  if (fd >= 0 && !(flags & BIONIC_MAP_ANONYMOUS) && length == (size_t)NX366_META_BYTES) {
+    const uint32_t *mw = (const uint32_t *)q;
+    uint64_t h = ((size_t)got == (size_t)NX366_META_BYTES) ?
+                 md366_fnv1a((const uint8_t *)q, (size_t)got) : 0ull;
+    g_md366_base = (uint8_t *)q; g_md366_len = (size_t)got; g_md366_fnv = h;
+    g_md366_ready = 1;
+    debugPrintf("[md366] metadata base=%p len=%ld magic=%08x ver=%u strings=%08x "
+                "fnv=%016llx expect=%016llx %s\n",
+                q, got, mw[0], mw[1], mw[2], (unsigned long long)h,
+                (unsigned long long)NX366_META_FNV,
+                (h == (uint64_t)NX366_META_FNV) ? "MATCH" : "MISMATCH");
   }
   debugPrintf("[mmap] fallback %u KB -> %p  anon=%d fd=%d off=0x%lx got=%ld aligned=%d (blocks %d, total %u MB, free=%u MB)\n",
               (unsigned)(length >> 10), q, !!(flags & BIONIC_MAP_ANONYMOUS), fd, offset, got, aligned,

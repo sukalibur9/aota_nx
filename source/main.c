@@ -1208,6 +1208,9 @@ extern void mem290_arena_snap(unsigned *used_mb, unsigned *free_mb, unsigned *sp
  * this thread.  Output goes to its own file with plain fprintf, like snoop.log.
  * ------------------------------------------------------------------------- */
 #define NX365_REG_HDR 0x172a6e8u
+#ifndef NX366_META_FNV
+#define NX366_META_FNV 0x4b2768a77992cedbull   /* packaged global-metadata.dat */
+#endif
 static int nx365_readable(uintptr_t p, size_t n) {
   MemoryInfo mi; u32 pi;
   uintptr_t a = p, e = p + n;
@@ -1221,9 +1224,19 @@ static int nx365_readable(uintptr_t p, size_t n) {
   }
   return 1;
 }
+/* #366: same FNV-1a 64 the metadata map uses, so the two hashes compare. */
+static uint64_t nx366_fnv1a(const uint8_t *p, size_t n) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+  return h;
+}
 static void *nx_reg365_thread(void *arg) {
   const uintptr_t ub = (uintptr_t)arg;
   extern uintptr_t nx_md365_base(void);
+  extern uintptr_t nx_md366_base(void);
+  extern size_t    nx_md366_len(void);
+  extern int       nx_md366_ready(void);
+  extern volatile uint64_t nx_bs366_null;
   FILE *f = fopen("sdmc:/switch/aota/reg365.log", "a");
   if (!f) return NULL;
   fprintf(f, "[reg365] sampler start ub=0x%llx hdr_va=0x%llx\n",
@@ -1256,6 +1269,28 @@ static void *nx_reg365_thread(void *arg) {
     uintptr_t mb = nx_md365_base();
     uint32_t magic = 0;
     if (mb && nx365_readable(mb, 16)) magic = *(uint32_t volatile *)mb;
+    /* #366: hash the mapped metadata once as soon as its mapping is known and
+     * again after ~4 s. First hash != expect means il2cpp parsed the wrong
+     * bytes (corrupt extraction); later != first means something wrote over
+     * the mapping while the engine was running (aliasing). */
+    if (nx_md366_ready()) {
+      static int md_stage = 0;
+      if (md_stage == 0 || (md_stage == 1 && tick >= 100)) {
+        uintptr_t mbase = nx_md366_base();
+        size_t mlen = nx_md366_len();
+        uint64_t h = (mbase && mlen && nx365_readable(mbase, mlen)) ?
+                     nx366_fnv1a((const uint8_t *)mbase, mlen) : 0ull;
+        fprintf(f, "[md366] t=%d %s base=0x%llx len=%zu fnv=%016llx "
+                   "expect=%016llx %s bsnull=%llu\n",
+                tick, md_stage ? "later" : "first",
+                (unsigned long long)mbase, mlen, (unsigned long long)h,
+                (unsigned long long)NX366_META_FNV,
+                (h == (uint64_t)NX366_META_FNV) ? "MATCH" : "MISMATCH",
+                (unsigned long long)nx_bs366_null);
+        fflush(f);
+        md_stage++;
+      }
+    }
     if (!have || hdr != p_hdr || data != p_data || count != p_count ||
         first != p_first || nulls != p_nulls || magic != p_magic) {
       fprintf(f, "[reg365] t=%d hdr=0x%llx data=0x%llx count=%llu cap=%llu "
@@ -1735,6 +1770,69 @@ static void nx_msg311_install(uintptr_t ub) {
               (void *)(ub + NX_MSG311_VA), (void *)nx_tramp_msg311,
               (void *)nx_ret_msg311_cont, (void *)nx_ret_msg311_skip,
               (void *)nx_ret_msg311_head);
+}
+
+/* ---------------------------------------------------------------------------
+ * Build #366: NULL guard at libunity+0xe344c0.
+ *
+ * Log #365 (xdraw.log) faulted exactly like #364: pc=libunity+0xe344c0,
+ * far=0x10, `ins+0 f9400808 ldr x8,[x0,#0x10]`, x0=0, and lr=0xe33b94 -- the
+ * loop at 0xe33b84 that walks `vector<Behaviour*>` at [x19+0x34E0] (count at
+ * [x19+0x34F0]) and calls this accessor on every element. x22 at the fault is
+ * 0x7914cbed18 and the array starts at 0x7914cbea90, so elements 0..79 were
+ * real and element 80 is NULL: the *container* handed the reporter of
+ * "The referenced script on this Behaviour is missing!" a NULL entry, and the
+ * reporter dereferenced it.
+ *
+ * That message is printed 342x in #365 and 0x in the healthy #361, i.e. the
+ * NULL entry only exists because every Behaviour's script resolved to
+ * Unknown. The guard does not repair that; it keeps one NULL element from
+ * killing the process, so the run can report where the missing-script state
+ * actually hurts. The displaced instruction is the single ldr; x0==0 returns
+ * NULL (the same value the accessor would produce for an empty object) and
+ * the caller's register state is untouched, because the function's own
+ * prologue (saving x30) has not run yet.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_bs366_cont;   /* -> libunity+0xe344c4 (the cbz) */
+__attribute__((used)) volatile uint64_t nx_bs366_null;   /* NULL elements skipped */
+__attribute__((naked)) static void nx_tramp_bs366(void) {
+  __asm__ volatile(
+    "cbz x0, .Lbs366_null\n"
+    "ldr x8, [x0, #0x10]\n"          /* displaced stock 0xe344c0 */
+    "adrp x16, nx_ret_bs366_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_bs366_cont]\n"
+    "br x16\n"                        /* -> 0xe344c4, stock cbz x8 */
+    ".Lbs366_null:\n"
+    "adrp x6, nx_bs366_null\n"
+    "add x6, x6, :lo12:nx_bs366_null\n"
+    "ldr x9, [x6]\n"
+    "add x9, x9, #1\n"
+    "str x9, [x6]\n"
+    "ret\n"                            /* x0 stays NULL: a NULL object has no data */
+  );
+}
+#define NX_BS366_VA 0xe344c0u
+static void nx_bs366_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9400808u, 0xb4000848u, 0xd10203ffu, 0xf9001bfeu };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_BS366_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[bs366] SKIP: behaviour accessor mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_bs366_cont = ub + 0xe344c4u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_bs366,
+    (uint32_t)((uintptr_t)nx_tramp_bs366 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_BS366_VA), patch, sizeof patch);
+  debugPrintf("[bs366] hooked behaviour accessor @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_BS366_VA), (void *)nx_tramp_bs366,
+              (void *)nx_ret_bs366_cont);
 }
 
 /* ---------------------------------------------------------------------------
@@ -2531,6 +2629,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_msg315_install(ub);     /* Build #315: compact the array right before the sort */
   nx_msg317_install(ub);     /* Build #317: skip set() with idx<0 / no array */
   nx_msg364_install(ub);     /* Build #364: get() with idx<0 / no array -> default */
+  nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
