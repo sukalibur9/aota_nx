@@ -1298,6 +1298,7 @@ static void *nx_jobsnoop_thread(void *arg) {
       { extern void msg311_dump(FILE *f); msg311_dump(sf); }
       /* #315: NULL registry slots compacted just before the introsort. */
       { extern void msg315_dump(FILE *f); msg315_dump(sf); }
+      { extern void msg364_dump(FILE *f); msg364_dump(sf); }
     }
     sleep(5);
   }
@@ -1511,6 +1512,7 @@ typedef struct {
   uintptr_t label;    /* [x29+8]   dynamic_array label (printed as a value) */
   uintptr_t slot;     /* x21 of the first null entry */
   uintptr_t idx;      /* (slot - base) / 8 */
+  uintptr_t drops;    /* #364: successful nx_msg313_drop() calls */
 } msg311_rec;
 __attribute__((used)) msg311_rec msg311_r;
 volatile uint64_t nx_ret_msg311_cont;   /* -> libunity+0xc5041c (after the bl) */
@@ -1538,6 +1540,7 @@ __attribute__((used, noinline)) static int nx_msg313_drop(uintptr_t hdr, uintptr
   for (uintptr_t k = i; k + 1 < n; k++) a[k] = a[k + 1];
   a[n - 1] = 0;
   *(volatile uintptr_t *)(hdr + 16) = n - 1;
+  msg311_r.drops++;                 /* #364: prove the shift really happened */
   return 1;
 }
 
@@ -1674,6 +1677,13 @@ typedef struct {
   uintptr_t head_nulls;  /* msg311_r.nulls at the first call */
   uintptr_t head_hit;    /* msg311_r.hit   at the first call */
   uintptr_t idx[8];      /* first eight NULL indices of the first call */
+  /* #364: what the array looks like around the NULL run, so the next log can
+   * tell a page wipe (whole page zero) from slots that were never written. */
+  uintptr_t drops311;    /* msg311_r.drops at the first call */
+  uintptr_t first_nonnull; /* index of the first non-NULL entry (~0 = none) */
+  uintptr_t nzpage;      /* non-zero BYTES in the 4 KB page holding the data */
+  uintptr_t tail0;       /* the 8 bytes just past the element count */
+  uintptr_t tail1;
 } msg315_rec;
 __attribute__((used)) msg315_rec msg315_r;
 volatile uint64_t nx_ret_msg315_sort;   /* -> libunity+0xc52ff8 (introsort) */
@@ -1693,11 +1703,26 @@ __attribute__((used, noinline)) static uintptr_t nx_msg315_presort(uintptr_t hdr
     msg315_r.cap = cap;
     msg315_r.head_nulls = msg311_r.nulls;
     msg315_r.head_hit = msg311_r.hit;
+    msg315_r.drops311 = msg311_r.drops;
+    msg315_r.first_nonnull = ~(uintptr_t)0;
+    msg315_r.nzpage = 0;
+    msg315_r.tail0 = 0; msg315_r.tail1 = 0;
     for (int i = 0; i < 8; i++) msg315_r.idx[i] = ~(uintptr_t)0;
   }
   if (!a) { if (first) msg315_r.size_after = 0; return 0; }
   if (cap && n > cap) n = cap;          /* count may never exceed capacity */
   uintptr_t w = 0, dropped = 0;
+  if (first) {
+    /* #364: sample the page before anything is shifted. A completely zero page
+     * means the mapping was re-committed underneath the array; a page with
+     * data but zero slots means the entries were never written. */
+    const uint8_t *pg = (const uint8_t *)(a & ~(uintptr_t)4095);
+    uintptr_t nz = 0;
+    for (size_t k = 0; k < 4096; k++) if (pg[k]) nz++;
+    msg315_r.nzpage = nz;
+    msg315_r.tail0 = *(volatile uintptr_t *)(a + 8u * n);
+    msg315_r.tail1 = *(volatile uintptr_t *)(a + 8u * n + 8u);
+  }
   for (uintptr_t i = 0; i < n; i++) {
     uintptr_t v = *(volatile uintptr_t *)(a + 8u * i);
     if (!v) {
@@ -1706,6 +1731,7 @@ __attribute__((used, noinline)) static uintptr_t nx_msg315_presort(uintptr_t hdr
       continue;
     }
     if (w != i) *(volatile uintptr_t *)(a + 8u * w) = v;
+    if (first && w == 0) msg315_r.first_nonnull = i;
     w++;
   }
   for (uintptr_t i = w; i < n; i++) *(volatile uintptr_t *)(a + 8u * i) = 0;
@@ -1724,6 +1750,16 @@ __attribute__((used, noinline)) static uintptr_t nx_msg315_presort(uintptr_t hdr
                 (unsigned long long)msg315_r.idx[2], (unsigned long long)msg315_r.idx[3],
                 (unsigned long long)msg315_r.idx[4], (unsigned long long)msg315_r.idx[5],
                 (unsigned long long)msg315_r.idx[6], (unsigned long long)msg315_r.idx[7]);
+    debugPrintf("[msg364] registry shape: first_nonnull=%llu nz_page=%llu/4096 bytes "
+                "drops311=%llu head_nulls=%llu past_count=%llx,%llx cap=%llu count=%llu\n",
+                (unsigned long long)msg315_r.first_nonnull,
+                (unsigned long long)msg315_r.nzpage,
+                (unsigned long long)msg315_r.drops311,
+                (unsigned long long)msg311_r.nulls,
+                (unsigned long long)msg315_r.tail0,
+                (unsigned long long)msg315_r.tail1,
+                (unsigned long long)cap,
+                (unsigned long long)n);
   }
   return w;
 }
@@ -1942,6 +1978,135 @@ static void nx_msg317_install(uintptr_t ub) {
   debugPrintf("[msg317] hooked set() @ %p -> tramp %p resume %p\n",
               (void *)(ub + NX_MSG317_VA), (void *)nx_tramp_msg317,
               (void *)nx_ret_msg317_resume);
+}
+
+/* ---------------------------------------------------------------------------
+ * Build #364: the #363 crash is the same "unset message id" story at the GET
+ * end, one function before the #317 set().
+ *
+ * Test #363 (xdraw.log) faulted after the #363 VA guard did its job (no
+ * [mva363] line, and global-metadata.dat no longer lands on a live reserve):
+ *
+ *   [xd] faulting thread tid=1078
+ *   [xd] desc=0x101 pc=sdmc:/switch/aota/libunity.so+0xc43dd8 far=fffffffffffffff8
+ *        esr=92000004
+ *   [xd] lr=sdmc:/switch/aota/libunity.so+0xc4e4e4
+ *
+ * 0xc43dd8 is `ldr x8,[x8,w2,sxtw #3]` in the leaf getter
+ *
+ *   0xc43dbc ldr  w9,[x0,#16]        ; element count
+ *   0xc43dc0 ldr  x4,[x0,#64]        ; "not found" callback
+ *   0xc43dc4 mov  x8,x0
+ *   0xc43dc8 mov  x0,x1
+ *   0xc43dcc cmp  w9,w2              ; count vs index
+ *   0xc43dd0 b.le 0xc43de4           ; empty / out of range -> default
+ *   0xc43dd4 ldr  x8,[x8]            ; data
+ *   0xc43dd8 ldr  x8,[x8,w2,sxtw #3] ; <-- data[-1]
+ *   0xc43ddc cmp  x8,#0 / csel x4,x4,x8,eq
+ *   0xc43de4 mov  w1,w2 / mov x2,x3 / br x4
+ *
+ * The caller at 0xc4e4d4 loads the index from the object (`ldr w2,[x20,#28]`),
+ * the same message-id field the #317 set() caller reads, and this run's dump
+ * records 48 set() calls that ALL carried idx=-1. With count=0 and idx=-1 the
+ * stock `count > idx` test is TRUE, so the getter dereferences data[-1] =
+ * NULL-8: far=0xfffffffffffffff8, esr 0x92000004 (translation fault). A
+ * negative index can never name an element, and a NULL data pointer has no
+ * element either, so the trampoline sends both cases to the stock "not found"
+ * path (0xc43de4, x4 untouched). Every valid index keeps the stock loads.
+ *
+ * Verify-first: the four displaced words are compared before anything is
+ * written. The record lives in bss and is printed by the snoop thread only
+ * ([msg364] calls=/neg=), so the hook itself stays I/O-free except for one
+ * line on the first negative index. */
+typedef struct {
+  uintptr_t calls;    /* lookups routed through the guard */
+  uintptr_t neg;      /* idx < 0 (or no data): sent to the default callback */
+  intptr_t  first_idx;
+  uintptr_t first_count;
+} msg364_rec;
+__attribute__((used)) msg364_rec msg364_r;
+volatile uint64_t nx_ret_msg364_after;  /* -> libunity+0xc43ddc */
+volatile uint64_t nx_ret_msg364_def;    /* -> libunity+0xc43de4 */
+
+__attribute__((used, noinline)) static int nx_msg364_route(void *obj, int idx, int count) {
+  const void *data = obj ? *(void *const *)obj : NULL;
+  if (idx >= 0 && idx < count && data) return 0;     /* stock load path */
+  msg364_r.calls++;
+  if (!msg364_r.neg) {
+    msg364_r.first_idx = idx;
+    msg364_r.first_count = (uintptr_t)count;
+    debugPrintf("[msg364] get(idx=%d) on a list with count=%d data=%p -> default path\n",
+                idx, count, data);
+  }
+  msg364_r.neg++;
+  return 1;
+}
+
+__attribute__((naked)) static void nx_tramp_msg364(void) {
+  __asm__ volatile(
+    /* x8 = list object, w9 = count, w2 = index, x4 = default callback. */
+    "sub sp, sp, #0x60\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x8, [sp, #32]\n"
+    "stp x9, x30, [sp, #48]\n"
+    "mov x0, x8\n"
+    "mov w1, w2\n"
+    "mov w2, w9\n"
+    "adrp x16, nx_msg364_route\n"
+    "add x16, x16, :lo12:nx_msg364_route\n"
+    "blr x16\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x8, [sp, #32]\n"
+    "ldp x9, x30, [sp, #48]\n"
+    "add sp, sp, #0x60\n"
+    "cbnz w0, .Lmsg364_def\n"
+    /* displaced stock 0xc43dd4..0xc43dd8 */
+    "ldr x8, [x8]\n"
+    "ldr x8, [x8, w2, sxtw #3]\n"
+    "adrp x16, nx_ret_msg364_after\n"
+    "ldr x16, [x16, :lo12:nx_ret_msg364_after]\n"
+    "br x16\n"                          /* -> 0xc43ddc */
+    ".Lmsg364_def:\n"
+    "adrp x16, nx_ret_msg364_def\n"
+    "ldr x16, [x16, :lo12:nx_ret_msg364_def]\n"
+    "br x16\n"                          /* -> 0xc43de4, x4 still the default */
+  );
+}
+
+void msg364_dump(FILE *f) {
+  if (!f || (!msg364_r.calls && !msg364_r.neg)) return;
+  fprintf(f, "[msg364] get-guard calls=%llu neg=%llu first_idx=%lld first_count=%llu\n",
+          (unsigned long long)msg364_r.calls, (unsigned long long)msg364_r.neg,
+          (long long)msg364_r.first_idx, (unsigned long long)msg364_r.first_count);
+  fflush(f);
+}
+
+#define NX_MSG364_VA 0xc43dccu
+
+static void nx_msg364_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x6b02013fu, 0x540000adu, 0xf9400108u, 0xf862d908u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_MSG364_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[msg364] SKIP: getter mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_msg364_after = ub + 0xc43ddcu;
+  nx_ret_msg364_def   = ub + 0xc43de4u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_msg364,
+    (uint32_t)((uintptr_t)nx_tramp_msg364 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_MSG364_VA), patch, sizeof patch);
+  debugPrintf("[msg364] hooked get() guard @ %p -> tramp %p after %p def %p\n",
+              (void *)(ub + NX_MSG364_VA), (void *)nx_tramp_msg364,
+              (void *)nx_ret_msg364_after, (void *)nx_ret_msg364_def);
 }
 
 /* ---------------------------------------------------------------------------
@@ -2269,6 +2434,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_msg311_install(ub);     /* Build #311/#313: drop NULL message-registry entries */
   nx_msg315_install(ub);     /* Build #315: compact the array right before the sort */
   nx_msg317_install(ub);     /* Build #317: skip set() with idx<0 / no array */
+  nx_msg364_install(ub);     /* Build #364: get() with idx<0 / no array -> default */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */

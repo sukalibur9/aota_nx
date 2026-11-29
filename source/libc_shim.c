@@ -3116,6 +3116,13 @@ static void ledger_add(const void *p, size_t len, const char *src) {
   uintptr_t s = (uintptr_t)p, e = s + len;
   mutexLock(&g_led_lock);
   for (int i = 0; i < g_led_n; i++) {
+    /* #364: a shared file map (#339 share hit) returns a pointer that is already
+     * in the ledger; re-adding the identical range reported itself as an
+     * OVERLAP and drowned the real signal (712 lines for libunity.so in #363). */
+    if (s == g_led[i].s && e == g_led[i].e && src == g_led[i].src) {
+      mutexUnlock(&g_led_lock);
+      return;
+    }
     if (s < g_led[i].e && e > g_led[i].s) {
       g_led_overlaps++;
       if (g_led_overlaps <= 16)
