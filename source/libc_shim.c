@@ -1637,6 +1637,14 @@ static const char *casetest_redirect(const char *path) {
   return path;
 }
 
+/* #365: the il2cpp metadata mapping, so its first word (the 0xFAB11BAF magic)
+ * can be re-checked long after the map. A change means the reserve handed that
+ * VA out again -- the #362 "referenced script (Unknown)" cascade. */
+static uintptr_t g_md365_fd = ~(uintptr_t)0;
+static uintptr_t g_md365_base, g_md365_len;
+uintptr_t nx_md365_base(void) { return g_md365_base; }
+uintptr_t nx_md365_len(void) { return g_md365_len; }
+
 void rc_mark(int fd, int on);                    /* asset read cache (defined below) */
 long rc_pread_pub(int fd, void *buf, size_t count, unsigned long long off);
 int open_fake(const char *path, int flags, ...) {
@@ -1691,6 +1699,10 @@ int open_fake(const char *path, int flags, ...) {
       fd = open(alt, cvt, mode);
   }
   if (fd >= 0) {
+    /* #365: remember the il2cpp metadata fd so mmap_fake can name that one
+     * mapping and the snoop thread can re-check its magic later. */
+    if (path && strstr(path, "global-metadata.dat"))
+      g_md365_fd = (uintptr_t)fd;
     rc_mark(fd, ((flags & 3) == 0));      /* cache read-only files only */
     { const char *b = strrchr(path ? path : "", '/');
       if (b && !strcmp(b, "/base.apk")) apk314_mark(fd); }
@@ -3086,6 +3098,12 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
         tot > used)
       fm = (unsigned)((tot - used) >> 20);
   }
+  if (fd >= 0 && (uintptr_t)fd == g_md365_fd) {
+    g_md365_base = (uintptr_t)q; g_md365_len = len;
+    const uint32_t *mw = (const uint32_t *)q;
+    debugPrintf("[md365] metadata mapped base=%p len=%zu magic=%08x %08x %08x %08x\n",
+                q, len, mw[0], mw[1], mw[2], mw[3]);
+  }
   debugPrintf("[mmap] fallback %u KB -> %p  anon=%d fd=%d off=0x%lx got=%ld aligned=%d (blocks %d, total %u MB, free=%u MB)\n",
               (unsigned)(length >> 10), q, !!(flags & BIONIC_MAP_ANONYMOUS), fd, offset, got, aligned,
               nblk, (unsigned)(total >> 20), fm);
@@ -3197,8 +3215,9 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
    * last line of a run that dies inside the map (global-metadata.dat is 15 MB
    * and is mapped right after its open+dup) says whether it was attempted. */
   if (!(flags & BIONIC_MAP_ANONYMOUS) && fd >= 0 && length >= (size_t)(1u << 20))
-    debugPrintf("[mmap] file req %u KB fd=%d off=0x%lx prot=0x%x\n",
-                (unsigned)(length >> 10), fd, offset, prot);
+    debugPrintf("[mmap] file req %u KB fd=%d off=0x%lx prot=0x%x c=%p\n",
+                (unsigned)(length >> 10), fd, offset, prot,
+                __builtin_return_address(0));
 
   if ((flags & BIONIC_MAP_FIXED) && addr && (flags & BIONIC_MAP_ANONYMOUS)) {
     static unsigned fixed_n = 0;

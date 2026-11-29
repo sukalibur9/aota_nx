@@ -1184,6 +1184,99 @@ extern void mem287_heap_mb(unsigned *used_mb, unsigned *free_mb);
 /* Build #290: mmap-arena usage (gpu_arena.c) for the snoop line. */
 extern void mem290_arena_snap(unsigned *used_mb, unsigned *free_mb, unsigned *spill);
 
+/* ---------------------------------------------------------------------------
+ * Build #365: the message registry loses its first 64 entries, and #364 could
+ * not tell "never written" from "zeroed in place".
+ *
+ * #364 shape (snoop.log): count=67, nulls=63, first_nonnull=63, nz_page=47/4096
+ * bytes, drops311=1 -- slots 0..62 read zero while the tail 63..66 holds live
+ * pointers, and the whole thing sits in ONE 4 KB page that is otherwise zero.
+ * A re-committed page would read zero everywhere, tail included, so the entries
+ * either were never written or were zeroed where they stand.  One snapshot
+ * cannot separate those, so this thread samples the registry header -- the same
+ * global the loop at libunity+0xc5040c loads (`adrp x8,0x172a000` /
+ * `ldr x29,[x8,#1768]`) -- every 40 ms and prints one line whenever the data
+ * pointer, the count, the first non-NULL slot or the NULL count changes.  The
+ * first sample therefore says whether the array was ever populated.
+ *
+ * The same thread re-checks the il2cpp metadata mapping recorded in
+ * libc_shim.c: its first word must stay 0xFAB11BAF.  A change means the reserve
+ * handed that VA out again, which is the #362 "referenced script (Unknown)"
+ * cascade that leaves NULL entries in engine containers.
+ *
+ * Every read is preceded by svcQueryMemory, so a stale pointer cannot fault
+ * this thread.  Output goes to its own file with plain fprintf, like snoop.log.
+ * ------------------------------------------------------------------------- */
+#define NX365_REG_HDR 0x172a6e8u
+static int nx365_readable(uintptr_t p, size_t n) {
+  MemoryInfo mi; u32 pi;
+  uintptr_t a = p, e = p + n;
+  if (!p || e < a) return 0;
+  while (a < e) {
+    if (R_FAILED(svcQueryMemory(&mi, &pi, a))) return 0;
+    if (mi.type == MemType_Unmapped || !(mi.perm & Perm_R)) return 0;
+    uintptr_t m = (uintptr_t)mi.addr + mi.size;
+    if (m <= a) return 0;
+    a = m;
+  }
+  return 1;
+}
+static void *nx_reg365_thread(void *arg) {
+  const uintptr_t ub = (uintptr_t)arg;
+  extern uintptr_t nx_md365_base(void);
+  FILE *f = fopen("sdmc:/switch/aota/reg365.log", "a");
+  if (!f) return NULL;
+  fprintf(f, "[reg365] sampler start ub=0x%llx hdr_va=0x%llx\n",
+          (unsigned long long)ub, (unsigned long long)(ub + NX365_REG_HDR));
+  fflush(f);
+  uintptr_t p_hdr = 0, p_data = 0, p_count = ~(uintptr_t)0;
+  uintptr_t p_first = 0, p_nulls = ~(uintptr_t)0;
+  uint32_t p_magic = 0;
+  int have = 0, lines = 0;
+  for (int tick = 0; tick < 4000 && lines < 400; tick++) {
+    uintptr_t hdr = 0, data = 0, count = 0, cap = 0;
+    if (nx365_readable(ub + NX365_REG_HDR, 8))
+      hdr = *(uintptr_t volatile *)(ub + NX365_REG_HDR);
+    if (hdr && (hdr & 7) == 0 && nx365_readable(hdr, 32)) {
+      data  = *(uintptr_t volatile *)hdr;
+      count = *(uintptr_t volatile *)(hdr + 16);
+      cap   = *(uintptr_t volatile *)(hdr + 24);
+    }
+    uintptr_t nulls = 0, first = ~(uintptr_t)0, d0 = 0, d63 = 0;
+    if (data && (data & 7) == 0 && count <= 4096 &&
+        nx365_readable(data, (size_t)count * 8u + 16u)) {
+      for (uintptr_t i = 0; i < count; i++) {
+        uintptr_t v = *(uintptr_t volatile *)(data + 8u * i);
+        if (v) { if (first == ~(uintptr_t)0) first = i; }
+        else nulls++;
+      }
+      d0 = *(uintptr_t volatile *)data;
+      if (count > 63) d63 = *(uintptr_t volatile *)(data + 8u * 63u);
+    }
+    uintptr_t mb = nx_md365_base();
+    uint32_t magic = 0;
+    if (mb && nx365_readable(mb, 16)) magic = *(uint32_t volatile *)mb;
+    if (!have || hdr != p_hdr || data != p_data || count != p_count ||
+        first != p_first || nulls != p_nulls || magic != p_magic) {
+      fprintf(f, "[reg365] t=%d hdr=0x%llx data=0x%llx count=%llu cap=%llu "
+                 "nulls=%llu first=%lld d0=0x%llx d63=0x%llx md=0x%llx magic=%08x\n",
+              tick, (unsigned long long)hdr, (unsigned long long)data,
+              (unsigned long long)count, (unsigned long long)cap,
+              (unsigned long long)nulls, (long long)first,
+              (unsigned long long)d0, (unsigned long long)d63,
+              (unsigned long long)mb, magic);
+      fflush(f);
+      lines++; have = 1;
+      p_hdr = hdr; p_data = data; p_count = count;
+      p_first = first; p_nulls = nulls; p_magic = magic;
+    }
+    svcSleepThread((tick < 800 ? 40000000ull : 400000000ull));
+  }
+  fprintf(f, "[reg365] sampler done lines=%d\n", lines);
+  fflush(f); fclose(f);
+  return NULL;
+}
+
 static void *nx_jobsnoop_thread(void *arg) {
   (void)arg;
   while (!unity_mod.load_virtbase) sleep(1);
@@ -1203,6 +1296,9 @@ static void *nx_jobsnoop_thread(void *arg) {
    * the only observable for the waiter reaching the unlock bl. The
    * user sends back BOTH debug.log and snoop.log after the test. */
   FILE *sf = fopen("sdmc:/switch/aota/snoop.log", "a");
+  { pthread_t rt;
+    if (pthread_create(&rt, NULL, nx_reg365_thread, (void *)ub) == 0)
+      pthread_detach(rt); }
   for (;;) {
     void *qptr = *(void *volatile *)(ub + NX_JS_VA_QUEUE);
     unsigned flag = *(volatile uint8_t *)(ub + NX_JS_VA_FLAG);
