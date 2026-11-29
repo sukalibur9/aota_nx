@@ -410,11 +410,39 @@ __attribute__((unused)) static void quar_add(void *p, size_t sz) {
 #define CANARY_ENABLE 1
 /* Forward: defined below (m145 census); the CANARY branches call it first. */
 static void m145_track(void *p, size_t sz, uintptr_t caller);
+/* Build #363: VA-alias guard, defined in libc_shim.c next to the fallback
+ * tables. Returns 1 when [p,p+len) lands on VA that a live mmap-fallback block
+ * or one of its phantom tails still claims (the #362 metadata corruption).
+ * Lock-free, so it is safe from the wrappers below. */
+int mva_aliases(const void *p, size_t len);
+
+/* #363: if newlib handed out an aliased block, take a bigger one instead. The
+ * request only grows in the pathological case; the caller still gets >= sz
+ * usable bytes and every pointer stays a real newlib block. */
+static void *mva_guard(void *p, size_t al, size_t sz, int use_memalign) {
+  if (!p || sz < ((size_t)1 << 20) || !mva_aliases(p, sz)) return p;
+  void *best = p;
+  for (int k = 1; k <= 6; k++) {
+    void *nq = use_memalign
+      ? __real_memalign(al ? al : 8, sz + ((size_t)k << 21) + 8)
+      : __real_malloc(sz + ((size_t)k << 21) + 8);
+    if (!nq) break;
+    if (best != p) __real_free(best);
+    best = nq;
+    if (!mva_aliases(best, sz)) break;
+  }
+  if (best != p) __real_free(p);
+  debugPrintf("[mva363] %s %u KB was on an aliased range -- moved to %p\n",
+              use_memalign ? "memalign" : "malloc", (unsigned)(sz >> 10), best);
+  return best;
+}
+
 void *__wrap_malloc(size_t sz) {
 #if CANARY_ENABLE
-  void *p = __real_malloc(sz + 8); can_track(p, sz, (uintptr_t)__builtin_return_address(0)); m145_track(p, sz, (uintptr_t)__builtin_return_address(0)); return p;
+  void *p = mva_guard(__real_malloc(sz + 8), 0, sz, 0);   /* #363 */
+  can_track(p, sz, (uintptr_t)__builtin_return_address(0)); m145_track(p, sz, (uintptr_t)__builtin_return_address(0)); return p;
 #else
-  return __real_malloc(sz);
+  return mva_guard(__real_malloc(sz), 0, sz, 0);          /* #363 */
 #endif
 }
 /* GPU-allocation accounting. libdrm_nouveau's nouveau_bo_new() backs EVERY GPU
@@ -892,7 +920,8 @@ uintptr_t mem288_top_caller(unsigned *n, unsigned *live_mb, unsigned *max1_mb) {
 
 void *__wrap_memalign(size_t al, size_t sz) {
 #if CANARY_ENABLE
-  void *p = __real_memalign(al ? al : 8, sz + 8); can_track(p, sz, (uintptr_t)__builtin_return_address(0)); m145_track(p, sz, (uintptr_t)__builtin_return_address(0)); return p;
+  void *p = mva_guard(__real_memalign(al ? al : 8, sz + 8), al, sz, 1);   /* #363 */
+  can_track(p, sz, (uintptr_t)__builtin_return_address(0)); m145_track(p, sz, (uintptr_t)__builtin_return_address(0)); return p;
 #else
   const uintptr_t ra = (uintptr_t)__builtin_return_address(0);   /* [mem145] */
   void *p = NULL;
@@ -925,6 +954,7 @@ void *__wrap_memalign(size_t al, size_t sz) {
     }
   }
   if (!p) p = __real_memalign(al ? al : 8, sz);
+  p = mva_guard(p, al, sz, 1);              /* #363 */
   if (al >= 0x1000) {                       /* nouveau_bo_new signature */
     if (!p) {
       static unsigned nf;

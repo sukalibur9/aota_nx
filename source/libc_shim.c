@@ -2883,7 +2883,8 @@ static struct { uint8_t *base; size_t len; } fb_phantom_tab[FB_PHANTOM_MAX];
 static int fb_phantom_add(uint8_t *base, size_t len) {
   for (int i = 0; i < FB_PHANTOM_MAX; i++)
     if (!fb_phantom_tab[i].len) {
-      fb_phantom_tab[i].base = base; fb_phantom_tab[i].len = len;
+      fb_phantom_tab[i].base = base;
+      __atomic_store_n(&fb_phantom_tab[i].len, len, __ATOMIC_RELEASE);   /* #363 */
       debugPrintf("[fb129] phantom tail %p +%zu MB (slot %d)\n",
                   (void *)base, len >> 20, i);
       return 1;
@@ -2899,9 +2900,52 @@ static int fb_phantom_match(void *addr, size_t len, int consume) {
     if (!fb_phantom_tab[i].len) continue;
     uint8_t *pb = fb_phantom_tab[i].base, *pe = pb + fb_phantom_tab[i].len;
     if (a >= pb - MMAP_PAGE && a < pe && e <= pe) {
-      if (consume && e >= pe - MMAP_PAGE) fb_phantom_tab[i].len = 0;
+      if (consume && e >= pe - MMAP_PAGE)
+        __atomic_store_n(&fb_phantom_tab[i].len, (size_t)0, __ATOMIC_RELEASE);   /* #363 */
       return 1;
     }
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Build #363: VA-alias guard.
+ *
+ * Test #362 (xd.log) died the documented "every script is Unknown" death, and
+ * debug.log showed why:
+ *     [mmap] fallback 14816 KB -> 0x79cc001000  anon=0 fd=13   (global-metadata.dat)
+ *     [mmap] !!! OVERLAP: new fallback [0x79cc001000,0x79cce79000)
+ *              intersects live fallback [0x79bc000000,0x79cffff000)
+ * The 320 MB PROT_NONE reserve that owns 0x79bc000000 was served kept-only
+ * (#129): 256 MB of real heap for [0x79bc000000,0x79cc000000) plus a 63 MB
+ * "phantom" tail at 0x79cc000000 that is only VA promised to the engine and
+ * never backed (`[fb129] phantom tail 0x79cc000000 +63 MB`). Newlib stays free
+ * to hand that tail out again -- and it did, to the 14.8 MB il2cpp metadata map
+ * (4 KB into the tail). The engine believes it owns the whole 320 MB reserve,
+ * so the first commit/MAP_FIXED into its tail overwrites the metadata: every
+ * MonoBehaviour then resolves to "Unknown" (470x in #362), the resource lists
+ * come back with NULL elements and the engine dies at libunity+0xe344c0 on
+ * frame 1. Test #361, where the metadata map landed outside every reserve,
+ * booted to the title screen.
+ *
+ * So no newlib allocation may land inside a live fallback block or inside a
+ * phantom tail. The test is deliberately lock-free: it is called from
+ * __wrap_memalign/__wrap_malloc, which can run with g_fb_lock already held.
+ * g_fb_n is published atomically (#335) and a phantom slot's base is written
+ * before its length, which is now stored with release semantics. */
+int mva_aliases(const void *p, size_t len) {
+  uintptr_t s = (uintptr_t)p, e = s + len;
+  if (!p || !len) return 0;
+  int n = __atomic_load_n(&g_fb_n, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < n && i < MMAP_FALLBACK_MAX; i++) {
+    uintptr_t b = (uintptr_t)g_fb[i].ptr;
+    size_t l = __atomic_load_n(&g_fb[i].len, __ATOMIC_ACQUIRE);
+    if (b && l && s < b + l && e > b) return 1;
+  }
+  for (int i = 0; i < FB_PHANTOM_MAX; i++) {
+    size_t l = __atomic_load_n(&fb_phantom_tab[i].len, __ATOMIC_ACQUIRE);
+    uintptr_t b = (uintptr_t)fb_phantom_tab[i].base;
+    if (b && l && s < b + l && e > b) return 1;
   }
   return 0;
 }
@@ -2960,6 +3004,29 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
                 (unsigned)(length >> 10), (unsigned)(alloc >> 10), hu, hf, hob, hkc,
                 g_fb_n, (unsigned)(g_fb_bytes >> 20));
     return NULL;
+  }
+  /* #363: refuse a block that sits on VA a live fallback block or a phantom
+   * tail already claims (see mva_aliases above). Growing the request by 2 MB
+   * per retry moves the chunk somewhere new; after six tries the last
+   * candidate is used anyway, because failing here is worse than aliasing. */
+  if (alloc >= ((size_t)1024 * 1024) && mva_aliases(q, alloc)) {
+    void *best = q; size_t best_alloc = alloc;
+    for (int k = 1; k <= 6; k++) {
+      size_t want = alloc + ((size_t)k << 21);
+      void *nq = NULL; int na = 0;
+      if (want >= MMAP_BIG_THRESH) { nq = memalign(MMAP_UNITY_ALIGN, want); na = (nq != NULL); }
+      if (!nq) { nq = memalign(MMAP_PAGE, want); na = 0; }
+      if (!nq) break;
+      if (best != q) free(best);          /* drop the previous candidate */
+      best = nq; best_alloc = want; aligned = na;
+      if (!mva_aliases(best, best_alloc)) break;
+    }
+    if (best != q) free(q);
+    q = best; alloc = best_alloc;
+    static unsigned mva_n = 0;
+    if (mva_n++ < 12)
+      debugPrintf("[mva363] fallback %u KB was on an aliased range -- re-placed at %p (%u KB)\n",
+                  (unsigned)(length >> 10), q, (unsigned)(alloc >> 10));
   }
   if (alloc < len) {
     if (fb_phantom_add((uint8_t *)q + alloc, len - alloc))
