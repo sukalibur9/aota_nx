@@ -2217,6 +2217,10 @@ typedef struct {
   uintptr_t neg;      /* idx < 0 (or no data): sent to the default callback */
   intptr_t  first_idx;
   uintptr_t first_count;
+  uintptr_t nulldef;  /* #368: default callback was NULL -> returned 0 instead */
+  intptr_t  nd_idx;
+  uintptr_t nd_count;
+  uintptr_t nd_obj;
 } msg364_rec;
 __attribute__((used)) msg364_rec msg364_r;
 volatile uint64_t nx_ret_msg364_after;  /* -> libunity+0xc43ddc */
@@ -2224,7 +2228,9 @@ volatile uint64_t nx_ret_msg364_def;    /* -> libunity+0xc43de4 */
 
 __attribute__((used, noinline)) static int nx_msg364_route(void *obj, int idx, int count) {
   const void *data = obj ? *(void *const *)obj : NULL;
-  if (idx >= 0 && idx < count && data) return 0;     /* stock load path */
+  /* #368: the element itself can be NULL; stock's csel then falls back to the
+   * default callback, which is the same NULL-branch the def path guards. */
+  if (idx >= 0 && idx < count && data && ((void *const *)data)[idx]) return 0;
   msg364_r.calls++;
   if (!msg364_r.neg) {
     msg364_r.first_idx = idx;
@@ -2234,6 +2240,23 @@ __attribute__((used, noinline)) static int nx_msg364_route(void *obj, int idx, i
   }
   msg364_r.neg++;
   return 1;
+}
+
+/* #368: #367 crashed with pc=0, esr=0x82000005 (instruction abort/far=0) and
+ * lr=libunity+0xc4e4e4 -- the return address of the `bl 0xc43dbc` that this
+ * guard hooks. Inside 0xc43dbc the only indirect branch after that call is the
+ * tail call `br x4` at 0xc43dec, and the dump has x4=0, x9=0 (count), x1=-1:
+ * the list has no elements AND its default callback field ([x0,#64]) is NULL,
+ * so the stock "not found" path branched to address 0. Record it and answer
+ * "not found" (x0=0) instead of jumping to NULL. The record is printed by the
+ * snoop thread, so this path stays I/O-free. */
+__attribute__((used, noinline)) static void nx_msg364_nulldef(void *obj, int idx, int count) {
+  if (!msg364_r.nulldef) {
+    msg364_r.nd_idx = idx;
+    msg364_r.nd_count = (uintptr_t)count;
+    msg364_r.nd_obj = (uintptr_t)obj;
+  }
+  msg364_r.nulldef++;
 }
 
 __attribute__((naked)) static void nx_tramp_msg364(void) {
@@ -2263,6 +2286,26 @@ __attribute__((naked)) static void nx_tramp_msg364(void) {
     "ldr x16, [x16, :lo12:nx_ret_msg364_after]\n"
     "br x16\n"                          /* -> 0xc43ddc */
     ".Lmsg364_def:\n"
+    /* #368: no default callback means the stock tail call `br x4` leaves for
+     * address 0. Answer "not found" instead (x0=0). */
+    "ldr x4, [sp, #32]\n"
+    "cbnz x4, .Lmsg364_def_call\n"
+    "ldr x0, [sp, #40]\n"               /* list object */
+    "ldr w1, [sp, #16]\n"               /* index */
+    "ldr w2, [sp, #48]\n"               /* count */
+    "adrp x16, nx_msg364_nulldef\n"
+    "add x16, x16, :lo12:nx_msg364_nulldef\n"
+    "blr x16\n"
+    "mov x0, xzr\n"
+    "ldr x30, [sp, #56]\n"
+    "add sp, sp, #0x60\n"
+    "ret\n"
+    ".Lmsg364_def_call:\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x8, [sp, #32]\n"
+    "ldp x9, x30, [sp, #48]\n"
+    "add sp, sp, #0x60\n"
     "adrp x16, nx_ret_msg364_def\n"
     "ldr x16, [x16, :lo12:nx_ret_msg364_def]\n"
     "br x16\n"                          /* -> 0xc43de4, x4 still the default */
@@ -2270,10 +2313,13 @@ __attribute__((naked)) static void nx_tramp_msg364(void) {
 }
 
 void msg364_dump(FILE *f) {
-  if (!f || (!msg364_r.calls && !msg364_r.neg)) return;
+  if (!f || (!msg364_r.calls && !msg364_r.neg && !msg364_r.nulldef)) return;
   fprintf(f, "[msg364] get-guard calls=%llu neg=%llu first_idx=%lld first_count=%llu\n",
           (unsigned long long)msg364_r.calls, (unsigned long long)msg364_r.neg,
           (long long)msg364_r.first_idx, (unsigned long long)msg364_r.first_count);
+  fprintf(f, "[msg364] nulldef=%llu nd_idx=%lld nd_count=%llu nd_obj=0x%llx\n",
+          (unsigned long long)msg364_r.nulldef, (long long)msg364_r.nd_idx,
+          (unsigned long long)msg364_r.nd_count, (unsigned long long)msg364_r.nd_obj);
   fflush(f);
 }
 
