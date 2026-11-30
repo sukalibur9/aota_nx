@@ -2356,6 +2356,110 @@ void es370_dump(FILE *f) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #372: the #371 crash is the pre-title queue crash from #336, now that
+ * the message registry stays intact.
+ *
+ *   [xd] desc=0x100 pc=0x0 far=0 esr=82000005
+ *   [xd] lr=libunity.so+0xf3fb80   (thread 745, created as the preload worker)
+ *   x9 -> the 0x90-byte queue node, [x9+8]=0, and the whole node reads zero
+ *
+ * 0xf3fb78 is `ldr x8,[x9,#8]` and 0xf3fb7c is `blr x8`, inside the loop that
+ * pops a node, advances the queue head by 0x90 and calls node+8 with the node
+ * payload (x0=node+0x10, x1=&local). The node is entirely zero, so the
+ * callback is simply absent; the stock code then calls address 0.
+ *
+ * A null callback means "nothing to run", which is what #368 did for the
+ * message-list getter: record it and take the no-op path instead of jumping to
+ * NULL. The head has already been advanced by the displaced instructions, so
+ * dropping the call keeps the queue consistent. The record is printed live
+ * (bounded) by the thread that hit it; the crash dump also shows the node and
+ * the owning container if a later fault happens first. */
+typedef struct {
+  uint64_t hits;              /* null callbacks suppressed */
+  uintptr_t node, q, begin, end, count;
+  uintptr_t w[4];             /* first 32 bytes of the zero node */
+  uint64_t first_lr;
+} q372_rec;
+__attribute__((used)) static q372_rec q372_r;
+
+__attribute__((used, noinline)) static void nx_q372_hit(uintptr_t node, uintptr_t q,
+                                                       uintptr_t lr) {
+  q372_r.hits++;
+  if (q372_r.hits == 1) {
+    q372_r.node = node;
+    q372_r.q    = q;
+    q372_r.first_lr = lr;
+    for (int i = 0; i < 4; i++) {
+      uintptr_t a = node + (uintptr_t)(i * 8);
+      q372_r.w[i] = (a >= 0x1000) ? *(const uintptr_t *)a : 0;
+    }
+    if (q) {
+      q372_r.begin = *(const uintptr_t *)(q + 8);
+      q372_r.end   = *(const uintptr_t *)(q + 16);
+      q372_r.count = *(const uintptr_t *)(q + 24);
+    }
+  }
+  if (q372_r.hits <= 12)
+    debugPrintf("[q372] NULL cb #%llu node=%p q=%p begin=%p end=%p cnt=0x%llx "
+                "w0=%llx w1=%llx w2=%llx w3=%llx lr=0x%llx\n",
+                (unsigned long long)q372_r.hits, (void *)node, (void *)q,
+                (void *)q372_r.begin, (void *)q372_r.end,
+                (unsigned long long)q372_r.count,
+                (unsigned long long)q372_r.w[0], (unsigned long long)q372_r.w[1],
+                (unsigned long long)q372_r.w[2], (unsigned long long)q372_r.w[3],
+                (unsigned long long)lr);
+}
+
+volatile uint64_t nx_ret_q372_cont;   /* -> libunity+0xf3fb88 */
+
+__attribute__((naked)) static void nx_tramp_q372(void) {
+  __asm__ volatile(
+    "stp x29, x30, [sp, #-32]!\n"
+    "ldr x8, [x9, #8]\n"               /* displaced stock 0xf3fb78 */
+    "cbnz x8, 1f\n"
+    "mov x0, x9\n"                     /* node */
+    "ldr x1, [x19]\n"                  /* container the loop passed in */
+    "mov x2, x30\n"
+    "adrp x16, nx_q372_hit\n"
+    "add x16, x16, :lo12:nx_q372_hit\n"
+    "blr x16\n"
+    "b 2f\n"
+    "1:\n"
+    "blr x8\n"                         /* the stock call, when it exists */
+    "2:\n"
+    "ldp x29, x30, [sp], #32\n"
+    "ldr x8, [x19]\n"                  /* displaced stock 0xf3fb80 */
+    "ldp x9, x10, [x8, #8]\n"          /* displaced stock 0xf3fb84 */
+    "adrp x16, nx_ret_q372_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_q372_cont]\n"
+    "br x16\n"                         /* -> 0xf3fb88 */
+  );
+}
+#define NX_Q372_VA 0xf3fb78u
+static void nx_q372_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9400528u, 0xd63f0100u, 0xf9400268u, 0xa940a909u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_Q372_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[q372] SKIP: preload-queue dispatch mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_q372_cont = ub + 0xf3fb88u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_q372,
+    (uint32_t)((uintptr_t)nx_tramp_q372 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_Q372_VA), patch, sizeof patch);
+  debugPrintf("[q372] hooked preload-queue dispatch @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_Q372_VA), (void *)nx_tramp_q372,
+              (void *)nx_ret_q372_cont);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #364: the #363 crash is the same "unset message id" story at the GET
  * end, one function before the #317 set().
  *
@@ -2858,6 +2962,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_msg364_install(ub);     /* Build #364: get() with idx<0 / no array -> default */
   nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
+  nx_q372_install(ub);       /* Build #372: a null preload-queue callback is a no-op */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
