@@ -1230,8 +1230,41 @@ static uint64_t nx366_fnv1a(const uint8_t *p, size_t n) {
   for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
   return h;
 }
-static void *nx_reg365_thread(void *arg) {
-  const uintptr_t ub = (uintptr_t)arg;
+/* Build #369: re-hash the mapped il2cpp metadata from the snoop thread, so the
+ * log says whether the bytes il2cpp parsed are still the packaged ones at the
+ * moment every Behaviour reports "referenced script (Unknown)". The #366 probe
+ * only hashed at map time, and #369 had to repair it first: it keyed on the
+ * exact 15,167,624-byte file size while the engine passes the page-rounded
+ * 15,171,584 to mmap(), so it never fired in any build (#366/#367/#368 have no
+ * [md366] line at all). Hashing 15 MB every 5 s costs ~20 ms on a thread that
+ * does nothing else, and gives a before/after pair for the metadata mapping. */
+static void md369_dump(FILE *f) {
+  extern uintptr_t nx_md366_base(void);
+  extern size_t    nx_md366_len(void);
+  extern int       nx_md366_ready(void);
+  extern uintptr_t nx_md365_base(void);
+  extern size_t    nx_md365_len(void);
+  if (!f) return;
+  if (!nx_md366_ready()) {
+    fprintf(f, "[md369] metadata NOT tracked (md365 base=0x%llx len=%zu)\n",
+            (unsigned long long)nx_md365_base(), nx_md365_len());
+    fflush(f);
+    return;
+  }
+  uintptr_t b = nx_md366_base();
+  size_t n = nx_md366_len();
+  uint64_t h = (b && n && nx365_readable(b, n)) ?
+               nx366_fnv1a((const uint8_t *)b, n) : 0ull;
+  uint32_t magic = (b && nx365_readable(b, 16)) ? *(uint32_t volatile *)b : 0u;
+  fprintf(f, "[md369] metadata rehash base=0x%llx len=%zu magic=%08x "
+             "fnv=%016llx expect=%016llx %s\n",
+          (unsigned long long)b, n, magic, (unsigned long long)h,
+          (unsigned long long)NX366_META_FNV,
+          (h == (uint64_t)NX366_META_FNV) ? "MATCH" : "MISMATCH");
+  fflush(f);
+}
+
+static void *nx_reg365_thread(void *arg) {  const uintptr_t ub = (uintptr_t)arg;
   extern uintptr_t nx_md365_base(void);
   extern uintptr_t nx_md366_base(void);
   extern size_t    nx_md366_len(void);
@@ -1430,6 +1463,8 @@ static void *nx_jobsnoop_thread(void *arg) {
       /* #315: NULL registry slots compacted just before the introsort. */
       { extern void msg315_dump(FILE *f); msg315_dump(sf); }
       { extern void msg364_dump(FILE *f); msg364_dump(sf); }
+      /* #369: is the mapped il2cpp metadata still byte-identical? */
+      md369_dump(sf);
     }
     sleep(5);
   }

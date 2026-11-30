@@ -3075,23 +3075,48 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
    * per retry moves the chunk somewhere new; after six tries the last
    * candidate is used anyway, because failing here is worse than aliasing. */
   if (alloc >= ((size_t)1024 * 1024) && mva_aliases(q, alloc)) {
+    /* #369: the #363 retry freed each candidate before asking again, so newlib
+     * handed the SAME base back on every try -- growing the request does not
+     * move the start of the free chunk -- and after six attempts the last one
+     * was still aliased and got used anyway. Log #368 is the proof:
+     *   [mmap] !!! OVERLAP: new fallback [0x71b0001000,0x71b1702100)
+     *       intersects live fallback [0x71a0000000,0x71b3fff000)
+     * i.e. a 23 MB read-only map of libunity.so was written (mmap_fallback reads
+     * the file into the new chunk) straight over the 63 MB phantom tail of a
+     * live 320 MB engine reserve, inside frame 1 and BEFORE the first
+     * "referenced script (Unknown)". Holding each rejected chunk instead of
+     * freeing it forces the next candidates out of different free chunks, so
+     * the retry finally walks the free list. The held chunks are released once
+     * a clean candidate is in hand. */
     void *best = q; size_t best_alloc = alloc;
-    for (int k = 1; k <= 6; k++) {
+    int best_aligned = aligned, placed = 0;
+    void *held[8]; int nheld = 0;
+    for (int k = 1; k <= 7; k++) {
       size_t want = alloc + ((size_t)k << 21);
       void *nq = NULL; int na = 0;
       if (want >= MMAP_BIG_THRESH) { nq = memalign(MMAP_UNITY_ALIGN, want); na = (nq != NULL); }
       if (!nq) { nq = memalign(MMAP_PAGE, want); na = 0; }
       if (!nq) break;
-      if (best != q) free(best);          /* drop the previous candidate */
-      best = nq; best_alloc = want; aligned = na;
-      if (!mva_aliases(best, best_alloc)) break;
+      if (mva_aliases(nq, want)) {
+        if (nheld < 8) held[nheld++] = nq;   /* keep it: free() re-issues this VA */
+        else free(nq);
+        static unsigned hold_n = 0;
+        if (hold_n++ < 12)
+          debugPrintf("[mva369] hold %p (%u KB): sits on a live reserve or phantom tail\n",
+                      nq, (unsigned)(want >> 10));
+        continue;
+      }
+      best = nq; best_alloc = want; best_aligned = na; placed = 1;
+      break;
     }
+    for (int i = 0; i < nheld; i++) free(held[i]);   /* only after `best` is held */
     if (best != q) free(q);
-    q = best; alloc = best_alloc;
+    q = best; alloc = best_alloc; aligned = best_aligned;
     static unsigned mva_n = 0;
     if (mva_n++ < 12)
-      debugPrintf("[mva363] fallback %u KB was on an aliased range -- re-placed at %p (%u KB)\n",
-                  (unsigned)(length >> 10), q, (unsigned)(alloc >> 10));
+      debugPrintf("[mva369] fallback %u KB was on an aliased range -- %s at %p (%u KB)\n",
+                  (unsigned)(length >> 10), placed ? "re-placed" : "LAST RESORT still aliased",
+                  q, (unsigned)(alloc >> 10));
   }
   if (alloc < len) {
     if (fb_phantom_add((uint8_t *)q + alloc, len - alloc))
@@ -3157,8 +3182,13 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     debugPrintf("[md365] metadata mapped base=%p len=%zu magic=%08x %08x %08x %08x\n",
                 q, len, mw[0], mw[1], mw[2], mw[3]);
   }
-  /* #366: the metadata is identified by size, not by fd (the engine dup()s it). */
-  if (fd >= 0 && !(flags & BIONIC_MAP_ANONYMOUS) && length == (size_t)NX366_META_BYTES) {
+  /* #366: the metadata is identified by size, not by fd (the engine dup()s it).
+   * #369: il2cpp asks for the PAGE-ROUNDED length (15,171,584 for the
+   * 15,167,624-byte file), so the exact equality below never matched and this
+   * whole probe was dead: no [md366] line in #366/#367/#368. Accept the round
+   * up and hash the bytes actually read (got == the file size). */
+  if (fd >= 0 && !(flags & BIONIC_MAP_ANONYMOUS) && length >= (size_t)NX366_META_BYTES &&
+      length - (size_t)NX366_META_BYTES < MMAP_PAGE) {
     const uint32_t *mw = (const uint32_t *)q;
     uint64_t h = ((size_t)got == (size_t)NX366_META_BYTES) ?
                  md366_fnv1a((const uint8_t *)q, (size_t)got) : 0ull;
