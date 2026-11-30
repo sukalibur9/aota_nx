@@ -588,6 +588,7 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
   {
     typedef struct {
       uintptr_t calls, anom, idx, obj, a, b, caller, data, count, cap, data2, skip;
+      uintptr_t ext;   /* #370: stock extension taken with data == NULL */
       uintptr_t first_idx[8], first_lr[8], first_n;
     } View317;
     extern const void *nx_msg317_rec_ptr(void);
@@ -595,6 +596,7 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
     if (v && v->calls) {
       bs("[xd] msg317 calls="); bdec((long long)v->calls, 0, '0', 0, 0);
       bs(" skip="); bdec((long long)v->anom, 0, '0', 0, 0);
+      bs(" ext=");  bdec((long long)v->ext, 0, '0', 0, 0);
       bs(" idx=");  bdec((long long)v->idx, 0, '0', 0, 0);
       bs(" data="); bhex((u64)v->data, 16);
       bs(" count="); bdec((long long)v->count, 0, '0', 0, 0);

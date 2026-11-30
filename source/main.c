@@ -1463,6 +1463,7 @@ static void *nx_jobsnoop_thread(void *arg) {
       /* #315: NULL registry slots compacted just before the introsort. */
       { extern void msg315_dump(FILE *f); msg315_dump(sf); }
       { extern void msg364_dump(FILE *f); msg364_dump(sf); }
+      { extern void es370_dump(FILE *f); es370_dump(sf); }
       /* #369: is the mapped il2cpp metadata still byte-identical? */
       md369_dump(sf);
     }
@@ -2099,6 +2100,7 @@ typedef struct {
   uintptr_t cap;
   uintptr_t data2;
   uintptr_t skip;
+  uintptr_t ext;           /* #370: stock path taken with data == NULL (extension) */
   uintptr_t first_idx[8];  /* first eight calls: index ... */
   uintptr_t first_lr[8];   /* ... and return address */
   uintptr_t first_n;
@@ -2123,7 +2125,18 @@ __attribute__((used, noinline)) static int nx_msg317_trace(uintptr_t obj, int64_
     msg317_r.first_lr[n] = caller;
     if (n + 1 > msg317_r.first_n) msg317_r.first_n = n + 1;
   }
-  if (idx >= 0 && data) return 0;              /* stock path */
+  /* #370: idx >= 0 is ALWAYS the stock path, even with data == NULL.
+   * Disassembly of 0xc43e5c proves why: when count(0) <= idx(23) the stock
+   * code first calls reserve() on both arrays (0xc43ea4/0xc43ebc) and only
+   * then stores (0xc43ec0), so a NULL data pointer there is the ordinary
+   * first-use extension, not a bad store. #369 skipped 48 such calls and the
+   * stored entry never existed. Only a NEGATIVE index is unstoreable: for
+   * idx = -1 the count > idx test is true, so stock skips the extension and
+   * stores at data[-1]. */
+  if (idx >= 0) {
+    if (!data) msg317_r.ext++;
+    return 0;                                  /* stock path */
+  }
   if (!msg317_r.anom) {
     msg317_r.idx = (uintptr_t)idx;
     msg317_r.obj = obj;
@@ -2207,6 +2220,87 @@ static void nx_msg317_install(uintptr_t ub) {
   debugPrintf("[msg317] hooked set() @ %p -> tramp %p resume %p\n",
               (void *)(ub + NX_MSG317_VA), (void *)nx_tramp_msg317,
               (void *)nx_ret_msg317_resume);
+}
+
+/* ---------------------------------------------------------------------------
+ * Build #370: libunity+0xf88a10 assumes its hash table has a bucket array.
+ *
+ * Test #369 (xdraw.log) faulted in the Unity main thread with
+ *
+ *   [xd] desc=0x101 pc=libunity.so+0xf88a14 far=0 esr=92000005
+ *   [xd] lr=libunity.so+0xf9b834  x0=0x27c89b99d0  x8=0x27c89b95a8
+ *   [xd] x9=0 x11=0  (sp=0x27c89b95a0, x19=0x27c89b9990)
+ *
+ * and the instruction at 0xf88a14 is `ldr x10,[x9]` where 0xf88a10 just did
+ * `ldp x9,x11,[x0,#8]`: x9 = the table's bucket array, x11 = its element
+ * index/count. Both are zero, i.e. the caller handed this lookup a table with
+ * no storage at all. The caller is 0xf9b808, which builds the same three-word
+ * table header (16 bytes from [x19+64], 8 bytes from [x19+80]) on the stack
+ * and passes the live copy at [x19+64] as x0, so the object is a stack
+ * temporary whose table at +0x40 was never given a bucket array.
+ *
+ * With no bucket array there is no entry to find, which is exactly what the
+ * stock "not found" tail at 0xf88a5c answers (`stp xzr,xzr,[x8]`,
+ * `str xzr,[x8,#16]`, ret; the caller then sees a zero record at [x19+72] and
+ * returns through 0xf9b8c8). The guard answers that directly instead of
+ * loading through NULL. Every table WITH storage keeps the stock path
+ * instruction for instruction (the four displaced words are replayed before
+ * resuming at 0xf88a20), and the hit counter is reported by the snoop dump, so
+ * a silent, frequent hit would show up as `[es370]` instead of being hidden.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_es370_cont;   /* -> libunity+0xf88a20 */
+__attribute__((used)) volatile uint64_t nx_es370_null;   /* empty-table lookups */
+__attribute__((naked)) static void nx_tramp_es370(void) {
+  __asm__ volatile(
+    "ldp x9, x11, [x0, #8]\n"          /* displaced stock 0xf88a10 */
+    "cbnz x9, .Les370_stock\n"
+    "stp xzr, xzr, [x8]\n"             /* stock not-found tail 0xf88a5c */
+    "str xzr, [x8, #16]\n"
+    "adrp x6, nx_es370_null\n"
+    "add x6, x6, :lo12:nx_es370_null\n"
+    "ldr x9, [x6]\n"
+    "add x9, x9, #1\n"
+    "str x9, [x6]\n"
+    "ret\n"
+    ".Les370_stock:\n"
+    "ldr x10, [x9]\n"                  /* displaced stock 0xf88a14 */
+    "add x12, x10, x11, lsl #5\n"      /* displaced stock 0xf88a18 */
+    "lsl x11, x11, #5\n"               /* displaced stock 0xf88a1c */
+    "adrp x16, nx_ret_es370_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_es370_cont]\n"
+    "br x16\n"                         /* -> 0xf88a20 */
+  );
+}
+#define NX_ES370_VA 0xf88a10u
+static void nx_es370_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xa940ac09u, 0xf940012au, 0x8b0b154cu, 0xd37be96bu };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_ES370_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[es370] SKIP: table lookup entry mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_es370_cont = ub + 0xf88a20u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_es370,
+    (uint32_t)((uintptr_t)nx_tramp_es370 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_ES370_VA), patch, sizeof patch);
+  debugPrintf("[es370] hooked empty-table lookup @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_ES370_VA), (void *)nx_tramp_es370,
+              (void *)nx_ret_es370_cont);
+}
+
+void es370_dump(FILE *f) {
+  extern volatile uint64_t nx_es370_null;
+  if (!f || !nx_es370_null) return;
+  fprintf(f, "[es370] empty-table lookups=%llu\n",
+          (unsigned long long)nx_es370_null);
+  fflush(f);
 }
 
 /* ---------------------------------------------------------------------------
@@ -2711,6 +2805,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_msg317_install(ub);     /* Build #317: skip set() with idx<0 / no array */
   nx_msg364_install(ub);     /* Build #364: get() with idx<0 / no array -> default */
   nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
+  nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
