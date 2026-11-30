@@ -76,6 +76,15 @@ void diag_sample_all_pcs(char *buf, size_t n);
  * "running inside fsdev" (never touch). Cheap: one TLS store. */
 void diag_in_fs(int on);
 
+/* Build #367: the same "never pause this thread" window for fs calls that the
+ * libc shim performs on the caller's behalf (open, stat, opendir, mkdir). #366
+ * froze because open()/stat() reach fsdev through a path the #327 flag never
+ * covered: the watchdog paused the main thread inside the fs IPC and no fs call
+ * completed afterwards. Enter/leave also record the path, so a dump names the
+ * request that was in flight. Counted, so nesting is safe. */
+void diag_fs_enter(const char *op, const char *path);
+void diag_fs_leave(void);
+
 /* Build #298: sample the HOLDER thread's PC for a mutex the caller has been
  * waiting on. Finds the holder in the thread registry by its tpidrro_el0
  * (recorded at registration), pauses it briefly, reads its context, resumes

@@ -78,6 +78,15 @@ typedef struct {
   volatile uint64_t     futex_spins;
   volatile uint64_t     last_active;    /* tick of last beacon activity           */
   volatile int          in_fs;          /* #327: inside an fs request right now   */
+  /* Build #367: the same protection for the fs calls that go through the libc
+   * shim (open/stat/opendir/mkdir). #366 was lost to this: the watchdog saw the
+   * main thread "not in fs" while it sat in fsdev_stat -> fsFsOpenCommon ->
+   * svcSendSyncRequest, paused it there (#304), and from that moment no fs call
+   * in the process completed again. The shim names the call it is inside, so a
+   * dump also shows WHICH path was in flight. */
+  volatile int          fs_depth;       /* >0: inside a shim fs call              */
+  char                  fs_op[20];
+  char                  fs_path[200];
 } DiagThread;
 
 static DiagThread       g_threads[DIAG_MAX_THREADS];
@@ -309,6 +318,21 @@ void diag_wait_exit(void) {
 void diag_in_fs(int on) {
   DiagThread *t = self;
   if (t) t->in_fs = on ? 1 : 0;
+}
+
+/* Build #367: see diag.h. Nesting is counted so a helper that opens a file
+ * inside another fs call cannot clear the flag early. */
+void diag_fs_enter(const char *op, const char *path) {
+  DiagThread *t = self;
+  if (!t) return;
+  snprintf(t->fs_op, sizeof t->fs_op, "%s", op ? op : "?");
+  snprintf(t->fs_path, sizeof t->fs_path, "%s", path ? path : "?");
+  t->fs_depth++;
+}
+void diag_fs_leave(void) {
+  DiagThread *t = self;
+  if (!t || t->fs_depth <= 0) return;
+  if (--t->fs_depth == 0) { t->fs_op[0] = 0; t->fs_path[0] = 0; }
 }
 
 void diag_futex_spin(const void *obj) {
@@ -548,9 +572,14 @@ static void snapshot_thread(DiagThread *t) {
     ThreadContext mctx;
     Result mgr = svcGetThreadContext3(&mctx, t->handle);
     g_dump_len = 0; g_dump_buf[0] = 0;
-    if (R_FAILED(mgr) && t->in_fs) {
-      dump_emit("[wd327] snap %s: RUNNING inside an fs request -- NOT paused "
-                "(a pause there wedges fsdev, #304)\n", t->name[0] ? t->name : "?");
+    if (R_FAILED(mgr) && (t->in_fs || t->fs_depth > 0)) {
+      if (t->fs_depth > 0 && t->fs_path[0])
+        dump_emit("[wd327] snap %s: RUNNING inside fs %s '%s' -- NOT paused "
+                  "(a pause there wedges fsdev, #304)\n",
+                  t->name[0] ? t->name : "?", t->fs_op, t->fs_path);
+      else
+        dump_emit("[wd327] snap %s: RUNNING inside an fs request -- NOT paused "
+                  "(a pause there wedges fsdev, #304)\n", t->name[0] ? t->name : "?");
     } else if (R_FAILED(mgr)) {
       Result pr = svcSetThreadActivity(t->handle, ThreadActivity_Paused);
       Result gr = R_SUCCEEDED(pr) ? svcGetThreadContext3(&mctx, t->handle) : pr;

@@ -1354,7 +1354,9 @@ int mkdir_fake(const char *path, unsigned mode) {
   (void)mode;
   if (!path || !*path) { errno = EINVAL; return -1; }
   mkdir_p_dir(path);
+  diag_fs_enter("mkdir", path);
   int r = safe_mkdir(path);
+  diag_fs_leave();
   if (r != 0 && errno == EEXIST) r = 0;
   return r;
 }
@@ -1712,16 +1714,25 @@ int open_fake(const char *path, int flags, ...) {
       return packed_fd;
     }
   }
+  /* #367: the real open() is an fsdev IPC; never let the watchdog pause us in
+   * it (#304). The path is recorded so a dump names the request in flight. */
+  diag_fs_enter("open", path);
   int fd = open(path, cvt, mode);
+  diag_fs_leave();
   if (fd < 0 && writing) {
     // save files: the target subdir may not exist yet -- create it and retry
     mkdir_parents(path);
+    diag_fs_enter("open", path);
     fd = open(path, cvt, mode);
+    diag_fs_leave();
   }
   if (fd < 0 && (flags & 3) == 0 && !(flags & LINUX_O_CREAT)) {
     char alt[320];
-    if (basename_fallback(path, alt, sizeof(alt)))
+    if (basename_fallback(path, alt, sizeof(alt))) {
+      diag_fs_enter("open", alt);
       fd = open(alt, cvt, mode);
+      diag_fs_leave();
+    }
   }
   if (fd >= 0) {
     /* #365: remember the il2cpp metadata fd so mmap_fake can name that one
@@ -1784,9 +1795,14 @@ int stat_fake(const char *path, struct bionic_stat *st) {
      * see it (the engine sizes a file before reading it). */
     char local[320];
     struct stat r349st;
-    if (synth349_local(path, local, sizeof local) && stat(local, &r349st) == 0) {
-      convert_stat(&r349st, st);
-      return 0;
+    if (synth349_local(path, local, sizeof local)) {
+      diag_fs_enter("stat", local);
+      int r349 = stat(local, &r349st);
+      diag_fs_leave();
+      if (r349 == 0) {
+        convert_stat(&r349st, st);
+        return 0;
+      }
     }
   }
   {
@@ -1804,10 +1820,19 @@ int stat_fake(const char *path, struct bionic_stat *st) {
       return 0;
     }
   }
-  struct stat real; int r = stat(path, &real);
+  struct stat real;
+  /* #367: stat() reaches fsdev_stat -> fsFsOpenCommon -> svcSendSyncRequest.
+   * A pause inside that IPC is the #304 wedge, and b366 lost exactly there. */
+  diag_fs_enter("stat", path);
+  int r = stat(path, &real);
+  diag_fs_leave();
   if (r != 0) {
     char alt[320];
-    if (basename_fallback(path, alt, sizeof(alt))) r = stat(alt, &real);
+    if (basename_fallback(path, alt, sizeof(alt))) {
+      diag_fs_enter("stat", alt);
+      r = stat(alt, &real);
+      diag_fs_leave();
+    }
   }
   if (r == 0) convert_stat(&real, st);
   return r;
@@ -1861,7 +1886,10 @@ void *opendir_fake(const char *path) {
   path = nx_fonts_resolve(path);   /* Switch system fonts as /system/fonts */
   void *pd = asset_pack_opendir_path(path);
   if (pd) return pd;
-  return (void *)opendir(path);
+  diag_fs_enter("opendir", path);
+  pd = (void *)opendir(path);
+  diag_fs_leave();
+  return pd;
 }
 int closedir_fake(void *dirp) {
   if (asset_pack_dir_is(dirp)) return asset_pack_closedir_path(dirp);
