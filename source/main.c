@@ -1264,6 +1264,37 @@ static void md369_dump(FILE *f) {
   fflush(f);
 }
 
+/* Build #371: registry watch for the OC arena (libc_shim.c).
+ *
+ * #370's reg365.log proves the message registry is not merely short of
+ * entries: it is being ZEROED WHILE IT IS FILLED.
+ *   [reg365] t=20 data=0x415821b230 count=48 cap=128 nulls=32 first=32
+ *   [reg365] t=24 data=0x4158231010 count=68 cap=256 nulls=64 first=64
+ * A prefix of the array is zero and the entries appended after that moment
+ * survive, so one page holding live pointers was written with zeros between
+ * two appends, twice. The prefix size tracks capacity/4 exactly, which a
+ * random over-write would not do.
+ *
+ * The address-space work rules the obvious sites out: no boot in runs/ has a
+ * single "[mmap] MAP_FIXED" line, so the MAP_FIXED path in mmap_fake (whose
+ * `memset(addr,0,length)` would zero a whole range, live pages included) never
+ * runs. That leaves the OC arena: `oc_map_fresh_locked` memsets every page it
+ * maps through svcMapMemory, and `oc_decommit_locked` really unmaps pages on
+ * mprotect(PROT_NONE) and hands their pool pages back. If the managed heap
+ * (the 319 MB "[mmap] -> [OC reserve]" block the registry lives in) has a
+ * committed page decommitted and later re-committed, the engine's contents are
+ * gone -- Linux' PROT_NONE keeps them. Both the registry array and its header
+ * sit in OC window 1/2 in #370 (0x4158231010, 0x4190000190).
+ *
+ * So #371 logs every OC commit, decommit, alloc and free with its caller, and
+ * marks the ones that touch the registry's data range. These two values are
+ * published by the sampler below; they are zero until the array exists, which
+ * is why the arena log is not filtered to them: the events that matter start
+ * at boot.
+ */
+__attribute__((used)) volatile uintptr_t nx371_reg_base;
+__attribute__((used)) volatile uintptr_t nx371_reg_len;
+
 static void *nx_reg365_thread(void *arg) {  const uintptr_t ub = (uintptr_t)arg;
   extern uintptr_t nx_md365_base(void);
   extern uintptr_t nx_md366_base(void);
@@ -1288,6 +1319,8 @@ static void *nx_reg365_thread(void *arg) {  const uintptr_t ub = (uintptr_t)arg;
       count = *(uintptr_t volatile *)(hdr + 16);
       cap   = *(uintptr_t volatile *)(hdr + 24);
     }
+    nx371_reg_base = data;
+    nx371_reg_len  = (data && count <= 4096) ? (uintptr_t)count * 8u : 0;
     uintptr_t nulls = 0, first = ~(uintptr_t)0, d0 = 0, d63 = 0;
     if (data && (data & 7) == 0 && count <= 4096 &&
         nx365_readable(data, (size_t)count * 8u + 16u)) {
@@ -1333,6 +1366,25 @@ static void *nx_reg365_thread(void *arg) {  const uintptr_t ub = (uintptr_t)arg;
               (unsigned long long)nulls, (long long)first,
               (unsigned long long)d0, (unsigned long long)d63,
               (unsigned long long)mb, magic);
+      /* #371: a data pointer that changed is a grown array. Count the live
+       * pointers just BEFORE it: if the "missing" head is sitting there, the
+       * header's data field is shifted and nothing was zeroed; if the words
+       * before it are zero too, a page really was re-zeroed in place. */
+      if (data && data != p_data && nx365_readable(data - 512u, 512u)) {
+        unsigned pre = 0;
+        for (int k = 1; k <= 64; k++) {
+          uintptr_t w = *(uintptr_t volatile *)(data - (uintptr_t)k * 8u);
+          if (w) pre++;
+        }
+        fprintf(f, "[reg371] t=%d data=0x%llx pre_nz=%u/%u w-8=0x%llx w-16=0x%llx "
+                   "w-24=0x%llx cap=%llu\n",
+                tick, (unsigned long long)data, pre, 64u,
+                (unsigned long long)*(uintptr_t volatile *)(data - 8),
+                (unsigned long long)*(uintptr_t volatile *)(data - 16),
+                (unsigned long long)*(uintptr_t volatile *)(data - 24),
+                (unsigned long long)cap);
+        fflush(f);
+      }
       fflush(f);
       lines++; have = 1;
       p_hdr = hdr; p_data = data; p_count = count;

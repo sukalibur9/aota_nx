@@ -2282,6 +2282,49 @@ static int c288_qual(size_t length, int prot, int flags) {
          prot == BIONIC_PROT_NONE;
 }
 
+/* ---------------------------------------------------------------------------
+ * Build #371: who zeroes the registry?
+ *
+ * #370 (reg365.log) shows the message registry losing a PREFIX while it is
+ * being filled: count=48 with 32 leading NULLs, then count=68 with 64 leading
+ * NULLs -- entries appended between those samples survive, so a page holding
+ * live pointers was written with zeros twice. Its array is inside an OC
+ * window (0x4158231010 in the "[mmap] 319 MB -> [OC reserve]" block), and no
+ * log in runs/ has a single "[mmap] MAP_FIXED" line, so mmap_fake's
+ * `memset(addr,0,length)` on the FIXED path never runs.
+ *
+ * Every remaining zeroing site is here, in the OC arena:
+ *   - oc_map_fresh_locked memsets each page it maps via svcMapMemory;
+ *   - oc_decommit_locked really unmaps pages on mprotect(PROT_NONE), so a
+ *     later re-commit starts from zeros (Linux' PROT_NONE keeps contents);
+ *   - oc_free_locked decommits a munmap'ed block before clearing its bits.
+ * This logs those events (bounded) and flags any that touch the registry data
+ * range the sampler in main.c publishes in nx371_reg_base/nx371_reg_len.
+ * ------------------------------------------------------------------------- */
+extern volatile uintptr_t nx371_reg_base, nx371_reg_len;
+static uintptr_t oc371_reg(void) { return (uintptr_t)nx371_reg_base; }
+static int oc371_hits_reg(uintptr_t a, size_t n) {
+  uintptr_t r = oc371_reg();
+  size_t rl = (size_t)nx371_reg_len;
+  if (!r || !n) return 0;
+  if (rl < 8) rl = 8;
+  return a < r + rl && a + n > r;
+}
+static void oc371_event(const char *tag, uintptr_t a, size_t n, unsigned prot,
+                        void *caller) {
+  static unsigned ev_n = 0;
+  static unsigned skipped = 0;
+  if (ev_n >= 240) {
+    if (skipped++ < 1) debugPrintf("[oc371] event log full (240 lines) -- further events dropped\n");
+    return;
+  }
+  ev_n++;
+  debugPrintf("[oc371] #%u %s addr=0x%llx len=%zu prot=0x%x caller=%p reg=0x%llx%s\n",
+              ev_n, tag, (unsigned long long)a, n, prot, caller,
+              (unsigned long long)oc371_reg(),
+              oc371_hits_reg(a, n) ? "  ** REGISTRY **" : "");
+}
+
 /* gpu_arena.c: heap headroom (287) + top m145 caller (288) for the census line. */
 extern void mem287_heap_mb(unsigned *used_mb, unsigned *free_mb);
 extern void mem340_heap_detail(unsigned *ordblks, unsigned *keepcost_kb);   /* #340 */
@@ -2317,8 +2360,7 @@ static void *oc_alloc_locked(size_t len, size_t *got) {
           *got = need * MMAP_PAGE; return W->base + i * MMAP_PAGE;
         }
         for (size_t k = 0; k < p1_need; k++) W->used[i + k] = 1;
-        *got = p1_need * MMAP_PAGE; return W->base + i * MMAP_PAGE;
-      }
+        *got = p1_need * MMAP_PAGE; return W->base + i * MMAP_PAGE;      }
     }
   }
   for (int w = 0; w < oc_nwin; w++) {                          // pass 2: tail slot
@@ -2420,6 +2462,8 @@ static size_t oc_map_fresh_locked(OcWin *W, size_t first, size_t run, size_t *fa
            oc_map_fresh_locked(W, first + half, run - half, failed);
   }
   memset(dst, 0, run * MMAP_PAGE);   // freshly committed anon must read as zero
+  /* #371: this memset is the only place a whole OC page range is cleared. */
+  oc371_event("freshmemset", (uintptr_t)dst, run * MMAP_PAGE, 0, NULL);
   for (size_t k = 0; k < run; k++) {
     W->committed[first + k] = 1;
     W->srcpg[first + k] = srcpg + (uint32_t)k;
@@ -2446,6 +2490,15 @@ static int oc_commit_locked(void *addr, size_t len) {
   size_t first = ((uint8_t *)addr - W->base) / MMAP_PAGE;
   size_t cnt   = (len + MMAP_PAGE - 1) / MMAP_PAGE;
   if (first + cnt > W->pages) cnt = W->pages - first;
+  /* #371: a commit range that is already committed is skipped page by page,
+   * so it cannot zero live data; log it anyway because the accounted state is
+   * what a later decommit/re-commit decision depends on. */
+  { size_t part = 0;
+    for (size_t k = 0; k < cnt; k++) if (W->committed[first + k]) part++;
+    if (part && (part == cnt || oc371_hits_reg((uintptr_t)addr, len)))
+      oc371_event(part == cnt ? "commit-all-live" : "commit-partly-live",
+                  (uintptr_t)addr, len, (unsigned)part, NULL);
+  }
   size_t failed = 0;
   size_t i = 0;
   while (i < cnt) {
@@ -2506,6 +2559,8 @@ static int oc_commit_locked(void *addr, size_t len) {
 static void oc_decommit_locked(void *addr, size_t len) {
   OcWin *W = oc_win_of(addr);
   if (!W || !oc_pool_next) return;
+  /* #371: discards the page contents (Linux PROT_NONE would keep them). */
+  oc371_event("decommit", (uintptr_t)addr, len, 0, NULL);
   size_t off   = (size_t)((uint8_t *)addr - W->base);
   size_t first = (off + MMAP_PAGE - 1) / MMAP_PAGE;   /* partial head page stays */
   size_t lastx = (off + len) / MMAP_PAGE;
@@ -2560,6 +2615,8 @@ static void oc_free_locked(void *addr, size_t len) {
   size_t cnt   = (len + MMAP_PAGE - 1) / MMAP_PAGE;
   if (first + cnt > W->pages) cnt = W->pages - first;
   size_t was_used = 0, was_comm = 0;
+  /* #371: a munmap of an OC range hands committed pages back to the pool. */
+  oc371_event("munmap-oc", (uintptr_t)addr, len, 0, NULL);
   for (size_t i = 0; i < cnt; i++) {
     if (W->used[first + i]) was_used++;
     if (W->committed[first + i]) was_comm++;
@@ -3599,6 +3656,10 @@ int mprotect_fake(void *addr, size_t len, int prot) {
     // OC reservation being committed/decommitted. PROT_NONE releases the backing
     // pool page for reuse (see oc_decommit_locked); RW commits it.
     {
+      /* #371: caller is the engine here (mprotect_fake is exported to it), so
+       * this line names the libunity code that asks for the protect change. */
+      oc371_event(prot == BIONIC_PROT_NONE ? "mprotect-none" : "mprotect-rw",
+                  (uintptr_t)addr, len, (unsigned)prot, __builtin_return_address(0));
       mutexLock(&g_mmap_lock);
       if (prot == BIONIC_PROT_NONE) oc_decommit_locked(addr, len);   /* recycle */
       else if (oc_commit_locked(addr, len)) {
