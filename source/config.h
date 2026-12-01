@@ -173,7 +173,12 @@
  * asset read cache 24 -> 6 MB) puts ~140 MB free at that point. The driver
  * keeps 147 MB (was 195 MB), still above the ~60-80 MB listed above. If a
  * later log shows GPU allocation failures, put this back to 96. */
-#define GFX_RESERVE_MB      48u
+/* #376: 48 -> 192. #375's creport caught the process with the newlib heap at
+ * 1649/15 MB while Mesa was blocked in nvMapCreate for a texture upload: the
+ * heap had eaten the memory the GPU driver needs for nvmap. Give the driver
+ * ~290 MB of headroom back (the comment above says to raise this when a log
+ * shows GPU allocation problems -- this run shows one that hangs, not fails). */
+#define GFX_RESERVE_MB      192u
 
 // Overcommit (alias-region) mode: reserve a big *virtual* window (PROT_NONE
 // costs only address space) and commit physical pages on demand -- true

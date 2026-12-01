@@ -1510,6 +1510,9 @@ static void *nx_jobsnoop_thread(void *arg) {
        * stack into its guard page in #333. They are bss now and print here. */
       { extern void lock292_dump(FILE *f); lock292_dump(sf); }
       { extern void mutex179_dump(FILE *f); mutex179_dump(sf); }
+      /* #376: every nvmap create Mesa asked for, with its size and the heap
+       * headroom at that moment (a request that never returned is marked). */
+      { extern void nv376_dump(FILE *f); nv376_dump(sf); }
       /* #311: NULL message-registry entries skipped by the loop trampoline. */
       { extern void msg311_dump(FILE *f); msg311_dump(sf); }
       /* #315: NULL registry slots compacted just before the introsort. */

@@ -898,6 +898,88 @@ void mem340_heap_detail(unsigned *ordblks, unsigned *keepcost_kb) {
   if (keepcost_kb) *keepcost_kb = (unsigned)((unsigned)mi.keepcost >> 10);
 }
 
+/* ---- build #376: who asks nvmap for memory, and how much --------------------
+ * Test #375's Atmosphere report answered the question #374 could not: every
+ * thread is parked, and the one thread with a real stack is sitting in
+ *
+ *   svcSendSyncRequest <- nvIoctl <- nvioctlNvmap_Create <- nvMapCreate
+ *     <- nouveau_bo_new <- nvc0_miptree_transfer_map
+ *     <- u_default_texture_subdata <- st_TexSubImage
+ *
+ * i.e. a texture upload from Mesa is waiting for an nvmap-create reply that
+ * never comes, and the render loop waits for that thread. At the same moment
+ * the last snoop sample read heap=1649/15 MB -- the newlib heap was out of
+ * room -- so the size of that nvmap request decides the next move: if it is a
+ * few MB the request itself is broken (heap pressure is incidental), if it is
+ * tens of MB the driver is being asked for memory the process has already
+ * eaten.
+ *
+ * The record is written BEFORE the ioctl, so a request that never returns
+ * still leaves its size/address/heap on the snoop line, which is the only
+ * channel that has survived every run. No I/O happens here: a bss ring plus a
+ * rate-limited debugPrintf line (only when the heap is nearly gone). */
+#define NV376_RING 24
+#define NV376_RC_HUNG 0xdeadbeefu
+
+typedef struct {
+  u32 size, align, kind, cacheable;
+  uintptr_t cpu;
+  u32 rc;                 /* NV376_RC_HUNG while the call is outstanding */
+  unsigned heap_used, heap_free;
+} nv376_rec;
+
+static nv376_rec nv376_ring[NV376_RING];
+static volatile unsigned nv376_n;
+static volatile unsigned nv376_log_budget = 160;
+
+Result __real_nvMapCreate(NvMap *m, void *cpu_addr, u32 size, u32 align,
+                          NvKind kind, bool is_cpu_cacheable);
+
+Result __wrap_nvMapCreate(NvMap *m, void *cpu_addr, u32 size, u32 align,
+                          NvKind kind, bool is_cpu_cacheable) {
+  unsigned hu = 0, hf = 0;
+  mem287_heap_mb(&hu, &hf);
+  unsigned i = nv376_n++;
+  if (i < NV376_RING) {
+    nv376_rec *r = &nv376_ring[i];
+    r->size = size; r->align = align; r->kind = (u32)kind;
+    r->cacheable = is_cpu_cacheable ? 1u : 0u;
+    r->cpu = (uintptr_t)cpu_addr;
+    r->rc = NV376_RC_HUNG;
+    r->heap_used = hu; r->heap_free = hf;
+  }
+  if (hf < 64u && nv376_log_budget) {
+    nv376_log_budget--;
+    debugPrintf("[nv376] map create size=%u KB align=0x%x kind=%u cache=%d "
+                "cpu=%p heap=%u/%u MB\n",
+                size >> 10, align, (unsigned)kind, (int)is_cpu_cacheable,
+                cpu_addr, hu, hf);
+  }
+  Result rc = __real_nvMapCreate(m, cpu_addr, size, align, kind, is_cpu_cacheable);
+  if (i < NV376_RING) nv376_ring[i].rc = rc;
+  return rc;
+}
+
+void nv376_dump(FILE *f) {
+  if (!f) return;
+  unsigned n = nv376_n;
+  fprintf(f, "[nv376] map create calls=%u backtrace-recorded=1\n", n);
+  for (unsigned i = 0; i < n && i < NV376_RING; i++) {
+    nv376_rec *r = &nv376_ring[i];
+    if (r->rc == NV376_RC_HUNG)
+      fprintf(f, "[nv376] #%u HUNG size=%u KB align=0x%x kind=%u cache=%u cpu=%p "
+                 "heap=%u/%u MB (this call never returned)\n",
+              i, r->size >> 10, r->align, r->kind, r->cacheable,
+              (void *)r->cpu, r->heap_used, r->heap_free);
+    else
+      fprintf(f, "[nv376] #%u size=%u KB align=0x%x kind=%u cache=%u cpu=%p rc=0x%x "
+                 "heap=%u/%u MB\n",
+              i, r->size >> 10, r->align, r->kind, r->cacheable,
+              (void *)r->cpu, r->rc, r->heap_used, r->heap_free);
+  }
+  fflush(f);
+}
+
 /* Build #288: top m145 caller for the [census288] line (libc_shim.c). Returns
  * the caller address holding the most live bytes among >=4MB allocations, or
  * 0 if the table is empty. Mirrors mem150_gather's top-caller loop. */

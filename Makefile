@@ -55,7 +55,7 @@ LDFLAGS  = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $
            -Wl,--wrap,free -Wl,--wrap,malloc -Wl,--wrap,memalign -Wl,--wrap,calloc \
            -Wl,--wrap,realloc -Wl,--wrap,memmove -Wl,--wrap,memcpy \
            -Wl,--wrap,nwindowDequeueBuffer -Wl,--wrap,nwindowQueueBuffer \
-           -Wl,--wrap,nwindowCancelBuffer
+           -Wl,--wrap,nwindowCancelBuffer -Wl,--wrap,nvMapCreate
 
 # ---- ffmpeg, for the two cutscenes (os_video.c) -----------------------------
 # The Room: Old Sins plays Ending.mp4 and Eyeball_argument.mp4 through the
