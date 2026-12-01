@@ -863,6 +863,18 @@ static void wedge330_main(void *unused) {
   (void)unused;
   uint64_t last_change = now_tick();
   unsigned long last_queued = log_ring_queued();
+  /* #375: frame progress and SD-flush progress, tracked separately from the
+   * producer counter. Test #374 showed why the producer counter alone is not a
+   * liveness test: the futex/timer traces keep feeding the ring while the game
+   * is stuck, so `q != last_queued` stayed true forever and this catcher never
+   * fired -- and the run ended with every channel (debug, snoop, sentinel, wd,
+   * xdraw) going silent at the same instant, i.e. the fs data path died, not
+   * the producers. A frame that does not advance, or a flusher tick that never
+   * completes, is what actually means "this process is not making progress". */
+  int last_frame = g_frame;
+  uint64_t last_frame_change = now_tick();
+  unsigned long long last_flush = log_flush_seq();
+  uint64_t last_flush_change = now_tick();
   for (;;) {
     svcSleepThread(250ull * 1000ull * 1000ull);
     int fr = g_frame;
@@ -877,23 +889,46 @@ static void wedge330_main(void *unused) {
       for (;;) svcSleepThread(1000000000ULL);
     }
     unsigned long q = log_ring_queued();
-    if (q != last_queued) {          /* a thread logged: still alive */
+    if (q != last_queued) {          /* a thread logged: producers put data in */
       last_change = now_tick();
       last_queued = q;
-      continue;
+    }
+    if (fr != last_frame) {          /* the render loop returned a frame */
+      last_frame = fr;
+      last_frame_change = now_tick();
+    }
+    { /* the flusher completes a write at least once a second while fs is up */
+      unsigned long long fs = log_flush_seq();
+      if (fs != last_flush) {
+        last_flush = fs;
+        last_flush_change = now_tick();
+      }
     }
     uint64_t idle = now_tick() - last_change;
+    uint64_t frame_idle = now_tick() - last_frame_change;
+    uint64_t flush_idle = now_tick() - last_flush_change;
     /* #333: 45 s -> 15 s. Tests #329-#332 all produced NO crash report even
      * though this catcher fires after 45 s of complete silence: the frames
      * that would have told us where every thread sits never existed because
      * the run was over (or reset) first. 15 s is still far longer than any
      * legitimate frame-0 stall and short enough to be reached while the user
      * is still looking at the black screen. */
-    if (tick_to_ns(idle) >= 15000000000ull) {
-      xd_stage_raw("stage:wedge-fire");   /* #332: did the catcher run at all? */
+    /* #375: NO I/O BEFORE THE FAULT. #374 armed a raw `stage:wedge-fire` write
+     * here, and when the fs session is the thing that died that write never
+     * returns: the catcher hangs one line before the fault, so the run again
+     * produced no creport. The fault itself must be the first thing that
+     * happens. Triggers, all measured on state the catcher reads from RAM:
+     *   - no frame progress for 30 s  (Unity's loop is not returning)
+     *   - flusher silent for 12 s     (the fs/SD data path is dead)
+     *   - producers silent for 45 s   (nothing in the process is doing work) */
+    int trigger = 0;
+    if (tick_to_ns(frame_idle) >= 30000000000ull) trigger = 1;
+    else if (tick_to_ns(flush_idle) >= 12000000000ull) trigger = 2;
+    else if (tick_to_ns(idle) >= 45000000000ull) trigger = 3;
+    if (trigger) {
       g_wedge_break = 1;             /* handler: no fs dump, break now */
-      wedge330_fault(0x30333321ul,   /* "!330" magic */
-                     (unsigned long)(tick_to_ns(idle) / 1000000ull),
+      wedge330_fault(0x30333321ul | ((unsigned long)trigger << 8),
+                     (unsigned long)(tick_to_ns(frame_idle) / 1000000ull),
                      log_flush_seq(), (unsigned long)fr,
                      q, log_dropped_lines());
     }
