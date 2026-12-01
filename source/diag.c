@@ -460,6 +460,20 @@ static void dump_emit(const char *fmt, ...) {
   }
 }
 
+/* #374: is `pc` (or the instruction just before/after it) an `svc #0`?
+ * Layout-independent, so it survives every text-size change; a libnx svc stub
+ * is `movz x8, #n; svc #0; ret`, and a thread paused in one is inside the
+ * kernel, not inside our wrapper logic. */
+static int d374_in_svc(uint64_t pc) {
+  for (int d = -1; d <= 1; d++) {
+    uint64_t a = pc + (uint64_t)(4 * d);
+    MemoryInfo mi; u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R)) continue;
+    if (*(const uint32_t *)(uintptr_t)a == 0xd4000001u) return 1;
+  }
+  return 0;
+}
+
 static void dump_thread_context(const char *name, const ThreadContext *ctx) {
   char a[40], b[40];
   resolve_addr(a, sizeof a, ctx->pc.x);
@@ -467,10 +481,19 @@ static void dump_thread_context(const char *name, const ThreadContext *ctx) {
   dump_emit("[wd]   %s  PC=%s  LR=%s\n", name, a, b);
   /* Build #107: if the main thread is parked inside OUR wrapper (NRO) during a
    * stall, that's the smoking gun -- Unity called into our shim and never came
-   * back. Make it unmissable. */
+   * back. Make it unmissable.
+   * Build #374: an NRO PC in the svc stubs is NOT that -- it is a thread waiting
+   * on the kernel (sleep/IPC), which is exactly what a healthy frame looks like
+   * too. #373's dump #1 read PC=svcSendSyncRequest and printed "shim hang",
+   * which sent this hunt after our own sync code while the thread was simply
+   * inside an fs request. Detect the `svc #0` opcode instead of guessing from
+   * the address so the banner stops lying. */
   if ((strstr(name, "Main") || strstr(name, "main")) &&
       g_nro_size && ctx->pc.x >= g_nro_base && ctx->pc.x < g_nro_base + g_nro_size) {
-    dump_emit("[wd]   >>> MAIN THREAD PARKED IN WRAPPER CODE (%s) -- shim hang, not Unity <<<\n", a);
+    if (d374_in_svc(ctx->pc.x))
+      dump_emit("[wd]   >>> MAIN THREAD IN A SYSCALL (svc) at %s -- kernel wait/IPC, NOT a shim hang <<<\n", a);
+    else
+      dump_emit("[wd]   >>> MAIN THREAD PARKED IN WRAPPER CODE (%s) -- shim hang, not Unity <<<\n", a);
   }
   dump_emit("[wd]     SP=0x%llx FP=0x%llx X0=0x%llx X1=0x%llx X2=0x%llx\n",
               (unsigned long long)ctx->sp, (unsigned long long)ctx->fp,
@@ -580,6 +603,18 @@ static void snapshot_thread(DiagThread *t) {
       else
         dump_emit("[wd327] snap %s: RUNNING inside an fs request -- NOT paused "
                   "(a pause there wedges fsdev, #304)\n", t->name[0] ? t->name : "?");
+    } else if (R_FAILED(mgr) && t->wait_kind == DIAG_W_NONE) {
+      /* #374: NEVER pause the main thread here. #304 forbids pausing a thread
+       * inside an fs IPC request (it leaves the FS service holding that
+       * session, and every later SD write blocks forever), and #373 proved the
+       * in_fs/f-test cannot be trusted for the main thread: dump #1 of test
+       * #373 paused it with PC=svcSendSyncRequest, LR=fsFileWrite+0xf4 -- a
+       * pause inside fs, exactly the case #304 forbids. The log then died
+       * mid-run. A pause-free read only answers for a thread the kernel has
+       * already stopped, so for a running main thread the honest answer is
+       * "no context"; the leg is left out instead of poisoning the run. */
+      dump_emit("[wd374] snap %s: RUNNING userspace/or in fs -- NOT paused "
+                "(#304: a pause inside fs wedges fsdev)\n", t->name[0] ? t->name : "?");
     } else if (R_FAILED(mgr)) {
       Result pr = svcSetThreadActivity(t->handle, ThreadActivity_Paused);
       Result gr = R_SUCCEEDED(pr) ? svcGetThreadContext3(&mctx, t->handle) : pr;
@@ -831,7 +866,14 @@ static void wedge330_main(void *unused) {
   for (;;) {
     svcSleepThread(250ull * 1000ull * 1000ull);
     int fr = g_frame;
-    if (fr > 0) {                    /* a frame rendered: disarmed for good */
+    /* #374: frame 1, not frame 0, is where the black screen lives (#370-#373 all
+     * stop with frame=1 and nativeRender frame=1 never returning). Disarming on
+     * the first returned frame made this catcher miss every one of them, so a
+     * stalled frame 1 produced no creport and no per-thread PC. Keep it armed
+     * until frame 2 has returned: a stall at frame 1 then faults after 15 s and
+     * Atmosphere's crash reporter -- a separate process with its own fs session
+     * -- lists every thread's PC and stack even when our fs log is dead. */
+    if (fr >= 2) {                   /* frame 2 rendered: disarmed for good */
       for (;;) svcSleepThread(1000000000ULL);
     }
     unsigned long q = log_ring_queued();
