@@ -345,6 +345,21 @@ static int xd_readable(uintptr_t addr, size_t len) {
   return 1;
 }
 
+/* #377: is `addr` a plausible executable entry? Unity's list getter
+ * branches to a per-list "not found" callback; in #376 that field held a
+ * rodata string address (pc=libunity+0x110e3f, esr=0x8a000000 = PC alignment
+ * fault, far=0x0f77682e3f), so branching to it killed the main thread in the
+ * middle of frame 1. A real callback is 4-byte aligned and lives in a code
+ * segment; anything else must answer "not found" instead of being called. */
+int xd_exec_ok(uintptr_t addr) {
+  if (!addr || (addr & 3u)) return 0;
+  MemoryInfo mi; u32 pi;
+  if (R_FAILED(svcQueryMemory(&mi, &pi, addr))) return 0;
+  if (mi.type != MemType_CodeStatic && mi.type != MemType_CodeMutable) return 0;
+  if (!(mi.perm & Perm_X)) return 0;
+  return addr < (uintptr_t)mi.addr + mi.size ? 1 : 0;
+}
+
 /* "libunity.so+0x1234" style annotation; falls back to raw hex.
  * #305: hand-formatted -- snprintf may allocate through vfprintf. */
 static const char *xd_sym(u64 v, char *buf, size_t n) {

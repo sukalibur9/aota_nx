@@ -2509,6 +2509,8 @@ typedef struct {
   intptr_t  nd_idx;
   uintptr_t nd_count;
   uintptr_t nd_obj;
+  uintptr_t badcb;    /* #377: callback is not code -> returned 0 instead */
+  uintptr_t badcb_val;
 } msg364_rec;
 __attribute__((used)) msg364_rec msg364_r;
 volatile uint64_t nx_ret_msg364_after;  /* -> libunity+0xc43ddc */
@@ -2538,6 +2540,30 @@ __attribute__((used, noinline)) static int nx_msg364_route(void *obj, int idx, i
  * so the stock "not found" path branched to address 0. Record it and answer
  * "not found" (x0=0) instead of jumping to NULL. The record is printed by the
  * snoop thread, so this path stays I/O-free. */
+/* #377: a callback field is only branched to when it is really code. Test #376
+ * (xdraw.log) faulted with esr=0x8a000000 (PC alignment), pc=libunity+0x110e3f
+ * and far=x4=0x0f77682e3f -- both inside the string
+ * "...UnityEngine.AndroidJavaObject..." -- right after this getter's
+ * "idx<0 -> default" path loaded the callback from [list+64]. A rodata pointer
+ * is not a callback: answer "not found" (x0=0) instead of jumping to it. */
+extern int xd_exec_ok(uintptr_t addr);
+__attribute__((used, noinline)) static int nx_msg364_defok(uintptr_t cb) {
+  return xd_exec_ok(cb);
+}
+
+__attribute__((used, noinline)) static void nx_msg364_badcb(void *obj, int idx,
+                                                           int count, uintptr_t cb) {
+  if (!msg364_r.badcb) {
+    msg364_r.nd_idx = idx;
+    msg364_r.nd_count = (uintptr_t)count;
+    msg364_r.nd_obj = (uintptr_t)obj;
+    msg364_r.badcb_val = cb;
+    debugPrintf("[msg364] default callback 0x%llx is not code (idx=%d count=%d) -> not found\n",
+                (unsigned long long)cb, idx, count);
+  }
+  msg364_r.badcb++;
+}
+
 __attribute__((used, noinline)) static void nx_msg364_nulldef(void *obj, int idx, int count) {
   if (!msg364_r.nulldef) {
     msg364_r.nd_idx = idx;
@@ -2574,10 +2600,17 @@ __attribute__((naked)) static void nx_tramp_msg364(void) {
     "ldr x16, [x16, :lo12:nx_ret_msg364_after]\n"
     "br x16\n"                          /* -> 0xc43ddc */
     ".Lmsg364_def:\n"
+    /* #377: only branch to the callback when it is really code; a rodata
+     * pointer here was a PC alignment fault in #376. */
+    "ldr x4, [sp, #32]\n"
+    "cbz x4, .Lmsg364_nulldef\n"
+    "mov x0, x4\n"
+    "bl nx_msg364_defok\n"
+    "cbz w0, .Lmsg364_badcb\n"
+    "b .Lmsg364_def_call\n"
     /* #368: no default callback means the stock tail call `br x4` leaves for
      * address 0. Answer "not found" instead (x0=0). */
-    "ldr x4, [sp, #32]\n"
-    "cbnz x4, .Lmsg364_def_call\n"
+    ".Lmsg364_nulldef:\n"
     "ldr x0, [sp, #40]\n"               /* list object */
     "ldr w1, [sp, #16]\n"               /* index */
     "ldr w2, [sp, #48]\n"               /* count */
@@ -2597,17 +2630,33 @@ __attribute__((naked)) static void nx_tramp_msg364(void) {
     "adrp x16, nx_ret_msg364_def\n"
     "ldr x16, [x16, :lo12:nx_ret_msg364_def]\n"
     "br x16\n"                          /* -> 0xc43de4, x4 still the default */
+    ".Lmsg364_badcb:\n"
+    "ldr x0, [sp, #40]\n"               /* list object */
+    "ldr w1, [sp, #16]\n"               /* index */
+    "ldr w2, [sp, #48]\n"               /* count */
+    "ldr x3, [sp, #32]\n"               /* the non-code callback */
+    "adrp x16, nx_msg364_badcb\n"
+    "add x16, x16, :lo12:nx_msg364_badcb\n"
+    "blr x16\n"
+    "mov x0, xzr\n"
+    "ldr x30, [sp, #56]\n"
+    "add sp, sp, #0x60\n"
+    "ret\n"                              /* "not found", nothing is called */
   );
 }
 
 void msg364_dump(FILE *f) {
-  if (!f || (!msg364_r.calls && !msg364_r.neg && !msg364_r.nulldef)) return;
+  if (!f || (!msg364_r.calls && !msg364_r.neg && !msg364_r.nulldef &&
+             !msg364_r.badcb)) return;
   fprintf(f, "[msg364] get-guard calls=%llu neg=%llu first_idx=%lld first_count=%llu\n",
           (unsigned long long)msg364_r.calls, (unsigned long long)msg364_r.neg,
           (long long)msg364_r.first_idx, (unsigned long long)msg364_r.first_count);
   fprintf(f, "[msg364] nulldef=%llu nd_idx=%lld nd_count=%llu nd_obj=0x%llx\n",
           (unsigned long long)msg364_r.nulldef, (long long)msg364_r.nd_idx,
           (unsigned long long)msg364_r.nd_count, (unsigned long long)msg364_r.nd_obj);
+  fprintf(f, "[msg364] badcb=%llu val=0x%llx\n",
+          (unsigned long long)msg364_r.badcb,
+          (unsigned long long)msg364_r.badcb_val);
   fflush(f);
 }
 
