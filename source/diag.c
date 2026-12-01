@@ -606,8 +606,41 @@ static void snapshot_thread(DiagThread *t) {
     return;
   }
 
-  /* Non-main threads: only one parked in our own sync shim may be paused. */
-  if (t->wait_kind == DIAG_W_NONE) return;
+  /* Build #373: the frame-1 stall's loader threads are ALIVE, not parked, so
+   * #304's "parked threads only" rule left them with no PC at all (#372: the
+   * Loading.PreloadManager row had d_spin=136 and no context line, so nothing
+   * in the log said where frame 1 was stuck). Read the context WITHOUT pausing
+   * first: a thread sitting in a syscall -- our futex poll sleeps in
+   * svcSleepThread -- answers svcGetThreadContext3 while it is stopped that
+   * way, which costs the game nothing and cannot wedge fsdev. Only if that
+   * read fails is the thread executing userspace code, and then #304/#327 still
+   * forbid a pause while it is inside an fs request. */
+  {
+    ThreadContext c0;
+    if (R_SUCCEEDED(svcGetThreadContext3(&c0, t->handle))) {
+      g_dump_len = 0; g_dump_buf[0] = 0;
+      dump_emit("[wd373] snap %s: context read WITHOUT pausing (stopped in a "
+                "syscall)\n", t->name[0] ? t->name : "?");
+      g_scan_stack = 1;
+      dump_thread_context(t->name[0] ? t->name : "?", &c0);
+      g_scan_stack = 0;
+      wd290_write_raw(g_dump_buf, g_dump_len);
+      debugPrintf("%s", g_dump_buf);
+      return;
+    }
+    if (t->in_fs || t->fs_depth > 0) {
+      wd290_log("[wd373] snap %s: RUNNING inside fs %s '%s' -- NOT paused "
+                "(a pause there wedges fsdev, #304)\n",
+                t->name[0] ? t->name : "?", t->fs_op, t->fs_path);
+      return;
+    }
+    if (t->wait_kind == DIAG_W_NONE) {
+      wd290_log("[wd373] snap %s: RUNNING userspace, not in a shim wait -- "
+                "NOT paused\n", t->name[0] ? t->name : "?");
+      return;
+    }
+  }
+  /* Parked in our own sync shim: safe to pause and read while stopped. */
 
   ThreadContext ctx;
   /* #292: if the dump hangs, the last marker names the thread it hung on. */
@@ -830,6 +863,24 @@ static void wedge330_main(void *unused) {
  * its file going quiet means EVERYTHING stopped -- not just the watchdog. */
 int diag_frame_now(void) { return g_frame; }
 
+/* Build #373: the sentinel outlives the watchdog (it takes no log lock and no
+ * diag lock), so give it the one thing #372's logs could not answer: WHERE the
+ * main and preload threads are while frame 1 never returns. Context is read
+ * WITHOUT pausing (see snapshot_thread); a failing read is reported as "busy",
+ * never forced with svcSetThreadActivity, so this witness cannot wedge fsdev. */
+static int d373_pc(const char *needle, uint64_t *pc, uint64_t *lr) {
+  for (int i = 0; i < DIAG_MAX_THREADS; i++) {
+    if (!g_threads[i].in_use || !g_threads[i].handle) continue;
+    if (g_threads[i].handle == threadGetCurHandle()) continue;
+    if (!needle || !strstr(g_threads[i].name, needle)) continue;
+    ThreadContext c;
+    if (R_FAILED(svcGetThreadContext3(&c, g_threads[i].handle))) return 0;
+    *pc = c.pc.x; *lr = c.lr;
+    return 1;
+  }
+  return 0;
+}
+
 static void sentinel_main(void *unused) {
   (void)unused;
   xd_stage_raw("stage:sentinel-start");   /* #332: raw, flushed, before any sleep */
@@ -845,9 +896,18 @@ static void sentinel_main(void *unused) {
    * process is gone. */
   for (int n = 1; n <= 2400; n++) {
     svcSleepThread(250ull * 1000ull * 1000ull);
-    char buf[64];
-    int len = snprintf(buf, sizeof buf, "[s292] alive n=%d frame=%d\n",
-                       n, diag_frame_now());
+    char buf[160];
+    uint64_t mpc = 0, mlr = 0, ppc = 0, plr = 0;
+    int mok = d373_pc("Main", &mpc, &mlr);
+    int pok = d373_pc("Preload", &ppc, &plr);
+    int len = snprintf(buf, sizeof buf,
+                       "[s292] alive n=%d frame=%d main=%s%llx/%llx "
+                       "pre=%s%llx/%llx\n",
+                       n, diag_frame_now(),
+                       mok ? "" : "busy,",
+                       (unsigned long long)mpc, (unsigned long long)mlr,
+                       pok ? "" : "busy,",
+                       (unsigned long long)ppc, (unsigned long long)plr);
     if (len > 0) { ssize_t w = write(fd, buf, (size_t)len); (void)w; }
   }
   close(fd);
