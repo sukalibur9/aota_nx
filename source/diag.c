@@ -967,10 +967,25 @@ static void wedge330_main(void *unused) {
      * write every second while fs is healthy (it is silent during a 20 s
      * asset load only if it is BLOCKED), so 5 s of fs silence is already a
      * hard "the fs path is gone" signal, not a slow-load false positive. */
+    /* #382: #381 proved those windows were far too short. Test #381 reached
+     * frame 1 and the first scene load ("Screen Fade", "Enums", the
+     * Internal-ErrorShader fallback) and then this catcher fired while
+     * Loading.PreloadManager was still WAITING inside fs (d_wait=932, i.e.
+     * actively reading). The creport in that zip shows the break address is
+     * our own svcBreak (aota_nx+0x9136f0), so #381 did NOT crash: it was
+     * killed here, mid-load. A first scene on SD can legitimately take a
+     * minute or more, so the windows are now wide enough that only a real
+     * wedge trips them, and the wait is visible in the log meanwhile. */
     int trigger = 0;
-    if (tick_to_ns(flush_idle) >= 5000000000ull) trigger = 2;
-    else if (tick_to_ns(frame_idle) >= 20000000000ull) trigger = 1;
-    else if (tick_to_ns(idle) >= 15000000000ull) trigger = 3;
+    if (tick_to_ns(flush_idle) >= 60000000000ull) trigger = 2;
+    else if (tick_to_ns(frame_idle) >= 120000000000ull) trigger = 1;
+    else if (tick_to_ns(idle) >= 120000000000ull) trigger = 3;
+    if (!trigger && tick_to_ns(frame_idle) >= 5000000000ull &&
+        (g_lb_catcher % 8u) == 0u)
+      debugPrintf("[wd292] still busy: frame=%d frame_idle=%llums "
+                  "fs_idle=%llums -- alive, not faulting\n",
+                  fr, (unsigned long long)(tick_to_ns(frame_idle) / 1000000ull),
+                  (unsigned long long)(tick_to_ns(flush_idle) / 1000000ull));
     if (trigger) {
       g_wedge_break = 1;             /* handler: no fs dump, break now */
       wedge330_fault(0x30333321ul | ((unsigned long)trigger << 8),
@@ -1166,8 +1181,9 @@ void diag_watchdog_start(void) {
     debugPrintf("[wd330] stall catcher threadCreate rc=0x%x\n", wrc);
     xd_stage("stage:wedge-created");
     if (R_SUCCEEDED(wrc))
-      debugPrintf("[wd330] stall catcher start rc=0x%x (faults after 45s at \
-frame 0 with no thread logging, so creport lists every thread)\n", threadStart(&w_thr));
+      debugPrintf("[wd330] stall catcher start rc=0x%x (faults only after 120s \
+with no frame progress AND 60s of fs silence; a slow scene load is left \
+alone and logged as 'still busy')\n", threadStart(&w_thr));
     xd_stage("stage:wedge-started"); }
   /* #318: third, session-independent witness (see alive2_main). */
   { static Thread a_thr;
