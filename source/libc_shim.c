@@ -48,6 +48,12 @@
 #include "diag.h"
 #include "vsync_fake.h"  /* Unity 6 vsync counter binding */
 
+/* #380: the asset read cache is 6 MB (RC_NBLOCK * RC_BLOCK below). A file much
+ * larger than that -- base.apk is 636 MB -- can never be helped by it, and the
+ * miss path used to hold its lock across every 64K SD read. Kept here because
+ * open_fake needs it long before the cache itself is defined. */
+#define RC_MAX_BYTES (8u * 1024u * 1024u)
+
 // ---------------------------------------------------------------------------
 // fortify (_chk) wrappers: ignore the object-size argument
 // ---------------------------------------------------------------------------
@@ -1743,8 +1749,11 @@ int open_fake(const char *path, int flags, ...) {
     { const char *b = strrchr(path ? path : "", '/');
       if (b && !strcmp(b, "/base.apk")) apk314_mark(fd); }
     struct stat _st;
-    if (fstat(fd, &_st) == 0)
+    if (fstat(fd, &_st) == 0) {
+      /* #380: keep the read cache off files larger than it can ever hold. */
+      if (_st.st_size > (off_t)RC_MAX_BYTES) rc_mark(fd, 0);
       debugPrintf("[io] open(%s,0x%x) -> %d size=%lld\n", path, flags, fd, (long long)_st.st_size);
+    }
     else
       debugPrintf("[io] open(%s,0x%x) -> %d size=?\n", path, flags, fd);
 #if TRACE_BUNDLE_IO
@@ -4067,6 +4076,10 @@ int vfprintf_fake(FILE *f, const char *fmt, va_list va) {
 #define RC_BLOCK   (64u * 1024)
 #define RC_NBLOCK  96u                  /* 96 * 64K = 6 MB (#350: was 384/24 MB) */
 #define RC_MAXFD   64
+/* #380: files larger than RC_MAX_BYTES (defined above, near the includes) are
+ * not cached: run #379's dump left a 571237-byte read of base.apk (636,721,763
+ * B against this 6 MB cache) as the only reader that never produced a byte, and
+ * the miss path held rc_lock across each of its 64K SD reads. */
 /* Build #355: the tag carries the fd's open GENERATION. (fd, blk) alone is not
  * an identity: open() hands the same small number straight back after a close,
  * so a block cached for the previous file on that number matched the new file's
@@ -4128,7 +4141,17 @@ static long rc_pread(int fd, void *buf, size_t count, uint64_t off) {
   rc_init();
   if (rc_state != 1 || !rc_cacheable[fd] || count == 0) return -1;
   size_t done = 0;
-  fx_lock(&rc_lock);
+  /* #380: bounded try-lock, never a blocking one. A blocking fx_lock here spins
+   * on svcSleepThread(0) with no way out, so one reader inside a slow SD read
+   * parks every other reader in the process -- a black screen that no log can
+   * explain (the wait is userspace, not a syscall). If the lock is busy the
+   * caller simply reads plainly: correct bytes, just uncached. */
+  int locked = 0;
+  for (int i = 0; i < 1000; i++) {
+    if (fx_trylock(&rc_lock)) { locked = 1; break; }
+    svcSleepThread(0);
+  }
+  if (!locked) return -1;
   diag_in_fs(1);   /* #327: the watchdog must not pause us inside these reads */
   while (done < count) {
     uint64_t abs = off + done;
@@ -4145,12 +4168,19 @@ static long rc_pread(int fd, void *buf, size_t count, uint64_t off) {
        * shared state and the next reader picked up the other thread's offset. */
       long saved = lseek(fd, 0, SEEK_CUR);
       if (lseek(fd, (long)(blk * RC_BLOCK), SEEK_SET) < 0) break;
+      /* #380: name the fill in the thread's fs fields, so a dump says which
+       * file and block a stuck SD read was serving (run #379 could only say
+       * "stat '/switch/aota'", which was the waiter, not the holder). */
+      char rop[32];
+      snprintf(rop, sizeof rop, "rcfill fd=%d", fd);
+      diag_fs_enter(rop, "64K block");
       size_t got = 0;
       while (got < RC_BLOCK) {
         long r = read(fd, slot + got, RC_BLOCK - got);
         if (r <= 0) break;
         got += (size_t)r;
       }
+      diag_fs_leave();
       if (saved >= 0) lseek(fd, saved, SEEK_SET);
       rc_tag[idx].fd = fd; rc_tag[idx].blk = blk; rc_tag[idx].len = (uint32_t)got;
       rc_tag[idx].gen = gen;
@@ -4197,12 +4227,19 @@ long read_fake(int fd, void *buf, size_t count) {
   }
   size_t total = 0;
   int tr = apk314_is(fd) ? apk314_begin("read*", fd, (long long)-1, (long long)count) : 0;
+  /* #380: name the request in the thread's fs fields (see imports.c). */
+  {
+    char rop[32];
+    snprintf(rop, sizeof rop, "read fd=%d", fd);
+    diag_fs_enter(rop, "plain read");
+  }
   while (total < count) {
     long r = read(fd, (char *)buf + total, count - total);
-    if (r < 0) { if (total) break; return -1; }
+    if (r < 0) { if (total) break; diag_fs_leave(); return -1; }
     if (r == 0) break; /* EOF */
     total += (size_t)r;
   }
+  diag_fs_leave();
   if (tr) apk314_done(tr, "read*", fd, (long long)total);
   if (twin_is(fd)) twin_log("read*", fd, (long)count, (long)total, buf);  /* #356 */
   if (count >= (1u << 20))

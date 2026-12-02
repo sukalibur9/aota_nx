@@ -608,11 +608,21 @@ static long pread_impl(int fd, void *buf, size_t n, long off) {
   if (cur < 0) { if (tr) apk314_done(tr, "pread", fd, -1); return -1; }
   if (lseek(fd, off, SEEK_SET) < 0) { if (tr) apk314_done(tr, "pread", fd, -1); return -1; }
   size_t total = 0;
+  /* #380: name this request for the watchdog. Run #379 could only say "inside
+   * fs stat '/switch/aota'" for the WAITER; the holder of the fsdev lock was
+   * an unnamed read, so the dump never said which file stalled. The cheap
+   * non-cached path (base.apk, data.unity3d) is exactly where that happens. */
+  {
+    char rop[48];
+    snprintf(rop, sizeof rop, "pread fd=%d off=%ld", fd, off);
+    diag_fs_enter(rop, "plain read");
+  }
   while (total < n) {                       /* loop: fsdev can short-read */
     long r = read(fd, (char *)buf + total, n - total);
     if (r <= 0) break;
     total += (size_t)r;
   }
+  diag_fs_leave();
   lseek(fd, cur, SEEK_SET);
   if (tr) apk314_done(tr, "pread", fd, (long long)total);
   watch_dump("pread", fd, (long)off, (long)n, buf, (long)total);
