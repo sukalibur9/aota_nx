@@ -2507,6 +2507,133 @@ static void nx_q372_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #381: the #380 crash is ARCore, not fs.
+ *
+ * Test #380 (xdraw.log) faulted inside the ARCore early update:
+ *
+ *   [xd] desc=0x101 pc=libunity.so+0xf9b8dc far=0 esr=92000005
+ *   [xd] lr=libunity.so+0x10d7a48   (return address of `bl 0xf9b8d8`)
+ *   x0=x19=0x22f46f4980, x8=0, x9=0
+ *
+ * 0xf9b8d8 is one of three "mark list entry" helpers that all start with
+ *   ldp x8, x9, [<obj>, #72]   ; x8 = container pointer, x9 = entry index
+ *   ldr x8, [x8]              ; x8 = container->data      <-- far=0 here
+ * and only then index the 0x20-byte entries. The object's container field is
+ * NULL, i.e. that subsystem never got its list allocated.
+ *
+ * Why this is the ARCore path: the only caller of 0x10d7978 (the exception
+ * raiser right above our frame, "Array" + ARCore strings) is 0xf48f80, the
+ * first frame of the #380 dump, and the two functions that reference
+ * "ARCoreManager::FireEarlyUpdate() failed to create a shared secondary main
+ * thread GLES context for use with the multi-threaded renderer." are 0x73befc
+ * and 0xc17e54 -- the very functions that host the #379 null-callback sites
+ * 0x73c1c0 and 0xc1808c. So #379's "a null callback is a no-op" is correct and
+ * it carried us past the callback into ARCore's own early update, which now
+ * trips over the session state that never existed (there is no ARCore on
+ * Switch; initializeGoogleAr already answers 0).
+ *
+ * A NULL container has no entry to mark, so the null branch re-executes
+ * nothing and resumes after the displaced words -- exactly the stock
+ * "nothing to do" outcome, without the deref. Every non-NULL container keeps
+ * the stock behaviour instruction for instruction (the four displaced words
+ * are copied into the stub verbatim).
+ * ------------------------------------------------------------------------- */
+typedef struct {
+  uint64_t hits;
+  uint64_t site_mask;
+} arc381_rec;
+__attribute__((used)) static arc381_rec arc381_r;
+
+__attribute__((used, noinline)) static void nx_arc381_hit(uint32_t site) {
+  arc381_r.hits++;
+  if (site < 64u) arc381_r.site_mask |= (1ull << site);
+  if (arc381_r.hits <= 8 || (arc381_r.hits & 255ull) == 0ull)
+    debugPrintf("[arc381] NULL container #%llu site=%u -> entry not marked\n",
+                (unsigned long long)arc381_r.hits, (unsigned)site);
+}
+
+#define NX_ARC381_SITES 3
+uint64_t nx_arc381_cont[NX_ARC381_SITES];   /* after the displaced words */
+uint64_t nx_arc381_skip[NX_ARC381_SITES];   /* NULL container: same place   */
+
+/* W0 = `ldp x8,x9,[<obj>,#72]` verbatim from the site; W1..W3 = the three
+ * words that follow it. x0/x1 are the caller's (0xf9b8ec tail-calls 0xf9b808
+ * with x0 = the object, the strh variant stores w1), x30 is the caller's
+ * return address -- all saved around the bounded log call. */
+#define NX_ARC381_STUB(n, noff, W0, W1, W2, W3)                               \
+  __attribute__((used, naked)) static void nx_arcstub381_##n(void) {          \
+    __asm__ volatile(                                                         \
+      "stp x0, x1, [sp, #-16]!\n"                                            \
+      "stp x16, x30, [sp, #-16]!\n"                                          \
+      W0 "\n"                                                                \
+      "cbnz x8, 1f\n"                                                        \
+      "mov w0, #" #n "\n"                                                    \
+      "adrp x16, nx_arc381_hit\n"                                            \
+      "add x16, x16, :lo12:nx_arc381_hit\n"                                  \
+      "blr x16\n"                                                            \
+      "ldp x0, x1, [sp], #16\n"                                              \
+      "ldp x16, x30, [sp], #16\n"                                            \
+      "adrp x17, nx_arc381_skip\n"                                           \
+      "add x17, x17, :lo12:nx_arc381_skip\n"                                 \
+      "ldr x17, [x17, #" noff "]\n"                                          \
+      "br x17\n"                                                             \
+      "1:\n"                                                                 \
+      W1 "\n" W2 "\n" W3 "\n"                                                \
+      "ldp x0, x1, [sp], #16\n"                                              \
+      "ldp x16, x30, [sp], #16\n"                                            \
+      "adrp x17, nx_arc381_cont\n"                                           \
+      "add x17, x17, :lo12:nx_arc381_cont\n"                                 \
+      "ldr x17, [x17, #" noff "]\n"                                          \
+      "br x17\n"                                                             \
+    );                                                                        \
+  }
+NX_ARC381_STUB(0, "0",  "ldp x8, x9, [x19, #72]", "ldr x8, [x8]",
+               "add x8, x8, x9, lsl #5", "ldr w9, [x8, #20]")
+NX_ARC381_STUB(1, "8",  "ldp x8, x9, [x0, #72]",  "ldr x8, [x8]",
+               "add x8, x8, x9, lsl #5", "mov w9, #-1")
+NX_ARC381_STUB(2, "16", "ldp x8, x9, [x0, #72]",  "ldr x8, [x8]",
+               "lsl x9, x9, #5", "strh w1, [x8, x9]")
+static void (*const nx_arc381_stub[NX_ARC381_SITES])(void) = {
+  nx_arcstub381_0, nx_arcstub381_1, nx_arcstub381_2,
+};
+
+static void nx_arc381_install(uintptr_t ub) {
+  static const uint32_t va[NX_ARC381_SITES] = { 0xf9b8b0u, 0xf9b8d8u, 0xf9b8f0u };
+  static const uint32_t exp[NX_ARC381_SITES][4] = {
+    { 0xa944a668u, 0xf9400108u, 0x8b091508u, 0xb9401509u },
+    { 0xa944a408u, 0xf9400108u, 0x8b091508u, 0x12800009u },
+    { 0xa944a408u, 0xf9400108u, 0xd37be929u, 0x78296901u },
+  };
+  /* resume after the four displaced words; the NULL branch resumes at the
+   * same address for site 2 (the strh variant ends in a plain ret). */
+  static const uint32_t cont[NX_ARC381_SITES] = { 0xf9b8c0u, 0xf9b8e8u, 0xf9b900u };
+  static const uint32_t skip[NX_ARC381_SITES] = { 0xf9b8c8u, 0xf9b8ecu, 0xf9b900u };
+  int hooked = 0, skipped = 0;
+  for (int i = 0; i < NX_ARC381_SITES; i++) {
+    const volatile uint32_t *cur = (const volatile uint32_t *)(ub + va[i]);
+    if (cur[0] != exp[i][0] || cur[1] != exp[i][1] ||
+        cur[2] != exp[i][2] || cur[3] != exp[i][3]) {
+      debugPrintf("[arc381] SKIP site #%d va=0x%x mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                  i, (unsigned)va[i], cur[0], cur[1], cur[2], cur[3]);
+      skipped++;
+      continue;
+    }
+    nx_arc381_cont[i] = ub + cont[i];
+    nx_arc381_skip[i] = ub + skip[i];
+    uint32_t patch[4] = {
+      0x58000050u,  /* ldr x16, [pc, #8] */
+      0xd61f0200u,  /* br x16 */
+      (uint32_t)(uintptr_t)nx_arc381_stub[i],
+      (uint32_t)((uintptr_t)nx_arc381_stub[i] >> 32),
+    };
+    so_patch_code((void *)(ub + va[i]), patch, sizeof patch);
+    hooked++;
+  }
+  debugPrintf("[arc381] ARCore entry-mark guards hooked=%d/%d skipped=%d (first @ %p)\n",
+              hooked, NX_ARC381_SITES, skipped, (void *)(ub + va[0]));
+}
+
+/* ---------------------------------------------------------------------------
  * Build #364: the #363 crash is the same "unset message id" story at the GET
  * end, one function before the #317 set().
  *
@@ -3059,6 +3186,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
+  nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
