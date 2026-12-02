@@ -2798,8 +2798,12 @@ __attribute__((naked)) static void nx_tramp_msg364(void) {
     "ldp x2, x3, [sp, #16]\n"
     "ldp x4, x8, [sp, #32]\n"
     "ldp x9, x30, [sp, #48]\n"
-    "add sp, sp, #0x60\n"
     "cbnz w0, .Lmsg364_def\n"
+    /* #384: unwind the frame on the stock path ONLY. The def paths restore sp
+     * themselves, so unwinding here as well made them read x30 from the
+     * CALLER's frame and add another 0x60 -- test #383 (pc=0, lr=0, sp 0x60 too
+     * high, right after the first [msg364] badcb line) was this, not the game. */
+    "add sp, sp, #0x60\n"
     /* displaced stock 0xc43dd4..0xc43dd8 */
     "ldr x8, [x8]\n"
     "ldr x8, [x8, w2, sxtw #3]\n"
