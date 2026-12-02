@@ -24,6 +24,10 @@
 extern void xd_stage(const char *tag);
 extern void xd_stage_raw(const char *tag);
 
+/* #378 RAM-only lifebeats, one per witness thread (defined here, bumped in the
+ * loops below, read only by the stall catcher). */
+volatile u64 g_lb_catcher, g_lb_sentinel, g_lb_alive2, g_lb_wd;
+
 /* ------------------------------------------------------------------ tunables */
 #define DIAG_MAX_THREADS   96
 #define DIAG_POLL_NS       (1000ull * 1000ull * 1000ull)   /* watchdog tick: 1s */
@@ -796,6 +800,7 @@ static void watchdog_main(void *unused) {
      * came back; n climbing while nothing else logs == the game wedged but the
      * scheduler (and this thread) is alive. */
     loops++;
+    g_lb_wd++;
     /* #332: the poll sleep returned -> this thread is scheduled. Raw channel:
      * test #331's wd290.log stopped after its boot line, which could equally
      * mean "thread never ran again" or "fsdev write was never committed". */
@@ -842,20 +847,54 @@ static void watchdog_main(void *unused) {
  * crash reporter -- a separate process with its own fs session -- lists every
  * thread's PC and stack. Gated to frame <= 0 and disarmed for good once the
  * first frame renders, so a slow loading screen is never turned into a crash. */
+/* #378: RAM-only lifebeats. Every witness thread bumps one of these on each
+ * iteration; nobody reads them except this catcher. In #377 all six log
+ * channels (debug, snoop, wd290, sentinel, alive, xdraw) stopped within the
+ * same second at ~7 s into frame 1 and no creport was produced, so the run
+ * could not tell "every writer is blocked in a dead fs session" (process
+ * alive) from "the process ended" (nothing left to write). Encoding the
+ * counters into the fault registers makes the creport answer it: a frozen
+ * frame with climbing catcher/sentinel ticks means the process was alive. */
 __attribute__((noinline)) static void wedge330_fault(unsigned long magic,
     unsigned long idle_ms, unsigned long flush_seq, unsigned long frame,
-    unsigned long queued, unsigned long dropped) {
+    unsigned long queued, unsigned long dropped,
+    unsigned long lb_catcher, unsigned long lb_sentinel,
+    unsigned long lb_alive2, unsigned long lb_wd) {
   /* x0 magic "329!" | x1 idle ms | x2 flush seq | x3 frame | x4 queued |
-   * x5 dropped lines. A store to address 0 is a translation fault: the kernel
-   * reports it, our handler re-raises it as a panic, creport writes the file. */
+   * x5 dropped lines | x7 catcher ticks | x8 sentinel ticks | x9 alive2 ticks |
+   * x10 watchdog ticks (#378). A store to address 0 is a translation fault:
+   * the kernel reports it, our handler re-raises it as a panic, creport writes
+   * the file -- including every register and every thread's PC. */
   __asm__ volatile (
       "mov x0, %0\n\tmov x1, %1\n\tmov x2, %2\n\tmov x3, %3\n\t"
-      "mov x4, %4\n\tmov x5, %5\n\tmov x6, xzr\n\tstr xzr, [x6]\n\t"
+      "mov x4, %4\n\tmov x5, %5\n\t"
+      "mov x7, %6\n\tmov x8, %7\n\tmov x9, %8\n\tmov x10, %9\n\t"
+      "mov x6, xzr\n\tstr xzr, [x6]\n\t"
       :: "r"(magic), "r"(idle_ms), "r"(flush_seq), "r"(frame),
-         "r"(queued), "r"(dropped)
-      : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "memory");
+         "r"(queued), "r"(dropped),
+         "r"(lb_catcher), "r"(lb_sentinel), "r"(lb_alive2), "r"(lb_wd)
+      : "x0", "x1", "x2", "x3", "x4", "x5", "x6",
+        "x7", "x8", "x9", "x10", "memory");
   /* Unreachable unless address 0 happens to be mapped. */
   svcBreak(BreakReason_Panic, 0, 0);
+  for (;;) svcSleepThread(1000000000ULL);
+}
+
+/* #378: every silent process end is invisible to this port. #377 stopped all
+ * six log channels at once with no fault and no creport, and `[exit314]` lines
+ * cannot settle it either: that line is queued in RAM, so if the fs session is
+ * what died, the exit wrote nothing, so "engine called exit" and "process
+ * died" look the same. Fault ON the exit
+ * path instead: creport then carries the calling thread's registers and stack,
+ * which names whoever ended the process and why. `why` 1=exit 2=_exit 3=abort. */
+void nx_diag_exit_fault(unsigned long why, unsigned long code,
+                        unsigned long caller) {
+  g_wedge_break = 1;               /* handler: no fs dump, break now */
+  __asm__ volatile (
+      "mov x0, %0\n\tmov x1, %1\n\tmov x2, %2\n\tmov x6, xzr\n\t"
+      "str xzr, [x6]\n\t"
+      :: "r"(0x30333421ul | (why << 8)), "r"(code), "r"(caller)
+      : "x0", "x1", "x2", "x6", "memory");
   for (;;) svcSleepThread(1000000000ULL);
 }
 
@@ -877,6 +916,7 @@ static void wedge330_main(void *unused) {
   uint64_t last_flush_change = now_tick();
   for (;;) {
     svcSleepThread(250ull * 1000ull * 1000ull);
+    g_lb_catcher++;
     int fr = g_frame;
     /* #374: frame 1, not frame 0, is where the black screen lives (#370-#373 all
      * stop with frame=1 and nativeRender frame=1 never returning). Disarming on
@@ -921,16 +961,23 @@ static void wedge330_main(void *unused) {
      *   - no frame progress for 30 s  (Unity's loop is not returning)
      *   - flusher silent for 12 s     (the fs/SD data path is dead)
      *   - producers silent for 45 s   (nothing in the process is doing work) */
+    /* #378: #377 ended its logs ~1.2 s into frame 1 and produced no creport,
+     * so the old 12 s fs-silence / 30 s frame-silence gates were never
+     * reached: whatever happened, happened first. The flusher completes a
+     * write every second while fs is healthy (it is silent during a 20 s
+     * asset load only if it is BLOCKED), so 5 s of fs silence is already a
+     * hard "the fs path is gone" signal, not a slow-load false positive. */
     int trigger = 0;
-    if (tick_to_ns(frame_idle) >= 30000000000ull) trigger = 1;
-    else if (tick_to_ns(flush_idle) >= 12000000000ull) trigger = 2;
-    else if (tick_to_ns(idle) >= 45000000000ull) trigger = 3;
+    if (tick_to_ns(flush_idle) >= 5000000000ull) trigger = 2;
+    else if (tick_to_ns(frame_idle) >= 20000000000ull) trigger = 1;
+    else if (tick_to_ns(idle) >= 15000000000ull) trigger = 3;
     if (trigger) {
       g_wedge_break = 1;             /* handler: no fs dump, break now */
       wedge330_fault(0x30333321ul | ((unsigned long)trigger << 8),
                      (unsigned long)(tick_to_ns(frame_idle) / 1000000ull),
                      log_flush_seq(), (unsigned long)fr,
-                     q, log_dropped_lines());
+                     q, log_dropped_lines(),
+                     g_lb_catcher, g_lb_sentinel, g_lb_alive2, g_lb_wd);
     }
   }
 }
@@ -973,6 +1020,7 @@ static void sentinel_main(void *unused) {
    * process is gone. */
   for (int n = 1; n <= 2400; n++) {
     svcSleepThread(250ull * 1000ull * 1000ull);
+    g_lb_sentinel++;
     char buf[160];
     uint64_t mpc = 0, mlr = 0, ppc = 0, plr = 0;
     int mok = d373_pc("Main", &mpc, &mlr);
@@ -1026,6 +1074,7 @@ static void alive2_main(void *unused) {
   s64 off = 0;
   for (int n = 1; n <= 2400; n++) {
     svcSleepThread(250ull * 1000ull * 1000ull);
+    g_lb_alive2++;
     uint64_t mtid = 0, mwait = 0;
     int mkind = -1;
     for (int i = 0; i < DIAG_MAX_THREADS; i++) {

@@ -641,17 +641,31 @@ static char *inet_ntoa_stub(uint32_t in) { (void)in; static char s[] = "0.0.0.0"
 /* #314: a silent process end is the one failure this port cannot see. Test
  * #313 stopped right after Unity opened base.apk, with no fault in xd.log and
  * no creport -- so record the exit paths explicitly before leaving. */
+/* #378: the `[exit314]` line is queued in RAM and only reaches the SD card if
+ * the flusher still runs. #377 ended with every log channel silent at the same
+ * instant and no creport at all, which is exactly what a process end looks like
+ * -- but if the fs data path was what died, the exit line was queued and never
+ * written, so nothing distinguished the two. Fault on the way out instead: the
+ * creport then names the caller and its stack in a different process. */
 static void _exit_fake(int code) {
-  debugPrintf("[exit314] _exit(%d) caller=%p\n", code, __builtin_return_address(0));
+  debugPrintf("[exit314] _exit(%d) caller=%p -- faulting for creport #378\n",
+              code, __builtin_return_address(0));
+  nx_diag_exit_fault(2, (unsigned long)(unsigned)code,
+                     (unsigned long)(uintptr_t)__builtin_return_address(0));
   extern void NX_NORETURN __libnx_exit(int rc); __libnx_exit(0);
 }
 void exit_logged(int code) {
-  debugPrintf("[exit314] exit(%d) caller=%p -- engine ended the process\n",
+  debugPrintf("[exit314] exit(%d) caller=%p -- engine ended the process, "
+              "faulting for creport #378\n",
               code, __builtin_return_address(0));
+  nx_diag_exit_fault(1, (unsigned long)(unsigned)code,
+                     (unsigned long)(uintptr_t)__builtin_return_address(0));
   extern void NX_NORETURN __libnx_exit(int rc); __libnx_exit(0);
 }
 void abort_logged(void) {
-  debugPrintf("[exit314] abort() caller=%p -- engine aborted\n", __builtin_return_address(0));
+  debugPrintf("[exit314] abort() caller=%p -- engine aborted, faulting for "
+              "creport #378\n", __builtin_return_address(0));
+  nx_diag_exit_fault(3, 0, (unsigned long)(uintptr_t)__builtin_return_address(0));
   abort();
 }
 

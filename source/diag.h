@@ -105,6 +105,12 @@ const char *diag_self_name(void);
  * that survives a dead fs session. */
 extern volatile int g_wedge_break;
 
+/* Build #378: fault on the engine's exit/abort path so Atmosphere's creport
+ * records the caller (registers + stack) instead of the process vanishing with
+ * nothing in any log. why: 1=exit 2=_exit 3=abort. Never returns. */
+void nx_diag_exit_fault(unsigned long why, unsigned long code,
+                        unsigned long caller);
+
 #ifdef __cplusplus
 }
 #endif
