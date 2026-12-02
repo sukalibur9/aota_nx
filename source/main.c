@@ -2382,12 +2382,14 @@ typedef struct {
   uintptr_t node, q, begin, end, count;
   uintptr_t w[4];             /* first 32 bytes of the zero node */
   uint64_t first_lr;
+  uint64_t site_mask;         /* which of the 16 dispatch copies were hit */
 } q372_rec;
 __attribute__((used)) static q372_rec q372_r;
 
 __attribute__((used, noinline)) static void nx_q372_hit(uintptr_t node, uintptr_t q,
-                                                       uintptr_t lr) {
+                                                       uintptr_t lr, uintptr_t site) {
   q372_r.hits++;
+  if (site < 64u) q372_r.site_mask |= (1ull << site);
   if (q372_r.hits == 1) {
     q372_r.node = node;
     q372_r.q    = q;
@@ -2402,10 +2404,11 @@ __attribute__((used, noinline)) static void nx_q372_hit(uintptr_t node, uintptr_
       q372_r.count = *(const uintptr_t *)(q + 24);
     }
   }
-  if (q372_r.hits <= 12)
-    debugPrintf("[q372] NULL cb #%llu node=%p q=%p begin=%p end=%p cnt=0x%llx "
+  if (q372_r.hits <= 12 || (q372_r.hits & 511ull) == 0ull)
+    debugPrintf("[q372] NULL cb #%llu site=%llu node=%p q=%p begin=%p end=%p cnt=0x%llx "
                 "w0=%llx w1=%llx w2=%llx w3=%llx lr=0x%llx\n",
-                (unsigned long long)q372_r.hits, (void *)node, (void *)q,
+                (unsigned long long)q372_r.hits, (unsigned long long)site,
+                (void *)node, (void *)q,
                 (void *)q372_r.begin, (void *)q372_r.end,
                 (unsigned long long)q372_r.count,
                 (unsigned long long)q372_r.w[0], (unsigned long long)q372_r.w[1],
@@ -2413,16 +2416,37 @@ __attribute__((used, noinline)) static void nx_q372_hit(uintptr_t node, uintptr_
                 (unsigned long long)lr);
 }
 
-volatile uint64_t nx_ret_q372_cont;   /* -> libunity+0xf3fb88 */
+/* Build #379: that drain loop is emitted SIXTEEN times in libunity (one per
+ * container/job-list type, in pairs). #372 patched only the copy at 0xf3fb78,
+ * so #378 ran the null-callback branch 12 times and then died in the copy at
+ * 0xf4d66c:
+ *
+ *   [q372] NULL cb #1..12 node=0x78e1afcba0 q=0x78f7043740 ... lr=0x4400149b2c
+ *   [xd] desc=0x100 pc=0x0 far=0 esr=82000005 lr=libunity.so+0xf4d674
+ *   x9=0x78e578dc30 (node, all zero) x8=0 -> blr x8 -> pc 0
+ *
+ * Every copy shares an identical 16-byte tail (ldr [x9,#8] / blr x8 /
+ * ldr [x19] / ldp [x8,#8]) and continues at site+0x10, so each site is patched
+ * with the same veneer carrying its index in w16 into one shared trampoline
+ * that does the skip and then re-executes the two displaced instructions. */
+#define NX_Q_SITES 16
+static const uint32_t nx_q_va[NX_Q_SITES] = {
+  0x73c1c0u, 0x73c2a8u, 0xc1808cu, 0xc18174u, 0xc2209cu, 0xc22184u,
+  0xf3fb78u, 0xf3fc60u, 0xf46bb4u, 0xf46c9cu, 0xf4d66cu, 0xf4d754u,
+  0xf50b1cu, 0xf50c04u, 0xf5c3ecu, 0xf5c4d4u,
+};
+uint64_t nx_q_cont[NX_Q_SITES];   /* site + 0x10 */
 
-__attribute__((naked)) static void nx_tramp_q372(void) {
+__attribute__((used, naked)) void nx_tramp_q(void) {
   __asm__ volatile(
-    "stp x29, x30, [sp, #-32]!\n"
-    "ldr x8, [x9, #8]\n"               /* displaced stock 0xf3fb78 */
+    "sub sp, sp, #16\n"
+    "stp x16, x30, [sp]\n"              /* site index + frame lr */
+    "ldr x8, [x9, #8]\n"               /* displaced site+0 */
     "cbnz x8, 1f\n"
     "mov x0, x9\n"                     /* node */
     "ldr x1, [x19]\n"                  /* container the loop passed in */
     "mov x2, x30\n"
+    "mov x3, x16\n"                     /* which copy of the loop */
     "adrp x16, nx_q372_hit\n"
     "add x16, x16, :lo12:nx_q372_hit\n"
     "blr x16\n"
@@ -2430,36 +2454,56 @@ __attribute__((naked)) static void nx_tramp_q372(void) {
     "1:\n"
     "blr x8\n"                         /* the stock call, when it exists */
     "2:\n"
-    "ldp x29, x30, [sp], #32\n"
-    "ldr x8, [x19]\n"                  /* displaced stock 0xf3fb80 */
-    "ldp x9, x10, [x8, #8]\n"          /* displaced stock 0xf3fb84 */
-    "adrp x16, nx_ret_q372_cont\n"
-    "ldr x16, [x16, :lo12:nx_ret_q372_cont]\n"
-    "br x16\n"                         /* -> 0xf3fb88 */
+    "ldp x16, x30, [sp], #16\n"
+    "ldr x8, [x19]\n"                  /* displaced site+8 */
+    "ldp x9, x10, [x8, #8]\n"          /* displaced site+12 */
+    "adrp x17, nx_q_cont\n"
+    "add x17, x17, :lo12:nx_q_cont\n"
+    "ldr x17, [x17, x16, lsl #3]\n"
+    "br x17\n"                         /* -> site + 0x10 */
   );
 }
-#define NX_Q372_VA 0xf3fb78u
+
+#define NX_Q_STUB(n)                                                     \
+  __attribute__((naked)) static void nx_qstub_##n(void) {                \
+    __asm__ volatile("mov w16, #" #n "\n\tb nx_tramp_q\n");             \
+  }
+NX_Q_STUB(0);  NX_Q_STUB(1);  NX_Q_STUB(2);  NX_Q_STUB(3);
+NX_Q_STUB(4);  NX_Q_STUB(5);  NX_Q_STUB(6);  NX_Q_STUB(7);
+NX_Q_STUB(8);  NX_Q_STUB(9);  NX_Q_STUB(10); NX_Q_STUB(11);
+NX_Q_STUB(12); NX_Q_STUB(13); NX_Q_STUB(14); NX_Q_STUB(15);
+static void (*const nx_q_stub[NX_Q_SITES])(void) = {
+  nx_qstub_0,  nx_qstub_1,  nx_qstub_2,  nx_qstub_3,
+  nx_qstub_4,  nx_qstub_5,  nx_qstub_6,  nx_qstub_7,
+  nx_qstub_8,  nx_qstub_9,  nx_qstub_10, nx_qstub_11,
+  nx_qstub_12, nx_qstub_13, nx_qstub_14, nx_qstub_15,
+};
+
 static void nx_q372_install(uintptr_t ub) {
   static const uint32_t exp[4] = { 0xf9400528u, 0xd63f0100u, 0xf9400268u, 0xa940a909u };
-  uint32_t cur[4];
-  for (int i = 0; i < 4; i++)
-    cur[i] = *(volatile uint32_t *)(ub + NX_Q372_VA + 4u * (uint32_t)i);
-  if (memcmp(cur, exp, sizeof cur) != 0) {
-    debugPrintf("[q372] SKIP: preload-queue dispatch mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
-                cur[0], cur[1], cur[2], cur[3]);
-    return;
+  int hooked = 0, skipped = 0;
+  for (int i = 0; i < NX_Q_SITES; i++) {
+    uintptr_t va = nx_q_va[i];
+    const volatile uint32_t *cur = (const volatile uint32_t *)(ub + va);
+    if (cur[0] != exp[0] || cur[1] != exp[1] ||
+        cur[2] != exp[2] || cur[3] != exp[3]) {
+      debugPrintf("[q372] SKIP site #%d va=0x%x mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                  i, (unsigned)va, cur[0], cur[1], cur[2], cur[3]);
+      skipped++;
+      continue;
+    }
+    nx_q_cont[i] = ub + va + 0x10u;
+    uint32_t patch[4] = {
+      0x58000050u,  /* ldr x16, [pc, #8] */
+      0xd61f0200u,  /* br x16 */
+      (uint32_t)(uintptr_t)nx_q_stub[i],
+      (uint32_t)((uintptr_t)nx_q_stub[i] >> 32),
+    };
+    so_patch_code((void *)(ub + va), patch, sizeof patch);
+    hooked++;
   }
-  nx_ret_q372_cont = ub + 0xf3fb88u;
-  uint32_t patch[4] = {
-    0x58000050u,  /* ldr x16, [pc, #8] */
-    0xd61f0200u,  /* br x16 */
-    (uint32_t)(uintptr_t)nx_tramp_q372,
-    (uint32_t)((uintptr_t)nx_tramp_q372 >> 32),
-  };
-  so_patch_code((void *)(ub + NX_Q372_VA), patch, sizeof patch);
-  debugPrintf("[q372] hooked preload-queue dispatch @ %p -> tramp %p cont %p\n",
-              (void *)(ub + NX_Q372_VA), (void *)nx_tramp_q372,
-              (void *)nx_ret_q372_cont);
+  debugPrintf("[q372] queue dispatch sites hooked=%d/%d skipped=%d (first @ %p)\n",
+              hooked, NX_Q_SITES, skipped, (void *)(ub + nx_q_va[0]));
 }
 
 /* ---------------------------------------------------------------------------
@@ -3014,7 +3058,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_msg364_install(ub);     /* Build #364: get() with idx<0 / no array -> default */
   nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
-  nx_q372_install(ub);       /* Build #372: a null preload-queue callback is a no-op */
+  nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
