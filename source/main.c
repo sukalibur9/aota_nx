@@ -2305,10 +2305,32 @@ static void nx_msg317_install(uintptr_t ub) {
  * ------------------------------------------------------------------------- */
 volatile uint64_t nx_ret_es370_cont;   /* -> libunity+0xf88a20 */
 __attribute__((used)) volatile uint64_t nx_es370_null;   /* empty-table lookups */
+/* #383: the bucket-array pointer is not always NULL. In test #382 the table
+ * header at [obj+64] was filled with the sixteen bytes of one of our own
+ * arc381 stubs (word0 0x12800009, word1 0xa8c107e0), so [x0+8] held
+ * 0xf000ef91a8c17bf0 -- code bytes read as a pointer. `cbnz` then went stock
+ * and `ldr x10,[x9]` faulted (far=0xf000ef91a8c17bf0, esr=92000004). Treat an
+ * implausible pointer the same way as a missing bucket array: answer the stock
+ * "not found" tail, and name it once in the log so the next run says whether
+ * the path still gets taken. */
+__attribute__((used)) volatile uint64_t nx_es370_bad_n;
+__attribute__((used, noinline)) static void nx_es370_bad(uint64_t ptr, uint64_t obj) {
+  uint64_t n = ++nx_es370_bad_n;
+  if (n <= 8 || (n & 255u) == 0)
+    debugPrintf("[es370] unreadable bucket array #%llu ptr=0x%llx obj=0x%llx -> not found\n",
+                (unsigned long long)n, (unsigned long long)ptr,
+                (unsigned long long)obj);
+}
 __attribute__((naked)) static void nx_tramp_es370(void) {
   __asm__ volatile(
     "ldp x9, x11, [x0, #8]\n"          /* displaced stock 0xf88a10 */
-    "cbnz x9, .Les370_stock\n"
+    "cbz x9, .Les370_nf\n"
+    "tst x9, #7\n"                     /* a bucket array is 8-byte aligned */
+    "b.ne .Les370_bad\n"
+    "lsr x10, x9, #39\n"               /* Switch user VA is 39-bit */
+    "cbnz x10, .Les370_bad\n"
+    "b .Les370_stock\n"
+    ".Les370_nf:\n"
     "stp xzr, xzr, [x8]\n"             /* stock not-found tail 0xf88a5c */
     "str xzr, [x8, #16]\n"
     "adrp x6, nx_es370_null\n"
@@ -2317,6 +2339,20 @@ __attribute__((naked)) static void nx_tramp_es370(void) {
     "add x9, x9, #1\n"
     "str x9, [x6]\n"
     "ret\n"
+    ".Les370_bad:\n"
+    "stp x0, x8, [sp, #-48]!\n"
+    "stp x9, x11, [sp, #16]\n"
+    "str x30, [sp, #32]\n"
+    "mov x1, x0\n"
+    "mov x0, x9\n"
+    "adrp x16, nx_es370_bad\n"
+    "add x16, x16, :lo12:nx_es370_bad\n"
+    "ldr x16, [x16]\n"
+    "blr x16\n"
+    "ldr x30, [sp, #32]\n"
+    "ldp x9, x11, [sp, #16]\n"
+    "ldp x0, x8, [sp], #48\n"
+    "b .Les370_nf\n"
     ".Les370_stock:\n"
     "ldr x10, [x9]\n"                  /* displaced stock 0xf88a14 */
     "add x12, x10, x11, lsl #5\n"      /* displaced stock 0xf88a18 */

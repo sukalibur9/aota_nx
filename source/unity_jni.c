@@ -291,14 +291,23 @@ void *unity_make_prefs(void){
  * with those block sizes rewritten to 64 MB, and log the stock content so
  * what the game shipped is on record. */
 #define CFG146_BLOCK_BYTES "67108864"
-static const char *const cfg146_keys[] = {
-  "memorysetup-main-allocator-block-size",
-  "memorysetup-gfx-main-allocator-block-size",
-  "memorysetup-gfx-thread-allocator-block-size",
-  "memorysetup-thread-allocator-block-size",
-  "memorysetup-cache-allocator-block-size",
-  "memorysetup-typetree-allocator-block-size",
-  "memorysetup-profiler-allocator-block-size",
+/* [cfg383] stock boot.config ships gfx-threading-mode=4, i.e. Unity renders
+ * from its own render thread. On Android that thread is the one ARCore's
+ * "shared secondary main thread GLES context" targets, and with ARCore
+ * absent (initializeGoogleAr -> 0) that path kept dying inside the ARCore
+ * entry-mark helpers: #380 faulted at libunity+0xf9b8dc, #382 at our own
+ * es370 lookup called from libunity+0xf9b808. Serve 0 so the engine keeps
+ * graphics on the main thread and never builds that context. */
+#define CFG383_GFX_THREADING "0"
+static const struct { const char *key; const char *val; } cfg146_keys[] = {
+  { "memorysetup-main-allocator-block-size", CFG146_BLOCK_BYTES },
+  { "memorysetup-gfx-main-allocator-block-size", CFG146_BLOCK_BYTES },
+  { "memorysetup-gfx-thread-allocator-block-size", CFG146_BLOCK_BYTES },
+  { "memorysetup-thread-allocator-block-size", CFG146_BLOCK_BYTES },
+  { "memorysetup-cache-allocator-block-size", CFG146_BLOCK_BYTES },
+  { "memorysetup-typetree-allocator-block-size", CFG146_BLOCK_BYTES },
+  { "memorysetup-profiler-allocator-block-size", CFG146_BLOCK_BYTES },
+  { "gfx-threading-mode", CFG383_GFX_THREADING },
 };
 static FILE *cfg146_stream(const void *stock_, size_t stock_sz){
   const char *stock = (const char *)stock_;
@@ -316,12 +325,12 @@ static FILE *cfg146_stream(const void *stock_, size_t stock_sz){
     size_t llen = i - ls; if (i < stock_sz) i++;       /* consume the '\n' */
     int replaced = 0;
     for (size_t k = 0; k < nkeys; k++){
-      size_t kl = strlen(cfg146_keys[k]);
-      if (llen > kl && !memcmp(stock + ls, cfg146_keys[k], kl) && stock[ls + kl] == '='){
-        debugPrintf("[cfg146] override %s: stock '%.*s' -> %s\n", cfg146_keys[k],
-                    (int)llen, stock + ls, CFG146_BLOCK_BYTES);
+      size_t kl = strlen(cfg146_keys[k].key);
+      if (llen > kl && !memcmp(stock + ls, cfg146_keys[k].key, kl) && stock[ls + kl] == '='){
+        debugPrintf("[cfg146] override %s: stock '%.*s' -> %s\n", cfg146_keys[k].key,
+                    (int)llen, stock + ls, cfg146_keys[k].val);
         olen += (size_t)snprintf(out + olen, cap - olen, "%s=%s\n",
-                                 cfg146_keys[k], CFG146_BLOCK_BYTES);
+                                 cfg146_keys[k].key, cfg146_keys[k].val);
         seen[k] = 1; replaced = 1;
         break;
       }
@@ -331,9 +340,9 @@ static FILE *cfg146_stream(const void *stock_, size_t stock_sz){
   for (size_t k = 0; k < nkeys; k++)
     if (!seen[k]){
       olen += (size_t)snprintf(out + olen, cap - olen, "%s=%s\n",
-                               cfg146_keys[k], CFG146_BLOCK_BYTES);
+                               cfg146_keys[k].key, cfg146_keys[k].val);
       debugPrintf("[cfg146] override %s: absent in stock -> appended %s\n",
-                  cfg146_keys[k], CFG146_BLOCK_BYTES);
+                  cfg146_keys[k].key, cfg146_keys[k].val);
     }
   debugPrintf("[cfg146] serving boot.config: %zu bytes (stock %zu)\n", olen, stock_sz);
   FILE *fp = fmemopen(out, olen ? olen : 1, "rb");
