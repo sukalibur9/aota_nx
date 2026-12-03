@@ -2670,6 +2670,92 @@ static void nx_arc381_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #386: the #385 crash is a game object pointer that IS one of our own
+ * arc381 stubs.
+ *
+ * Test #385 (xdraw.log) faulted right after the es370 guard answered its first
+ * "not found":
+ *
+ *   [es370] unreadable bucket array #1 ptr=0xf000ef91a8c17bf0 obj=0x120027fa50
+ *   [xd] desc=0x101 pc=libunity.so+0xf9b83c far=000000120027fa50 esr=9200004f
+ *   [xd] lr=libunity.so+0xf9b834  x19=000000120027fa10
+ *
+ * esr 0x9200004f = data abort, write, permission fault level 3, and the
+ * instruction there is `str q0,[x19,#64]`, right after `bl 0xf88a10` (the es370
+ * site). So x19 is the destination object, and 0x120027fa10 - the aota_nx base
+ * from the creport ("Address ... (aota_nx + 0x9137d0)" -> 0x12001b1000) =
+ * 0xcea10 = nx_arcstub381_1: .text. The game handed this function a CODE
+ * address as an object, so the store hit the read-only code page.
+ *
+ * 0xf9b808 is the entry-mark worker itself -- it reads the object's table at
+ * +0x40, looks it up through 0xf88a10, then stores the result back into
+ * +64/+80, which is the very header the es370 guard just called unreadable.
+ * Its callers are many, so this build answers the one question the logs cannot:
+ * who passes a code address here. Objects landing within +-1 MB of
+ * nx_arcstub381_0 are only ever our own image, whatever the ASLR base is; for
+ * those the call is logged with its caller and turned into a no-op instead of
+ * writing into .text. Every other object keeps the stock prologue instruction
+ * for instruction, so a silent, frequent hit cannot hide.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_arcobj;        /* -> libunity+0xf9b818 */
+__attribute__((used)) volatile uint64_t nx_arcobj_n;
+__attribute__((used, noinline)) static void nx_arcobj_bad(uint64_t obj, uint64_t lr) {
+  uint64_t n = ++nx_arcobj_n;
+  if (n <= 8 || (n & 255u) == 0)
+    debugPrintf("[arcobj] object is our code #%llu obj=0x%llx lr=0x%llx -> skipped\n",
+                (unsigned long long)n, (unsigned long long)obj,
+                (unsigned long long)lr);
+}
+__attribute__((naked)) static void nx_tramp_arcobj(void) {
+  __asm__ volatile(
+    "stp x0, x30, [sp, #-16]!\n"
+    "adrp x16, nx_arcstub381_0\n"
+    "add x16, x16, :lo12:nx_arcstub381_0\n"
+    "sub x17, x0, x16\n"
+    "add x17, x17, #0x100000\n"          /* inside +-1 MB of our stubs? */
+    "cmp x17, #0x200000\n"
+    "b.hs .Larcobj_ok\n"
+    "mov x1, x30\n"
+    "adrp x16, nx_arcobj_bad\n"
+    "add x16, x16, :lo12:nx_arcobj_bad\n"
+    "blr x16\n"
+    "ldp x0, x30, [sp], #16\n"
+    "ret\n"                              /* nothing to mark on a code addr */
+    ".Larcobj_ok:\n"
+    "ldp x0, x30, [sp], #16\n"
+    "sub sp, sp, #0x60\n"                 /* displaced stock 0xf9b808 */
+    "str x30, [sp, #64]\n"                /* displaced stock 0xf9b80c */
+    "stp x20, x19, [sp, #80]\n"           /* displaced stock 0xf9b810 */
+    "ldr x8, [x0, #80]\n"                  /* displaced stock 0xf9b814 */
+    "adrp x16, nx_ret_arcobj\n"
+    "ldr x16, [x16, :lo12:nx_ret_arcobj]\n"
+    "br x16\n"                             /* -> 0xf9b818 */
+  );
+}
+#define NX_ARCOBJ_VA 0xf9b808u
+static void nx_arcobj_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xd10183ffu, 0xf90023feu, 0xa9054ff4u, 0xf9402808u };
+  const volatile uint32_t *cur = (const volatile uint32_t *)(ub + NX_ARCOBJ_VA);
+  if (cur[0] != exp[0] || cur[1] != exp[1] ||
+      cur[2] != exp[2] || cur[3] != exp[3]) {
+    debugPrintf("[arcobj] SKIP: entry-mark worker mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_arcobj = ub + 0xf9b818u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_arcobj,
+    (uint32_t)((uintptr_t)nx_tramp_arcobj >> 32),
+  };
+  so_patch_code((void *)(ub + NX_ARCOBJ_VA), patch, sizeof patch);
+  debugPrintf("[arcobj] hooked entry-mark worker @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_ARCOBJ_VA), (void *)nx_tramp_arcobj,
+              (void *)nx_ret_arcobj);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #364: the #363 crash is the same "unset message id" story at the GET
  * end, one function before the #317 set().
  *
@@ -3227,6 +3313,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
+  nx_arcobj_install(ub);     /* Build #386: a code address is not an object */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
