@@ -2721,12 +2721,20 @@ __attribute__((used)) volatile uint64_t nx_arcobj_n;
  * the words above our save area, i.e. the frames that entered 0xf9b808.
  */
 static uintptr_t nx_arcobj_ub;   /* #388: libunity base, to read its code */
-__attribute__((used, noinline)) static void nx_arcobj_bad(uint64_t obj, uint64_t lr,
-                                                         const uint64_t *base,
-                                                         uint64_t a1, uint64_t a2,
-                                                         uint64_t a3, uint64_t a4) {
+/* #389: #388 proved the guard runs on the caller's stack (xdraw SP == the sp
+ * our trampoline restores before its final ret) and that the ret goes to the
+ * "y" string again. The stack words alone never showed a `b/bl 0xf9b808`
+ * site, which fits a tail caller: a `b`/`br` leaves no return address, so the
+ * caller's identity has to come from its live registers. x5..x29 are still
+ * the caller's state at this point (we only touched x16/x17), so the
+ * trampoline snapshots them into nx_arcobj_rg before calling us. */
+__attribute__((used)) volatile uint64_t nx_arcobj_rg[23];
+__attribute__((used, noinline)) static int nx_arcobj_bad(uint64_t obj, uint64_t lr,
+                                                        const uint64_t *base,
+                                                        uint64_t a1, uint64_t a2,
+                                                        uint64_t a3, uint64_t a4) {
   uint64_t n = ++nx_arcobj_n;
-  if (n > 4) return;            /* first four hits are the ones worth reading */
+  if (n > 4) return 0;          /* first four hits are the ones worth reading */
   uint64_t tp;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp));
   debugPrintf("[arcobj] object is our code #%llu obj=0x%llx lr=0x%llx "
@@ -2747,19 +2755,59 @@ __attribute__((used, noinline)) static void nx_arcobj_bad(uint64_t obj, uint64_t
    * named from the log without reading any unmapped memory. */
   const uintptr_t ub = nx_arcobj_ub;
   const uintptr_t hi = ub + 0x2000000u;   /* libunity .text is ~0x1100000 */
-  for (int i = 0; i < 40; i++) {
+  const uintptr_t cs = (uintptr_t)(base + 6);   /* the caller's sp (== entry sp) */
+  debugPrintf("[arcobj] caller regs x5=0x%llx x6=0x%llx x7=0x%llx x8=0x%llx "
+              "x9=0x%llx x10=0x%llx\n",
+              (unsigned long long)nx_arcobj_rg[0], (unsigned long long)nx_arcobj_rg[1],
+              (unsigned long long)nx_arcobj_rg[2], (unsigned long long)nx_arcobj_rg[3],
+              (unsigned long long)nx_arcobj_rg[4], (unsigned long long)nx_arcobj_rg[5]);
+  debugPrintf("[arcobj] caller regs x11=0x%llx x12=0x%llx x13=0x%llx x14=0x%llx "
+              "x15=0x%llx x18=0x%llx\n",
+              (unsigned long long)nx_arcobj_rg[6], (unsigned long long)nx_arcobj_rg[7],
+              (unsigned long long)nx_arcobj_rg[8], (unsigned long long)nx_arcobj_rg[9],
+              (unsigned long long)nx_arcobj_rg[10], (unsigned long long)nx_arcobj_rg[11]);
+  debugPrintf("[arcobj] caller regs x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx "
+              "x23=0x%llx x24=0x%llx\n",
+              (unsigned long long)nx_arcobj_rg[12], (unsigned long long)nx_arcobj_rg[13],
+              (unsigned long long)nx_arcobj_rg[14], (unsigned long long)nx_arcobj_rg[15],
+              (unsigned long long)nx_arcobj_rg[16], (unsigned long long)nx_arcobj_rg[17]);
+  debugPrintf("[arcobj] caller regs x25=0x%llx x26=0x%llx x27=0x%llx x28=0x%llx "
+              "x29=0x%llx sp=0x%llx\n",
+              (unsigned long long)nx_arcobj_rg[18], (unsigned long long)nx_arcobj_rg[19],
+              (unsigned long long)nx_arcobj_rg[20], (unsigned long long)nx_arcobj_rg[21],
+              (unsigned long long)nx_arcobj_rg[22], (unsigned long long)cs);
+  for (int i = 0; i < 64; i++) {
     uint64_t v = base[6 + i];    /* caller's stack, above our six saved words */
     if ((v & 7u) != 0 || v < 0x100000ull || v > 0x8000000000ull) {
-      debugPrintf("[arcobj] caller stack+%03x = 0x%llx\n", 32 + 8 * i,
+      debugPrintf("[arcobj] caller stack+%03x = 0x%llx\n", 8 * i,
                   (unsigned long long)v);
       continue;
     }
     uint32_t ins = 0;
     int ours = (ub && v >= ub && v < hi);
     if (ours) ins = *(const volatile uint32_t *)(uintptr_t)(v - 4u);
-    debugPrintf("[arcobj] caller stack+%03x = 0x%llx ins-4=0x%08x%s\n",
-                32 + 8 * i, (unsigned long long)v, ins, ours ? " libunity" : "");
+    int call = ours && (((ins & 0xfc000000u) == 0x94000000u) ||
+                        ((ins & 0xfffffc1fu) == 0xd63f0000u));
+    debugPrintf("[arcobj] caller stack+%03x = 0x%llx ins-4=0x%08x%s%s\n",
+                8 * i, (unsigned long long)v, ins, ours ? " libunity" : "",
+                call ? " RET?" : "");
   }
+  /* #389: the caller tail-jumped here, so its own x30 is whatever it left in
+   * the register (this run: the "y" string). Its real return address is the
+   * saved x30 in its frame: at [sp+0x20] in #388 that was
+   * libunity+0x122ed78, the instruction after the `blr x8` at 0x122ed74, and
+   * a frame that keeps x30 at +0x20 with a 0x30-byte frame is the usual
+   * `stp x19,x20 / stp x21,x22 / str x30,[sp,#32]` layout. If that slot really
+   * holds a libunity code address, resume there with the frame popped and
+   * w0=0 ("call did not mark anything") instead of ret-ing into .rodata and
+   * dying of PC alignment. Every value and the decision are logged first. */
+  uint64_t r = *(const uint64_t *)(cs + 0x20);
+  int ok = (ub && (r & 3u) == 0 && r >= ub && r < hi);
+  uint32_t rins = ok ? *(const volatile uint32_t *)(uintptr_t)(r - 4u) : 0u;
+  debugPrintf("[arcobj] resume candidate [sp+0x20]=0x%llx ins-4=0x%08x -> %s\n",
+              (unsigned long long)r, rins,
+              ok ? "pop 0x30 and go" : "plain ret");
+  return ok;
 }
 __attribute__((naked)) static void nx_tramp_arcobj(void) {
   __asm__ volatile(
@@ -2772,6 +2820,20 @@ __attribute__((naked)) static void nx_tramp_arcobj(void) {
     "add x17, x17, #0x100000\n"          /* inside +-1 MB of our stubs? */
     "cmp x17, #0x200000\n"
     "b.hs .Larcobj_ok\n"
+    "adrp x17, nx_arcobj_rg\n"             /* #389: caller's live registers */
+    "add x17, x17, :lo12:nx_arcobj_rg\n"
+    "stp x5, x6, [x17]\n"
+    "stp x7, x8, [x17, #16]\n"
+    "stp x9, x10, [x17, #32]\n"
+    "stp x11, x12, [x17, #48]\n"
+    "stp x13, x14, [x17, #64]\n"
+    "stp x15, x18, [x17, #80]\n"
+    "stp x19, x20, [x17, #96]\n"
+    "stp x21, x22, [x17, #112]\n"
+    "stp x23, x24, [x17, #128]\n"
+    "stp x25, x26, [x17, #144]\n"
+    "stp x27, x28, [x17, #160]\n"
+    "str x29, [x17, #176]\n"
     "mov x2, sp\n"                        /* save area; caller sp = +0x30 */
     "mov x1, x30\n"                        /* the caller's x30, whatever it is */
     "ldr x3, [sp, #16]\n"                 /* caller x1 */
@@ -2781,10 +2843,17 @@ __attribute__((naked)) static void nx_tramp_arcobj(void) {
     "adrp x16, nx_arcobj_bad\n"
     "add x16, x16, :lo12:nx_arcobj_bad\n"
     "blr x16\n"
+    "mov w9, w0\n"                        /* resume at the caller's frame? */
     "ldp x3, x4, [sp], #16\n"
     "ldp x1, x2, [sp], #16\n"
     "ldp x0, x30, [sp], #16\n"
+    "cbnz w9, 3f\n"
     "ret\n"                              /* nothing to mark on a code addr */
+    "3:\n"                                /* pop the tail caller's frame */
+    "ldr x9, [sp, #32]\n"
+    "add sp, sp, #0x30\n"
+    "mov w0, wzr\n"
+    "br x9\n"
     ".Larcobj_ok:\n"
     "ldp x3, x4, [sp], #16\n"
     "ldp x1, x2, [sp], #16\n"
