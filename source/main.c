@@ -2699,29 +2699,73 @@ static void nx_arc381_install(uintptr_t ub) {
  * ------------------------------------------------------------------------- */
 volatile uint64_t nx_ret_arcobj;        /* -> libunity+0xf9b818 */
 __attribute__((used)) volatile uint64_t nx_arcobj_n;
-__attribute__((used, noinline)) static void nx_arcobj_bad(uint64_t obj, uint64_t lr) {
+/* #387: test #386 shows the guard itself is right and the RETURN is not:
+ *
+ *   [arcobj] object is our code #1 obj=0x457eafdad0 lr=0x759dddbc95 -> skipped
+ *   [xd] desc=0x102 pc=libunity.so+0x197c95 far=000000759dddbc95 esr=8a000000
+ *   [xd] lr=libunity.so+0x197c95
+ *
+ * The aota_nx base from the creport ("Address ... aota_nx + 0x913930" ->
+ * 0x457ea2f000) turns obj into aota_nx+0xcead0 = nx_arcstub381_1, one of our
+ * own guards. lr and pc are the same value, and 0x197c95 is inside libunity's
+ * .rodata (od there reads "...data\0y\0key1\0..."): a string, not code, so the
+ * fault is the alignment trap of a `ret` to a caller x30 that was never a
+ * return address. The stock epilogue would `ldr x30,[sp,#64]` and return to
+ * that same value, so the call arrives WITHOUT a link and the object cannot be
+ * the thing the site expects.
+ *
+ * The stack still knows who did it: in the #386 dump SP+020 held
+ * libunity+0x122ed78, the instruction after the `blr x8` virtual dispatch at
+ * 0x122ed74, so the callers are recoverable. This build records them before
+ * the bad `ret` can end the process: the caller's live argument registers and
+ * the words above our save area, i.e. the frames that entered 0xf9b808.
+ */
+__attribute__((used, noinline)) static void nx_arcobj_bad(uint64_t obj, uint64_t lr,
+                                                         const uint64_t *base,
+                                                         uint64_t a1, uint64_t a2,
+                                                         uint64_t a3, uint64_t a4) {
   uint64_t n = ++nx_arcobj_n;
-  if (n <= 8 || (n & 255u) == 0)
-    debugPrintf("[arcobj] object is our code #%llu obj=0x%llx lr=0x%llx -> skipped\n",
-                (unsigned long long)n, (unsigned long long)obj,
-                (unsigned long long)lr);
+  if (n > 4) return;            /* first four hits are the ones worth reading */
+  debugPrintf("[arcobj] object is our code #%llu obj=0x%llx lr=0x%llx "
+              "x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx\n",
+              (unsigned long long)n, (unsigned long long)obj,
+              (unsigned long long)lr, (unsigned long long)a1,
+              (unsigned long long)a2, (unsigned long long)a3,
+              (unsigned long long)a4);
+  for (int i = 0; i < 32; i++) {
+    uint64_t v = base[6 + i];    /* caller's stack, above our six saved words */
+    if ((v & 3u) != 0 || v < 0x100000ull || v > 0x8000000000ull) continue;
+    debugPrintf("[arcobj] caller stack+%03x = 0x%llx\n", 32 + 8 * i,
+                (unsigned long long)v);
+  }
 }
 __attribute__((naked)) static void nx_tramp_arcobj(void) {
   __asm__ volatile(
     "stp x0, x30, [sp, #-16]!\n"
+    "stp x1, x2, [sp, #-16]!\n"          /* #387: keep the live arguments */
+    "stp x3, x4, [sp, #-16]!\n"
     "adrp x16, nx_arcstub381_0\n"
     "add x16, x16, :lo12:nx_arcstub381_0\n"
     "sub x17, x0, x16\n"
     "add x17, x17, #0x100000\n"          /* inside +-1 MB of our stubs? */
     "cmp x17, #0x200000\n"
     "b.hs .Larcobj_ok\n"
-    "mov x1, x30\n"
+    "mov x2, sp\n"                        /* save area; caller sp = +0x30 */
+    "mov x1, x30\n"                        /* the caller's x30, whatever it is */
+    "ldr x3, [sp, #16]\n"                 /* caller x1 */
+    "ldr x4, [sp, #24]\n"                 /* caller x2 */
+    "ldr x5, [sp, #32]\n"                 /* caller x3 */
+    "ldr x6, [sp, #40]\n"                 /* caller x4 */
     "adrp x16, nx_arcobj_bad\n"
     "add x16, x16, :lo12:nx_arcobj_bad\n"
     "blr x16\n"
+    "ldp x3, x4, [sp], #16\n"
+    "ldp x1, x2, [sp], #16\n"
     "ldp x0, x30, [sp], #16\n"
     "ret\n"                              /* nothing to mark on a code addr */
     ".Larcobj_ok:\n"
+    "ldp x3, x4, [sp], #16\n"
+    "ldp x1, x2, [sp], #16\n"
     "ldp x0, x30, [sp], #16\n"
     "sub sp, sp, #0x60\n"                 /* displaced stock 0xf9b808 */
     "str x30, [sp, #64]\n"                /* displaced stock 0xf9b80c */
