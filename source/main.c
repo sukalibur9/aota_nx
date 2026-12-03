@@ -2345,10 +2345,10 @@ __attribute__((naked)) static void nx_tramp_es370(void) {
     "str x30, [sp, #32]\n"
     "mov x1, x0\n"
     "mov x0, x9\n"
-    "adrp x16, nx_es370_bad\n"
-    "add x16, x16, :lo12:nx_es370_bad\n"
-    "ldr x16, [x16]\n"
-    "blr x16\n"
+    "adrp x16, nx_es370_bad\n"        /* #385: this IS the function, not a */
+    "add x16, x16, :lo12:nx_es370_bad\n" /* pointer slot -- never ldr it: */
+    "blr x16\n"                        /* loading [entry] gave 0x9136..ef85 */
+                                       /* (the prologue) -> PC-align fault  */
     "ldr x30, [sp, #32]\n"
     "ldp x9, x11, [sp, #16]\n"
     "ldp x0, x8, [sp], #48\n"
