@@ -2720,23 +2720,45 @@ __attribute__((used)) volatile uint64_t nx_arcobj_n;
  * the bad `ret` can end the process: the caller's live argument registers and
  * the words above our save area, i.e. the frames that entered 0xf9b808.
  */
+static uintptr_t nx_arcobj_ub;   /* #388: libunity base, to read its code */
 __attribute__((used, noinline)) static void nx_arcobj_bad(uint64_t obj, uint64_t lr,
                                                          const uint64_t *base,
                                                          uint64_t a1, uint64_t a2,
                                                          uint64_t a3, uint64_t a4) {
   uint64_t n = ++nx_arcobj_n;
   if (n > 4) return;            /* first four hits are the ones worth reading */
+  uint64_t tp;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp));
   debugPrintf("[arcobj] object is our code #%llu obj=0x%llx lr=0x%llx "
-              "x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx\n",
+              "x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx tp=0x%llx\n",
               (unsigned long long)n, (unsigned long long)obj,
               (unsigned long long)lr, (unsigned long long)a1,
               (unsigned long long)a2, (unsigned long long)a3,
-              (unsigned long long)a4);
-  for (int i = 0; i < 32; i++) {
+              (unsigned long long)a4, (unsigned long long)tp);
+  /* #388: the worker was entered at its entry (0xf9b808) with a caller x30
+   * that is not code (in #386/#387: lr = libunity+0x197c95, the "y" string in
+   * .rodata, a relocated pointer and the same value every run). A `bl` would
+   * have left the caller's return address, so the call arrives through a
+   * `b`/`br` and x30 was never a return address. The caller is still on the
+   * stack: every return address V has its branch right before it at V-4, and
+   * a branch into the worker shows as 0xf9b808 there. This run prints V and
+   * the raw instruction at V-4 for each plausible word, so the branch (and
+   * therefore the function that hands us a code address as an object) can be
+   * named from the log without reading any unmapped memory. */
+  const uintptr_t ub = nx_arcobj_ub;
+  const uintptr_t hi = ub + 0x2000000u;   /* libunity .text is ~0x1100000 */
+  for (int i = 0; i < 40; i++) {
     uint64_t v = base[6 + i];    /* caller's stack, above our six saved words */
-    if ((v & 3u) != 0 || v < 0x100000ull || v > 0x8000000000ull) continue;
-    debugPrintf("[arcobj] caller stack+%03x = 0x%llx\n", 32 + 8 * i,
-                (unsigned long long)v);
+    if ((v & 7u) != 0 || v < 0x100000ull || v > 0x8000000000ull) {
+      debugPrintf("[arcobj] caller stack+%03x = 0x%llx\n", 32 + 8 * i,
+                  (unsigned long long)v);
+      continue;
+    }
+    uint32_t ins = 0;
+    int ours = (ub && v >= ub && v < hi);
+    if (ours) ins = *(const volatile uint32_t *)(uintptr_t)(v - 4u);
+    debugPrintf("[arcobj] caller stack+%03x = 0x%llx ins-4=0x%08x%s\n",
+                32 + 8 * i, (unsigned long long)v, ins, ours ? " libunity" : "");
   }
 }
 __attribute__((naked)) static void nx_tramp_arcobj(void) {
@@ -2787,6 +2809,7 @@ static void nx_arcobj_install(uintptr_t ub) {
     return;
   }
   nx_ret_arcobj = ub + 0xf9b818u;
+  nx_arcobj_ub = ub;
   uint32_t patch[4] = {
     0x58000050u,  /* ldr x16, [pc, #8] */
     0xd61f0200u,  /* br x16 */
