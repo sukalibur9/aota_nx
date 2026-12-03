@@ -2892,6 +2892,85 @@ static void nx_arcobj_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #390: #389 removed the ret-to-.rodata crash (xdraw.log has no PC
+ * alignment fault) and the run went on into the entry-mark caller. It then
+ * faulted deeper, in stock code:
+ *
+ *   [xd] desc=0x101 pc=libunity.so+0x122ec9c far=0 esr=92000005
+ *   [xd] lr=libunity.so+0x122c304 x19=0x11ec511760
+ *   ins-12 ...+0x122ec94: f9401660  ldr x0,[x19,#40]
+ *   ins-8  ...+0x122ec98: aa1403e1  mov x1,x20
+ *   ins    ...+0x122ec9c: f9400008  ldr x8,[x0]     <-- far=0
+ *   ins+4  ...+0x122eca0: f9401908  ldr x8,[x8,#48]
+ *   ins+8  ...+0x122eca4: d63f0100  blr x8
+ *
+ * The object at [x19+0x28] is NULL, so `ldr x8,[x0]` reads address 0
+ * (far=0, esr 0x92000005 = translation fault level 1, read). The loop above
+ * already guards its element loads with `cbz x0` (0x122ec54), but this final
+ * dispatch has no NULL test. Treat a NULL object as "nothing to dispatch"
+ * (w0=0, the value a failing callback returns) and continue at 0x122eca8,
+ * whose `tbz w0,#0` then takes the normal path. Non-NULL objects replay the
+ * four displaced words and the stock `blr`, so every normal call is unchanged.
+ * Verify-first: the four words are compared before the site is patched. */
+typedef struct {
+  uintptr_t hits;
+} arcn_r;
+__attribute__((used)) static arcn_r nx_arcnull_r;
+__attribute__((used, noinline)) static void nx_arcnull_hit(uint64_t zero,
+                                                         uint64_t obj) {
+  (void)zero;
+  uint64_t n = ++nx_arcnull_r.hits;
+  if (n <= 4 || (n & 255u) == 0u)
+    debugPrintf("[arcnull] NULL dispatch #%llu obj=0x%llx -> skipped\n",
+                (unsigned long long)n, (unsigned long long)obj);
+}
+__attribute__((used)) static volatile uint64_t nx_arcnull_cont;
+__attribute__((naked)) static void nx_tramp_arcnull(void) {
+  __asm__ volatile(
+    "ldr x0, [x19, #40]\n"
+    "cbnz x0, 1f\n"
+    "mov x0, xzr\n"
+    "mov x1, x19\n"                        /* log the container, not the zero */
+    "adrp x16, nx_arcnull_hit\n"
+    "add x16, x16, :lo12:nx_arcnull_hit\n"
+    "blr x16\n"
+    "mov w0, wzr\n"                        /* nothing dispatched -> not taken */
+    "b 2f\n"
+    "1:\n"
+    "mov x1, x20\n"                        /* displaced stock 0x122ec98 */
+    "ldr x8, [x0]\n"                        /* displaced stock 0x122ec9c */
+    "ldr x8, [x8, #48]\n"                   /* displaced stock 0x122eca0 */
+    "blr x8\n"                             /* displaced stock 0x122eca4 */
+    "2:\n"
+    "adrp x16, nx_arcnull_cont\n"
+    "ldr x16, [x16, :lo12:nx_arcnull_cont]\n"
+    "br x16\n"                             /* -> 0x122eca8 */
+  );
+}
+#define NX_ARCNULL_VA 0x122ec94u
+static void nx_arcnull_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9401660u, 0xaa1403e1u, 0xf9400008u, 0xf9401908u };
+  const volatile uint32_t *cur = (const volatile uint32_t *)(ub + NX_ARCNULL_VA);
+  if (cur[0] != exp[0] || cur[1] != exp[1] ||
+      cur[2] != exp[2] || cur[3] != exp[3]) {
+    debugPrintf("[arcnull] SKIP: dispatch mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_arcnull_cont = ub + 0x122eca8u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_arcnull,
+    (uint32_t)((uintptr_t)nx_tramp_arcnull >> 32),
+  };
+  so_patch_code((void *)(ub + NX_ARCNULL_VA), patch, sizeof patch);
+  debugPrintf("[arcnull] hooked NULL-guarded dispatch @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_ARCNULL_VA), (void *)nx_tramp_arcnull,
+              (void *)nx_arcnull_cont);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #364: the #363 crash is the same "unset message id" story at the GET
  * end, one function before the #317 set().
  *
@@ -3450,6 +3529,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
   nx_arcobj_install(ub);     /* Build #386: a code address is not an object */
+  nx_arcnull_install(ub);    /* Build #390: NULL dispatch in the job loop   */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
