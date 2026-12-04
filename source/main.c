@@ -2971,6 +2971,172 @@ static void nx_arcnull_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #392: #391 faulted in the 512-slot scan, not at the dispatch itself.
+ *
+ *   [xd] desc=0x101 pc=libunity.so+0x122ecdc far=0xf90023fed101c42f esr=92000004
+ *   [xd] x8=0xf90023fed101c3ff x19=0x7863e4c780 x0=0x7d03f9c408
+ *   ins   ...+0x122ecc8: f8756ac0  ldr x0,[x22,x21]
+ *   ins+4 ...+0x122eccc: f108041f  cmp x0,#0x201
+ *   ins+8 ...+0x122ecd0: 540000c3  b.cc 0x122ece8
+ *   ins+c ...+0x122ecd4: f9400008  ldr x8,[x0]
+ *   ins+10 ...+0x122ecdc: f9401908 ldr x8,[x8,#48]
+ *
+ * x0 = 0x7d03f9c408 = libunity+0x110a408 = UnityPlayer.nativeInjectEvent
+ * (the address the log's own [natives] lines name), so one slot of the array
+ * at x19+0x220 holds a CODE address. x8 = [x0] is the function's first two
+ * instructions (d101c3ff f90023fe) and [x8+0x30] then faults: far = that
+ * value + 0x30. An object can never live inside libunity's image, so a
+ * slot that points into libunity code is never a valid dispatch target:
+ * skip it and continue the scan at 0x122ece8. Valid slots replay the stock
+ * words exactly, so nothing changes for them.
+ *
+ * #391 also leaves the meaning of x19 unknown, so the first pass dumps the
+ * object ([x19], +0x18, +0x28) and the tables at +0x1d0/+0x200/+0x220, naming
+ * every value that lands in libunity after a known entry point
+ * (unity_entrypoints.h). Each slot is 8 bytes; the scan covers 512 slots
+ * (`add x21,x21,#8; cmp x21,#0x1000`), and its index is a byte offset.
+ *
+ * Verify-first: the four displaced words are compared before the site is
+ * patched, and the b.cc at 0x122ecd0 is emulated (its literal would point
+ * into the trampoline). Logging is bounded: the dump runs once, skips print
+ * for the first 8 hits and then every 1024th.
+ * ------------------------------------------------------------------------- */
+typedef struct { uint32_t off; const char *name; } nx_arcl_nm;
+static const nx_arcl_nm nx_arcl_names[] = {
+  { OFF_initJni,                 "initJni" },
+  { OFF_nativeDone,              "nativeDone" },
+  { OFF_nativeApplicationUnload, "nativeApplicationUnload" },
+  { OFF_nativeRender,            "nativeRender" },
+  { OFF_nativeInjectEvent,       "nativeInjectEvent" },
+  { OFF_nativeUnitySendMessage,  "nativeUnitySendMessage" },
+  { OFF_JNI_OnLoad,              "JNI_OnLoad" },
+  { OFF_nativeProxyInvoke,       "nativeProxyInvoke" },
+  { 0x122ebe0u,                  "entry-mark worker" },
+  { 0x122ec94u,                  "NULL dispatch site" },
+  { 0xf9b808u,                   "arcobj entry" },
+};
+/* libunity's image size from the #391 [mod] line (25.3 MB). A heap pointer
+ * can never land inside it, and every code/data address of the library does. */
+#define NX_ARCL_IMAGE 0x1826000u
+static uintptr_t nx_arcl_ub;         /* libunity base, set at install */
+static uintptr_t nx_arcl_n;          /* entries >= 0x201 seen by the guard */
+static int       nx_arcl_dumped;     /* the structure dump already ran */
+__attribute__((used, noinline)) static void nx_arcl_val(const char *tag,
+                                                       unsigned slot,
+                                                       uint64_t v) {
+  if (nx_arcl_ub && v >= nx_arcl_ub &&
+      v < nx_arcl_ub + (uintptr_t)NX_ARCL_IMAGE) {
+    uintptr_t off = (uintptr_t)v - nx_arcl_ub;
+    const char *nm = 0;
+    for (unsigned i = 0; i < sizeof nx_arcl_names / sizeof nx_arcl_names[0]; i++)
+      if (nx_arcl_names[i].off == (uint32_t)off) {
+        nm = nx_arcl_names[i].name;
+        break;
+      }
+    if (nm)
+      debugPrintf("[arclist] %s[%02u] = 0x%llx libunity+0x%x (%s)\n",
+                  tag, slot, (unsigned long long)v, (unsigned)off, nm);
+    else
+      debugPrintf("[arclist] %s[%02u] = 0x%llx libunity+0x%x\n",
+                  tag, slot, (unsigned long long)v, (unsigned)off);
+    return;
+  }
+  debugPrintf("[arclist] %s[%02u] = 0x%llx\n", tag, slot,
+              (unsigned long long)v);
+}
+static void nx_arcl_dump(uint64_t obj, uint64_t idx) {
+  debugPrintf("[arclist] dump obj=0x%llx idx=0x%llx [obj]=0x%llx "
+              "[obj+0x18]=0x%llx [obj+0x28]=0x%llx\n",
+              (unsigned long long)obj, (unsigned long long)idx,
+              (unsigned long long)*(const uint64_t *)(uintptr_t)obj,
+              (unsigned long long)*(const uint64_t *)(uintptr_t)(obj + 0x18),
+              (unsigned long long)*(const uint64_t *)(uintptr_t)(obj + 0x28));
+  for (unsigned i = 0; i < 16; i++)
+    nx_arcl_val("+0x1d0", i,
+                *(const uint64_t *)(uintptr_t)(obj + 0x1d0 + 8u * i));
+  for (unsigned i = 0; i < 16; i++)
+    nx_arcl_val("+0x200", i,
+                *(const uint64_t *)(uintptr_t)(obj + 0x200 + 8u * i));
+  for (unsigned i = 0; i < 16; i++)
+    nx_arcl_val("+0x220", i,
+                *(const uint64_t *)(uintptr_t)(obj + 0x220 + 8u * i));
+}
+/* Returns 1 when val is a libunity code address (the slot is not an object). */
+__attribute__((used, noinline)) static int nx_arcl_code(uint64_t val,
+                                                        uint64_t obj,
+                                                        uint64_t idx) {
+  uint64_t n = ++nx_arcl_n;
+  int code = (nx_arcl_ub != 0 && val >= nx_arcl_ub &&
+              val < nx_arcl_ub + (uintptr_t)NX_ARCL_IMAGE);
+  if (code && (n <= 8 || (n & 1023u) == 0u))
+    debugPrintf("[arclist] skip ptr=0x%llx idx=0x%llx slot=%llu obj=0x%llx hit=#%llu\n",
+                (unsigned long long)val, (unsigned long long)idx,
+                (unsigned long long)(idx >> 3), (unsigned long long)obj,
+                (unsigned long long)n);
+  if (!nx_arcl_dumped) {
+    nx_arcl_dumped = 1;
+    nx_arcl_dump(obj, idx);
+  }
+  return code;
+}
+__attribute__((used)) static volatile uintptr_t nx_arcl_cont;  /* -> 0x122ecd8 */
+__attribute__((used)) static volatile uintptr_t nx_arcl_next;  /* -> 0x122ece8 */
+__attribute__((naked)) static void nx_tramp_arclist(void) {
+  __asm__ volatile(
+    "stp x0, x30, [sp, #-16]!\n"
+    "ldr x0, [x22, x21]\n"                 /* displaced stock 0x122ecc8 */
+    "cmp x0, #0x201\n"                      /* displaced stock 0x122eccc */
+    "b.cc 1f\n"                             /* displaced stock 0x122ecd0 */
+    "mov x1, x19\n"                         /* the object, for the dump */
+    "mov x2, x21\n"                         /* slot index (byte offset) */
+    "adrp x16, nx_arcl_code\n"
+    "add x16, x16, :lo12:nx_arcl_code\n"
+    "blr x16\n"
+    "cbnz w0, 2f\n"                         /* libunity code -> skip slot */
+    "ldp x0, x30, [sp], #16\n"
+    "ldr x8, [x0]\n"                        /* displaced stock 0x122ecd4 */
+    "adrp x16, nx_arcl_cont\n"
+    "ldr x16, [x16, :lo12:nx_arcl_cont]\n"
+    "br x16\n"                              /* -> 0x122ecd8 */
+    "1:\n"
+    "ldp x0, x30, [sp], #16\n"
+    "adrp x16, nx_arcl_next\n"
+    "ldr x16, [x16, :lo12:nx_arcl_next]\n"
+    "br x16\n"                              /* -> 0x122ece8 */
+    "2:\n"
+    "ldp x0, x30, [sp], #16\n"
+    "adrp x16, nx_arcl_next\n"
+    "ldr x16, [x16, :lo12:nx_arcl_next]\n"
+    "br x16\n"                              /* -> 0x122ece8 */
+  );
+}
+#define NX_ARCLIST_VA 0x122ecc8u
+static void nx_arclist_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf8756ac0u, 0xf108041fu, 0x540000c3u, 0xf9400008u };
+  const volatile uint32_t *cur = (const volatile uint32_t *)(ub + NX_ARCLIST_VA);
+  if (cur[0] != exp[0] || cur[1] != exp[1] ||
+      cur[2] != exp[2] || cur[3] != exp[3]) {
+    debugPrintf("[arclist] SKIP: slot scan mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_arcl_ub = ub;
+  nx_arcl_cont = ub + 0x122ecd8u;
+  nx_arcl_next = ub + 0x122ece8u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_arclist,
+    (uint32_t)((uintptr_t)nx_tramp_arclist >> 32),
+  };
+  so_patch_code((void *)(ub + NX_ARCLIST_VA), patch, sizeof patch);
+  debugPrintf("[arclist] hooked slot scan @ %p -> tramp %p cont 0x%llx next 0x%llx "
+              "(512 slots, 8 bytes each)\n",
+              (void *)(ub + NX_ARCLIST_VA), (void *)nx_tramp_arclist,
+              (unsigned long long)nx_arcl_cont, (unsigned long long)nx_arcl_next);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #364: the #363 crash is the same "unset message id" story at the GET
  * end, one function before the #317 set().
  *
@@ -3530,6 +3696,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
   nx_arcobj_install(ub);     /* Build #386: a code address is not an object */
   nx_arcnull_install(ub);    /* Build #390: NULL dispatch in the job loop   */
+  nx_arclist_install(ub);    /* Build #392: code pointer in the 512-slot scan */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
