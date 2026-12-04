@@ -1680,6 +1680,25 @@ static uint64_t md366_fnv1a(const uint8_t *p, size_t n) {
 
 void rc_mark(int fd, int on);                    /* asset read cache (defined below) */
 long rc_pread_pub(int fd, void *buf, size_t count, unsigned long long off);
+
+/* Build #394: remember the path each descriptor was opened with, so a
+ * file-backed mmap can copy the file through a PRIVATE descriptor instead of
+ * lseek+read on the engine's own fd. mmap() never touches the file position on
+ * Android; our RAM copy does, and the engine shares one descriptor between
+ * several loaders (the #354 note in the read cache). #393's log maps the 23.5 MB
+ * asset file with fd=15 while other loaders read that same number, and every
+ * serialized object then comes back 32 bytes long ("Read 32 bytes but expected
+ * 528 bytes", 136x). A private open keeps the engine's position untouched. */
+#define FDPATH_MAX 64
+static char g_fdpath[FDPATH_MAX][192];
+static void fdpath_set(int fd, const char *path) {
+  if (fd < 0 || fd >= FDPATH_MAX) return;
+  const char *p = path ? path : "";
+  size_t n = strlen(p);
+  if (n >= sizeof g_fdpath[0]) n = sizeof g_fdpath[0] - 1;
+  memcpy(g_fdpath[fd], p, n);
+  g_fdpath[fd][n] = 0;
+}
 int open_fake(const char *path, int flags, ...) {
   path = nx_fonts_resolve(path);   /* Switch system fonts as /system/fonts */
   path = casetest_redirect(path);
@@ -1745,6 +1764,7 @@ int open_fake(const char *path, int flags, ...) {
      * mapping and the snoop thread can re-check its magic later. */
     if (path && strstr(path, "global-metadata.dat"))
       g_md365_fd = (uintptr_t)fd;
+    fdpath_set(fd, path);                 /* #394: for private file-map copies */
     rc_mark(fd, ((flags & 3) == 0));      /* cache read-only files only */
     { const char *b = strrchr(path ? path : "", '/');
       if (b && !strcmp(b, "/base.apk")) apk314_mark(fd); }
@@ -3369,6 +3389,45 @@ void mmap_dump_stats(void) {
 static void wb_register(void *addr, size_t len, int fd, long off);
 static void wb_flush(void *addr, size_t length);
 
+/* Build #394: copy a mapped file range WITHOUT moving the engine's file
+ * position. The copy runs on a private descriptor opened from the path the
+ * engine used (g_fdpath), so a loader reading that same fd in another thread
+ * cannot see our lseek. Only when the path is unknown does it fall back to the
+ * old in-place lseek+read (position saved and restored). */
+int  open_fake(const char *path, int flags, ...);   /* #394: forward for the copy */
+int  close_fake(int fd);
+static long file_copy_private(int fd, void *dst, size_t len, long off) {
+  long got = 0;
+  int rfd = -1;
+  if (fd >= 0 && fd < FDPATH_MAX && g_fdpath[fd][0])
+    rfd = open_fake(g_fdpath[fd], 0);
+  if (rfd >= 0) {
+    if (lseek(rfd, off, SEEK_SET) >= 0)
+      while ((size_t)got < len) {
+        long r = read(rfd, (char *)dst + got, len - (size_t)got);
+        if (r <= 0) break;
+        got += (size_t)r;
+      }
+    close_fake(rfd);
+    debugPrintf("[mm394] map copy fd=%d via private fd=%d off=0x%lx len=%zu got=%ld%s\n",
+                fd, rfd, off, len, got,
+                (size_t)got < len ? "  *** SHORT ***" : "");
+  } else {
+    long cur = lseek(fd, 0, SEEK_CUR);
+    if (lseek(fd, off, SEEK_SET) >= 0)
+      while ((size_t)got < len) {
+        long r = read(fd, (char *)dst + got, len - (size_t)got);
+        if (r <= 0) break;
+        got += (size_t)r;
+      }
+    if (cur >= 0) lseek(fd, cur, SEEK_SET);
+    debugPrintf("[mm394] map copy fd=%d IN PLACE off=0x%lx len=%zu got=%ld (no path) "
+                "*** SHARED POSITION ***\n",
+                fd, off, len, got);
+  }
+  return got;
+}
+
 void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long offset) {
   (void)addr; (void)prot;
   if (length == 0) length = 1;
@@ -3515,10 +3574,7 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
     // so anon needs no memset; file maps read their contents over the zeros.
     arena_commit_range(p, fill);
     if (!(flags & BIONIC_MAP_ANONYMOUS) && fd >= 0) {
-      long got = 0, cur = lseek(fd, 0, SEEK_CUR);
-      if (lseek(fd, offset, SEEK_SET) >= 0)
-        while ((size_t)got < fill) { long r = read(fd, (char *)p + got, fill - got); if (r <= 0) break; got += r; }
-      if (cur >= 0) lseek(fd, cur, SEEK_SET);
+      file_copy_private(fd, p, fill, offset);   /* #394: private fd, no position theft */
       if (prot & BIONIC_PROT_WRITE) wb_register(p, fill, fd, offset);
     }
     return p;
@@ -3528,18 +3584,9 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
     memset(p, 0, fill);   // anonymous memory must read back as zero
   } else {
     // File-backed mapping: pull [offset, offset+fill) into RAM (no real mmap).
+    // #394: through a private fd when the path is known (see file_copy_private).
     long got = 0;
-    if (fd >= 0) {
-      long cur = lseek(fd, 0, SEEK_CUR);
-      if (lseek(fd, offset, SEEK_SET) >= 0) {
-        while ((size_t)got < fill) {
-          long r = read(fd, (char *)p + got, fill - (size_t)got);
-          if (r <= 0) break;
-          got += r;
-        }
-      }
-      if (cur >= 0) lseek(fd, cur, SEEK_SET);
-    }
+    if (fd >= 0) got = file_copy_private(fd, p, fill, offset);
     if ((size_t)got < fill) memset((char *)p + got, 0, fill - (size_t)got);
     if (fd >= 0)
       debugPrintf("[mmap] file map fd=%d len=%zu reserved=%zu fill=%zu got=%ld%s\n",
@@ -4262,6 +4309,7 @@ long write_fake(int fd, const void *buf, size_t count) {
   return r;
 }
 int close_fake(int fd) {
+  if (fd >= 0 && fd < FDPATH_MAX) g_fdpath[fd][0] = 0;   /* #394: fd numbers get reused */
   if (synth_fd_is(fd)) return synth_fd_close(fd);
   if (asset_pack_fd_is(fd)) return asset_pack_close_fd(fd);
   if (apk314_is(fd)) { debugPrintf("[apk314] close fd=%d\n", fd); apk314_clear(fd); }
