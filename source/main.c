@@ -2996,6 +2996,28 @@ static void nx_arcnull_install(uintptr_t ub) {
  * (unity_entrypoints.h). Each slot is 8 bytes; the scan covers 512 slots
  * (`add x21,x21,#8; cmp x21,#0x1000`), and its index is a byte offset.
  *
+ * Build #393: #392 faulted at the trampoline's own replay word, not in a job.
+ *
+ *   [xd] desc=0x101 pc=0x247b748c7c far=0 esr=92000005
+ *   [xd] lr=libunity.so+0x122ecc0 x19=0x247d53d7b0
+ *   ins-4 ...+0xcec78: a8c17be0  ldp x0,x30,[sp],#16
+ *   ins+0 ...+0xcec7c: f9400008  ldr x8,[x0]        <- far = 0
+ *
+ * aota_nx base = 0x247b67a000 (creport PC aota+0x91412c is the svcBreak in
+ * nx_exception_dump.c, and .text vaddr 0 == NRO offset 0), so pc =
+ * aota_nx+0xcec7c = nx_tramp_arclist+0x2c: the replay spelled `ldr x8,[x0]`
+ * out after restoring x0 from the stack, i.e. the CALLER's x0, not the slot
+ * value the displaced `ldr x0,[x22,x21]` loaded. Stock keeps x0 = the slot
+ * from 0x122ecc8 through 0x122ece0, so the replay has to keep it too. The
+ * log agrees: five [arclist] skip lines (slots 0..4 are libunity entry
+ * points), then the first slot that is neither code nor a job (slot 5 =
+ * 0x100000001 in the dump) entered the replay with x0 = 0.
+ *
+ * #393 fixes both ends: x0..x8 and x30 are saved around the helper, so the
+ * replay restores the slot into x0 (the caller's registers are restored too),
+ * and the helper also skips a slot whose address or vtable is not readable at
+ * +0x30, because stock would dereference it as well. Slot 5 is the first one.
+ *
  * Verify-first: the four displaced words are compared before the site is
  * patched, and the b.cc at 0x122ecd0 is emulated (its literal would point
  * into the trampoline). Logging is bounded: the dump runs once, skips print
@@ -3061,50 +3083,81 @@ static void nx_arcl_dump(uint64_t obj, uint64_t idx) {
     nx_arcl_val("+0x220", i,
                 *(const uint64_t *)(uintptr_t)(obj + 0x220 + 8u * i));
 }
-/* Returns 1 when val is a libunity code address (the slot is not an object). */
+/* Returns 1 when the slot must not be dispatched: a libunity code address, an
+ * unmapped slot, or a slot whose vtable is not readable at +0x30. */
 __attribute__((used, noinline)) static int nx_arcl_code(uint64_t val,
                                                         uint64_t obj,
                                                         uint64_t idx) {
   uint64_t n = ++nx_arcl_n;
-  int code = (nx_arcl_ub != 0 && val >= nx_arcl_ub &&
-              val < nx_arcl_ub + (uintptr_t)NX_ARCL_IMAGE);
-  if (code && (n <= 8 || (n & 1023u) == 0u))
-    debugPrintf("[arclist] skip ptr=0x%llx idx=0x%llx slot=%llu obj=0x%llx hit=#%llu\n",
-                (unsigned long long)val, (unsigned long long)idx,
-                (unsigned long long)(idx >> 3), (unsigned long long)obj,
-                (unsigned long long)n);
+  int skip = 0;
+  int why = 0;                        /* 1 code, 2 slot, 3 vtable */
+  if (nx_arcl_ub != 0 && val >= nx_arcl_ub &&
+      val < nx_arcl_ub + (uintptr_t)NX_ARCL_IMAGE) {
+    skip = 1;
+    why = 1;
+  } else {
+    MemoryInfo mi; u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, val)) || !(mi.perm & Perm_R) ||
+        mi.size < (val - mi.addr) + 0x38u) {
+      skip = 1;
+      why = 2;
+    } else {
+      uint64_t vt = *(const uint64_t *)(uintptr_t)val;
+      if (vt == 0 || R_FAILED(svcQueryMemory(&mi, &pi, vt)) ||
+          !(mi.perm & Perm_R) || mi.size < (vt - mi.addr) + 0x38u) {
+        skip = 1;
+        why = 3;
+      }
+    }
+  }
+  if (skip && (n <= 8 || (n & 1023u) == 0u)) {
+    if (why == 1)
+      debugPrintf("[arclist] skip ptr=0x%llx idx=0x%llx slot=%llu obj=0x%llx hit=#%llu\n",
+                  (unsigned long long)val, (unsigned long long)idx,
+                  (unsigned long long)(idx >> 3), (unsigned long long)obj,
+                  (unsigned long long)n);
+    else
+      debugPrintf("[arclist] unreadable why=%d ptr=0x%llx idx=0x%llx slot=%llu "
+                  "obj=0x%llx hit=#%llu\n",
+                  why, (unsigned long long)val, (unsigned long long)idx,
+                  (unsigned long long)(idx >> 3), (unsigned long long)obj,
+                  (unsigned long long)n);
+  }
   if (!nx_arcl_dumped) {
     nx_arcl_dumped = 1;
     nx_arcl_dump(obj, idx);
   }
-  return code;
+  return skip;
 }
 __attribute__((used)) static volatile uintptr_t nx_arcl_cont;  /* -> 0x122ecd8 */
 __attribute__((used)) static volatile uintptr_t nx_arcl_next;  /* -> 0x122ece8 */
 __attribute__((naked)) static void nx_tramp_arclist(void) {
   __asm__ volatile(
-    "stp x0, x30, [sp, #-16]!\n"
     "ldr x0, [x22, x21]\n"                 /* displaced stock 0x122ecc8 */
     "cmp x0, #0x201\n"                      /* displaced stock 0x122eccc */
     "b.cc 1f\n"                             /* displaced stock 0x122ecd0 */
+    "stp x0, x30, [sp, #-16]!\n"            /* x0 = the slot, not the caller's */
+    "stp x1, x2, [sp, #-16]!\n"
+    "stp x3, x4, [sp, #-16]!\n"
+    "stp x5, x6, [sp, #-16]!\n"
+    "stp x7, x8, [sp, #-16]!\n"
     "mov x1, x19\n"                         /* the object, for the dump */
     "mov x2, x21\n"                         /* slot index (byte offset) */
     "adrp x16, nx_arcl_code\n"
     "add x16, x16, :lo12:nx_arcl_code\n"
     "blr x16\n"
-    "cbnz w0, 2f\n"                         /* libunity code -> skip slot */
-    "ldp x0, x30, [sp], #16\n"
+    "mov w9, w0\n"
+    "ldp x7, x8, [sp], #16\n"
+    "ldp x5, x6, [sp], #16\n"
+    "ldp x3, x4, [sp], #16\n"
+    "ldp x1, x2, [sp], #16\n"
+    "ldp x0, x30, [sp], #16\n"              /* x0 = the slot again */
+    "cbnz w9, 1f\n"                         /* code / unreadable -> skip */
     "ldr x8, [x0]\n"                        /* displaced stock 0x122ecd4 */
     "adrp x16, nx_arcl_cont\n"
     "ldr x16, [x16, :lo12:nx_arcl_cont]\n"
     "br x16\n"                              /* -> 0x122ecd8 */
     "1:\n"
-    "ldp x0, x30, [sp], #16\n"
-    "adrp x16, nx_arcl_next\n"
-    "ldr x16, [x16, :lo12:nx_arcl_next]\n"
-    "br x16\n"                              /* -> 0x122ece8 */
-    "2:\n"
-    "ldp x0, x30, [sp], #16\n"
     "adrp x16, nx_arcl_next\n"
     "ldr x16, [x16, :lo12:nx_arcl_next]\n"
     "br x16\n"                              /* -> 0x122ece8 */
@@ -3696,7 +3749,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
   nx_arcobj_install(ub);     /* Build #386: a code address is not an object */
   nx_arcnull_install(ub);    /* Build #390: NULL dispatch in the job loop   */
-  nx_arclist_install(ub);    /* Build #392: code pointer in the 512-slot scan */
+  nx_arclist_install(ub);    /* #392/#393: code / unreadable slot in the scan */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
