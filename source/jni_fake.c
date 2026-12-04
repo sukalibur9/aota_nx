@@ -1622,8 +1622,15 @@ static void act_void(const FakeID *id, va_list va) {
   kbd_sniff(id->cls, id->name);
   (void)va;
   if (!strcmp(id->name, "finish") || name_has(id->name, "appEnd") ||
-      name_has(id->name, "exitApp"))
+      name_has(id->name, "exitApp")) {
+    /* #391: name whoever asked the activity to finish. Until now the loop
+     * simply left (no fault, no log) and this call was invisible in every
+     * log; #390 ended exactly this way with nothing naming the reason. */
+    if (!jni_quit_requested)
+      debugPrintf("[jni] quit requested by %s.%s%s -- player shutdown follows\n",
+                  id->cls[0] ? id->cls : "?", id->name, id->sig);
     jni_quit_requested = 1;
+  }
   // openStore / sendBroadcast / IME open / Mobage / web view: no-op
 }
 

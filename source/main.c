@@ -5179,6 +5179,8 @@ int main(int argc, char *argv[]) {
   xd_stage("stage:feed-returned");
 
   int frame = 0;
+  /* #391: why the loop was left (0 = still running). Filled below. */
+  int exit391_reason = 0;
   xd_stage("stage:loop-enter");
   while (appletMainLoop() && !jni_quit_requested) {
     diag_frame(frame);   // heartbeat: lets the watchdog see progress (or its absence)
@@ -5234,7 +5236,7 @@ int main(int argc, char *argv[]) {
         fps_n = 0;
       }
     }
-    if (!render_ret) break;
+    if (!render_ret) { exit391_reason = 1; break; }   /* #391: engine wants out */
     if (frame == 0) {
       /* fbstub42: install the native engine-clock fix first thing. Drives
        * TimeManager::Update with a live newTime so deltaTime / m_Time advance for
@@ -5267,6 +5269,22 @@ int main(int argc, char *argv[]) {
   /* Commit any sensitivity change made inside the last 3 seconds -- the pointer
    * normally debounces its own save, so quitting quickly after a D-pad tweak
    * would otherwise lose it. */
+  /* Build #391: #390 left this loop with no fault at all -- no `[exit314]`
+   * line, no `USER EXCEPTION`, no creport, and debug.log's last line is cut
+   * mid-write (the flusher died with the process). Two paths leave the loop
+   * silently: `nativeRender` returning 0, and the applet/JNI quit. Both end
+   * in the silent shutdown right below, so name the reason here and fault on
+   * it: Atmosphere's creport then records code=100+reason (1 = render
+   * returned 0, 2 = applet loop ended, 3 = JNI finish/exitApp) and the
+   * caller. Nothing changes for a normal exit -- this path is only ever
+   * taken on the way out. */
+  if (!exit391_reason)
+    exit391_reason = jni_quit_requested ? 3 : 2;
+  debugPrintf("[exit391] loop left reason=%d frame=%d jni_quit=%d -- faulting for creport #391\n",
+              exit391_reason, frame, (int)jni_quit_requested);
+  nx_diag_exit_fault(1, 100ul + (unsigned long)exit391_reason,
+                     (unsigned long)(uintptr_t)__builtin_return_address(0));
+
   android_native_input_shutdown();
 
   Unity_nativeApplicationUnload(fake_env, fake_unityplayer_thiz);
