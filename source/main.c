@@ -1927,6 +1927,127 @@ static void nx_bs366_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #399: out-of-range layout-bitmap read in the script fixup.
+ *
+ * Log #398 (the first run past the entry-mark resume fix) reaches the first
+ * scene load and stops in stock code:
+ *
+ *   [xd] desc=0x101 pc=libunity.so+0xc4e4ac far=0x720004d3c8 esr=92000006
+ *   [xd] x9=0x71e004d3d0 x10=0x07fffffe x21=0x71e007e010 x20=0x515fd04420
+ *   ins-16 ...+0xc4e49c: b9404809  ldr  w9,[x0,#72]
+ *   ins-12 ...+0xc4e4a0: 1b087528  madd w8,w9,w8,w29
+ *   ins-8  ...+0xc4e4a4: f9400809  ldr  x9,[x0,#16]
+ *   ins-4  ...+0xc4e4a8: 53057d0a  lsr  w10,w8,#5
+ *   ins    ...+0xc4e4ac: b86a5929  ldr  w9,[x9,w10,uxtw #2]  <-- far = x9+4*w10
+ *
+ * far - x9 = 0x1fffff f8 = 4 * 0x07fffffe, so w8 was 0xffffffc0: a small
+ * NEGATIVE script/layout index (the engine's "unknown" placeholder, the -1
+ * family) turned by `lsr w8,#5` into a huge unsigned word index. The loop
+ * around it (0xc4e48c..0xc4e520) walks 0x10-byte entries at [x21+0x28] whose
+ * first word is that index, and #398 logs 112x "serialization layout" plus
+ * 276x "referenced script (Unknown)" before it dies -- the index is negative
+ * because that Behaviour's script never resolved.
+ *
+ * The missing class cannot be invented here, but an unreadable bitmap word is
+ * not a dispatch: skip the entry (branch to the loop increment at 0xc4e510)
+ * after naming it, exactly like the layout-cache miss this code takes for an
+ * unknown object. Only suspicious word indices (>= 0x100000, i.e. a bitmap of
+ * 32M+ bits) are probed with svcQueryMemory, so an ordinary load pays one
+ * compare; a readable entry replays the stock words unchanged.
+ * Verify-first: the four words at 0xc4e4a4 are compared before patching.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_bs399_cont;   /* -> libunity+0xc4e4b4 (tbz w8,#0) */
+volatile uint64_t nx_ret_bs399_skip;   /* -> libunity+0xc4e510 (next entry)  */
+__attribute__((used)) static uint64_t nx_bs399_hits;
+__attribute__((used, noinline)) static int nx_bs399_rd(uint64_t a, uint64_t *v) {
+  MemoryInfo mi; u32 pi;
+  if (!a || (a >> 39)) return 0;
+  if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R)) return 0;
+  *v = *(volatile uint64_t *)a;
+  return 1;
+}
+__attribute__((used, noinline)) static int nx_bs399_ok(uint64_t obj, uint64_t base,
+                                                       uint32_t idx) {
+  const uint64_t addr = base + (uint64_t)idx * 4u;
+  MemoryInfo mi; u32 pi;
+  if (base && !(base >> 39) && !(addr >> 39) &&
+      R_SUCCEEDED(svcQueryMemory(&mi, &pi, addr)) && (mi.perm & Perm_R))
+    return 1;
+  const uint64_t n = ++nx_bs399_hits;
+  if (n <= 8 || (n & 63u) == 0u) {
+    uint64_t cnt = 0, arr = 0, e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+    if (nx_bs399_rd(obj + 0x38, &cnt) && nx_bs399_rd(obj + 0x28, &arr) && arr) {
+      nx_bs399_rd(arr + 0, &e0); nx_bs399_rd(arr + 16, &e1);
+      nx_bs399_rd(arr + 32, &e2); nx_bs399_rd(arr + 48, &e3);
+    }
+    debugPrintf("[bs399] unreadable bitmap #%llu obj=0x%llx base=0x%llx idx=0x%x "
+                "count=0x%llx arr=0x%llx e=0x%llx,0x%llx,0x%llx,0x%llx -> skip entry\n",
+                (unsigned long long)n, (unsigned long long)obj,
+                (unsigned long long)base, (unsigned)idx,
+                (unsigned long long)cnt, (unsigned long long)arr,
+                (unsigned long long)e0, (unsigned long long)e1,
+                (unsigned long long)e2, (unsigned long long)e3);
+  }
+  return 0;
+}
+__attribute__((naked)) static void nx_tramp_bs399(void) {
+  __asm__ volatile(
+    "ldr x9, [x0, #16]\n"               /* displaced stock 0xc4e4a4 */
+    "lsr w10, w8, #5\n"                 /* displaced stock 0xc4e4a8 */
+    "cmp w10, #0x100000\n"               /* an ordinary bitmap word? */
+    "b.hs 2f\n"                           /* huge index: probe it */
+    ".Lbs399_load:\n"
+    "ldr w9, [x9, w10, uxtw #2]\n"       /* displaced stock 0xc4e4ac */
+    "lsr w8, w9, w8\n"                   /* displaced stock 0xc4e4b0 */
+    "adrp x16, nx_ret_bs399_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_bs399_cont]\n"
+    "br x16\n"                            /* -> 0xc4e4b4, stock tbz w8,#0 */
+    "2:\n"
+    "stp x9, x8, [sp, #-48]!\n"
+    "stp x10, x0, [sp, #16]\n"
+    "str x30, [sp, #32]\n"
+    "mov x1, x9\n"                        /* base */
+    "ldr x0, [sp, #24]\n"                 /* obj */
+    "ldr w2, [sp, #16]\n"                 /* idx */
+    "adrp x16, nx_bs399_ok\n"
+    "add x16, x16, :lo12:nx_bs399_ok\n"
+    "blr x16\n"
+    "mov w3, w0\n"
+    "ldr x30, [sp, #32]\n"
+    "ldp x10, x0, [sp, #16]\n"
+    "ldp x9, x8, [sp], #48\n"
+    "cbnz w3, .Lbs399_load\n"
+    "adrp x16, nx_ret_bs399_skip\n"
+    "ldr x16, [x16, :lo12:nx_ret_bs399_skip]\n"
+    "br x16\n"                            /* -> 0xc4e510, next entry */
+  );
+}
+#define NX_BS399_VA 0xc4e4a4u
+static void nx_bs399_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9400809u, 0x53057d0au, 0xb86a5929u, 0x1ac82528u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_BS399_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[bs399] SKIP: layout-bitmap load mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_bs399_cont = ub + 0xc4e4b4u;
+  nx_ret_bs399_skip = ub + 0xc4e510u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_bs399,
+    (uint32_t)((uintptr_t)nx_tramp_bs399 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_BS399_VA), patch, sizeof patch);
+  debugPrintf("[bs399] hooked layout-bitmap load @ %p -> tramp %p cont %p skip %p\n",
+              (void *)(ub + NX_BS399_VA), (void *)nx_tramp_bs399,
+              (void *)nx_ret_bs399_cont, (void *)nx_ret_bs399_skip);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #315: the registry array still reaches the introsort at 0xc52ff8 with
  * NULL element pointers. Test #314 (xd.log) faulted at libunity+0xc507e8,
  * far=0x18, esr=0x92000005 -- `ldr w8,[x0,#24]` in the comparator with x0=0
@@ -3812,6 +3933,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_msg317_install(ub);     /* Build #317: skip set() with idx<0 / no array */
   nx_msg364_install(ub);     /* Build #364: get() with idx<0 / no array -> default */
   nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
+  nx_bs399_install(ub);      /* #399: negative script index in the layout bitmap */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
