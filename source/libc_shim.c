@@ -1377,20 +1377,47 @@ void watch_dump(const char *tag, int fd, long a, long b, const void *buf, long g
 }
 
 /* ---------------- #314: base.apk trace ---------------- */
-static int g_apk_fd[2] = { -1, -1 };
+/* Build #395: the engine opens base.apk many times at once (b361: 34 opens,
+ * 9 live numbers, and it reads assets on several of them), but #314 only
+ * remembered the first TWO numbers. Every other reader's reads were invisible,
+ * so a wrong-offset read would never show up in a log. Keep every live number
+ * instead (reused on close). */
+#define APK314_FDS 24
+static int g_apk_fd[APK314_FDS];
+static int g_apk_fd_init;
 static unsigned g_apk_ops;
 int apk314_is(int fd) {
-  return fd >= 0 && (fd == g_apk_fd[0] || fd == g_apk_fd[1]);
+  if (fd < 0) return 0;
+  for (int i = 0; i < APK314_FDS; i++) if (g_apk_fd[i] == fd) return 1;
+  return 0;
+}
+static unsigned apk395_tid(void) {
+  return (unsigned)(uintptr_t)threadGetCurHandle();
 }
 void apk314_mark(int fd) {
   if (fd < 0) return;
-  if (g_apk_fd[0] < 0) g_apk_fd[0] = fd;
-  else if (g_apk_fd[1] < 0) g_apk_fd[1] = fd;
+  if (!g_apk_fd_init) {
+    for (int i = 0; i < APK314_FDS; i++) g_apk_fd[i] = -1;
+    g_apk_fd_init = 1;
+  }
+  for (int i = 0; i < APK314_FDS; i++)
+    if (g_apk_fd[i] < 0) { g_apk_fd[i] = fd; break; }
   g_apk_ops = 0;
   debugPrintf("[apk314] watching fd=%d (base.apk)\n", fd);
 }
 void apk314_clear(int fd) {
-  for (int i = 0; i < 2; i++) if (g_apk_fd[i] == fd) g_apk_fd[i] = -1;
+  for (int i = 0; i < APK314_FDS; i++) if (g_apk_fd[i] == fd) g_apk_fd[i] = -1;
+}
+/* #395: name the bytes a base.apk read returned, so the next log says WHAT the
+ * engine read (UnityFS archive header, zip local header, JSON) and from which
+ * offset -- not just how many bytes. Bounded; only for real reads. */
+void apk395_bytes(int fd, long long a, long long n, const void *buf, long got) {
+  static unsigned shown;
+  if (!apk314_is(fd) || got < 4096 || shown >= 160) return;
+  const unsigned char *b = (const unsigned char *)buf;
+  shown++;
+  debugPrintf("[apk395] fd=%d tid=%u off=%lld n=%lld got=%ld bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+              fd, apk395_tid(), a, n, got, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
 }
 /* Print the request BEFORE it is served, so a block inside fsdev leaves the
  * unfinished request as the last line in the log. First 96 ops fully, then
@@ -1398,7 +1425,7 @@ void apk314_clear(int fd) {
 int apk314_begin(const char *op, int fd, long long a, long long n) {
   unsigned k = g_apk_ops++;
   int loud = (k < 96) || ((k & 31u) == 0);
-  if (loud) debugPrintf("[apk314] #%u %s fd=%d a=%lld n=%lld ...\n", k, op, fd, a, n);
+  if (loud) debugPrintf("[apk314] #%u %s fd=%d tid=%u a=%lld n=%lld ...\n", k, op, fd, apk395_tid(), a, n);
   return loud;
 }
 void apk314_done(int loud, const char *op, int fd, long long r) {
@@ -2876,15 +2903,34 @@ static Mutex   g_fb_lock;
  * owner munmaps. */
 #define FB_SHARE_MAX 24
 #define FB_SHARE_MIN ((size_t)4 * 1024 * 1024)
-typedef struct { uint8_t *ptr; uint64_t dev, ino; long off; size_t len; int refs; } FbShare;
+typedef struct { uint8_t *ptr; uint64_t dev, ino, pathh; long off; size_t len; int refs; } FbShare;
 static FbShare g_share[FB_SHARE_MAX];
 static int     g_share_off;   /* set after a partial munmap on a shared block */
 
+/* Build #395: (dev, ino) is NOT an identity on this port. fstat() of an fsdev
+ * file reports st_dev=0 and st_ino=0 (see #394's own log:
+ *   "[mmap] share hit 23556 KB dev=0 ino=0 off=0 -> 0x3d5e371000"),
+ * so two DIFFERENT files of the same length and offset looked identical to
+ * #339's share test and the second one silently got the first one's pages.
+ * The opened path is the only identity we hold, so a mapping is shared only
+ * when both maps come from descriptors whose recorded path hashes match (and a
+ * descriptor with no recorded path is never shared). */
+static uint64_t pathh395(int fd) {
+  if (fd < 0 || fd >= FDPATH_MAX || !g_fdpath[fd][0]) return 0;
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (const unsigned char *p = (const unsigned char *)g_fdpath[fd]; *p; p++) {
+    h ^= (uint64_t)*p; h *= 0x100000001b3ull;
+  }
+  return h ? h : 1;
+}
+
 /* caller holds g_fb_lock (or is single-threaded boot code). */
-static FbShare *share_find(uint64_t dev, uint64_t ino, long off, size_t len) {
+static FbShare *share_find(uint64_t dev, uint64_t ino, uint64_t pathh, long off, size_t len) {
+  if (!pathh) return NULL;
   for (int i = 0; i < FB_SHARE_MAX; i++)
     if (g_share[i].ptr && g_share[i].refs > 0 && g_share[i].dev == dev &&
-        g_share[i].ino == ino && g_share[i].off == off && g_share[i].len == len)
+        g_share[i].ino == ino && g_share[i].pathh == pathh &&
+        g_share[i].off == off && g_share[i].len == len)
       return &g_share[i];
   return NULL;
 }
@@ -2893,10 +2939,13 @@ static FbShare *share_find_ptr(const void *p) {
     if (g_share[i].ptr == p && g_share[i].refs > 0) return &g_share[i];
   return NULL;
 }
-static void share_add_locked(uint8_t *p, uint64_t dev, uint64_t ino, long off, size_t len) {
+static void share_add_locked(uint8_t *p, uint64_t dev, uint64_t ino, uint64_t pathh,
+                             long off, size_t len) {
+  if (!pathh) return;                    /* no recorded path: not shareable */
   for (int i = 0; i < FB_SHARE_MAX; i++)
     if (!g_share[i].ptr) {
       g_share[i].ptr = p; g_share[i].dev = dev; g_share[i].ino = ino;
+      g_share[i].pathh = pathh;
       g_share[i].off = off; g_share[i].len = len; g_share[i].refs = 1;
       return;
     }
@@ -3112,25 +3161,31 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     size_t keptp = mmap_overmap_kept_pages(needp, length);
     if (keptp < needp) alloc = keptp * MMAP_PAGE;
   }
-  /* #339: an identical read-only file map gets the same pages (see g_share). */
-  uint64_t sdev = 0, sino = 0;
+  /* #339: an identical read-only file map gets the same pages (see g_share).
+   * #395: "identical" now needs the same recorded PATH as well, because
+   * fstat() reports dev=0 ino=0 on this port (see pathh395). */
+  uint64_t sdev = 0, sino = 0, spath = 0;
   int shareable = 0;
   if (fd >= 0 && !(flags & BIONIC_MAP_ANONYMOUS) && prot == BIONIC_PROT_READ &&
       length >= FB_SHARE_MIN) {
     struct stat sst;
-    if (fstat(fd, &sst) == 0) { sdev = sst.st_dev; sino = sst.st_ino; shareable = 1; }
+    if (fstat(fd, &sst) == 0) {
+      sdev = sst.st_dev; sino = sst.st_ino; spath = pathh395(fd);
+      shareable = (spath != 0);
+    }
   }
   if (shareable && !g_share_off) {
     mutexLock(&g_fb_lock);
-    FbShare *sh = share_find(sdev, sino, offset, len);
+    FbShare *sh = share_find(sdev, sino, spath, offset, len);
     if (sh) {
       sh->refs++;
       void *hp = sh->ptr;
       int refs = sh->refs;
       mutexUnlock(&g_fb_lock);
-      debugPrintf("[mmap] share hit %u KB dev=%llu ino=%llu off=%ld -> %p (owners %d)\n",
+      debugPrintf("[mmap] share hit %u KB dev=%llu ino=%llu path=%08llx off=%ld -> %p (owners %d)\n",
                   (unsigned)(length >> 10), (unsigned long long)sdev,
-                  (unsigned long long)sino, offset, hp, refs);
+                  (unsigned long long)sino, (unsigned long long)(spath & 0xffffffffu),
+                  offset, hp, refs);
       return hp;
     }
     mutexUnlock(&g_fb_lock);
@@ -3240,7 +3295,7 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     g_fb_bytes += alloc;
     if (g_fb_bytes > g_fb_peak) g_fb_peak = g_fb_bytes;
     tracked = 1;
-    if (shareable) share_add_locked((uint8_t *)q, sdev, sino, offset, len);
+    if (shareable) share_add_locked((uint8_t *)q, sdev, sino, spath, offset, len);
   }
   const size_t total = g_fb_bytes;
   const int nblk = g_fb_n;
@@ -4269,6 +4324,7 @@ long read_fake(int fd, void *buf, size_t count) {
       if (tr) apk314_done(tr, "read", fd, got);
       if (got >= 0) { lseek(fd, cur + got, SEEK_SET);
         if (twin_is(fd)) twin_log("read", fd, (long)count, got, buf);      /* #356 */
+        apk395_bytes(fd, cur, (long long)count, buf, got);                  /* #395 */
         return got; }
     }
   }
@@ -4288,6 +4344,7 @@ long read_fake(int fd, void *buf, size_t count) {
   }
   diag_fs_leave();
   if (tr) apk314_done(tr, "read*", fd, (long long)total);
+  apk395_bytes(fd, -1, (long long)count, buf, (long)total);                /* #395 */
   if (twin_is(fd)) twin_log("read*", fd, (long)count, (long)total, buf);  /* #356 */
   if (count >= (1u << 20))
     debugPrintf("[io] read(fd=%d, %zu) -> %zu%s\n", fd, count, total,
