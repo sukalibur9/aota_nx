@@ -2699,6 +2699,9 @@ static void nx_arc381_install(uintptr_t ub) {
  * ------------------------------------------------------------------------- */
 volatile uint64_t nx_ret_arcobj;        /* -> libunity+0xf9b818 */
 __attribute__((used)) volatile uint64_t nx_arcobj_n;
+/* #397: where the tail-call unwind found a real return address (see
+ * nx_arcobj_bad); the helper also returns the number of bytes to drop. */
+__attribute__((used)) volatile uint64_t nx_arcobj_pc;
 /* #387: test #386 shows the guard itself is right and the RETURN is not:
  *
  *   [arcobj] object is our code #1 obj=0x457eafdad0 lr=0x759dddbc95 -> skipped
@@ -2776,11 +2779,34 @@ __attribute__((used, noinline)) static int nx_arcobj_bad(uint64_t obj, uint64_t 
               (unsigned long long)nx_arcobj_rg[18], (unsigned long long)nx_arcobj_rg[19],
               (unsigned long long)nx_arcobj_rg[20], (unsigned long long)nx_arcobj_rg[21],
               (unsigned long long)nx_arcobj_rg[22], (unsigned long long)cs);
-  for (int i = 0; i < 64; i++) {
+  /* #397: #396 proves the object is one of OUR guard stubs (obj=0x8e049030 =
+   * aota_nx+0xcf030 = nx_arcstub381_1), so an engine slot now holds an address
+   * of ours. The worker reads [obj] and [obj+0x40]/[obj+0x50], so those words
+   * are printed too: they name which stub it is and what the engine would have
+   * marked. They are inside our own .text, so this read is always mapped. */
+  for (int i = -4; i < 12; i++)
+    debugPrintf("[arcobj] obj%+03x = 0x%08x\n", 4 * i,
+                *(const volatile uint32_t *)(uintptr_t)(obj + 4 * i));
+  debugPrintf("[arcobj] obj+0x40 = 0x%llx obj+0x48 = 0x%llx obj+0x50 = 0x%llx\n",
+              (unsigned long long)*(const uint64_t *)(uintptr_t)(obj + 0x40),
+              (unsigned long long)*(const uint64_t *)(uintptr_t)(obj + 0x48),
+              (unsigned long long)*(const uint64_t *)(uintptr_t)(obj + 0x50));
+  for (int i = 0; i < 96; i++) {
     uint64_t v = base[6 + i];    /* caller's stack, above our six saved words */
     if ((v & 7u) != 0 || v < 0x100000ull || v > 0x8000000000ull) {
-      debugPrintf("[arcobj] caller stack+%03x = 0x%llx\n", 8 * i,
-                  (unsigned long long)v);
+      /* #397: 0x...0001 words are everywhere on this stack (#396: the crash
+       * target, the frame's x30 slot, the slot tables). Name the tagged value
+       * behind every odd word so the family is visible in one log. */
+      if (v & 1u) {
+        uintptr_t u = (uintptr_t)(v & ~1ull);
+        int in = (ub && u >= ub && u < ub + 0x1826000u);   /* libunity image */
+        debugPrintf("[arcobj] caller stack+%03x = 0x%llx TAG -> 0x%llx%s\n",
+                    8 * i, (unsigned long long)v, (unsigned long long)u,
+                    in ? " libunity" : " outside");
+      } else {
+        debugPrintf("[arcobj] caller stack+%03x = 0x%llx\n", 8 * i,
+                    (unsigned long long)v);
+      }
       continue;
     }
     uint32_t ins = 0;
@@ -2806,8 +2832,46 @@ __attribute__((used, noinline)) static int nx_arcobj_bad(uint64_t obj, uint64_t 
   uint32_t rins = ok ? *(const volatile uint32_t *)(uintptr_t)(r - 4u) : 0u;
   debugPrintf("[arcobj] resume candidate [sp+0x20]=0x%llx ins-4=0x%08x -> %s\n",
               (unsigned long long)r, rins,
-              ok ? "pop 0x30 and go" : "plain ret");
-  return ok;
+              ok ? "single pop" : "plain ret");
+  /* #397: #396 shows the single pop is wrong. The crash sp is exactly 0x60
+   * above the sp our trampoline restored (0x1c6b02a6f0 + 0x60 = 0x1c6b02a750),
+   * so the pop happened once here and once more in the resumed code's own
+   * epilogue, and the x30 it loaded was 0x5ddca60001, the tagged pair
+   * {1, ..0x5ddca600..} the arcobj dump already printed at [sp+0x30] -- not a
+   * return address. x30 at entry (libunity+0x197c95) is tagged/unaligned too,
+   * so neither `ret` nor one pop can name a real continuation.
+   *
+   * The caller chain is therefore a run of tail-entered frames, and the first
+   * frame whose saved x30 really is a libunity code address (4-aligned, with a
+   * bl/blr right before it) is the one that entered us with a link. Pop to
+   * that frame's caller and resume there with w0=0 ("nothing was marked"),
+   * which is the answer the stock worker would have given for an object with
+   * no entry to mark. x19..x28 still hold the engine's own values because the
+   * C helper preserves them, so only sp, x30 and w0 may change here. */
+  uintptr_t fbase = 0;
+  for (int i = 0; i < 96; i++) {
+    uint64_t v = base[6 + i];
+    if (!ub || v < ub || v >= hi || (v & 3u) != 0) continue;
+    uint32_t ins = *(const volatile uint32_t *)(uintptr_t)(v - 4u);
+    if (((ins & 0xfc000000u) == 0x94000000u) ||
+        ((ins & 0xfffffc1fu) == 0xd63f0000u)) {
+      fbase = cs + 8u * i;
+      nx_arcobj_pc = v;
+      break;
+    }
+  }
+  if (fbase) {
+    uint64_t delta = (uint64_t)(fbase + 0x30u - cs);
+    debugPrintf("[arcobj] resume at 0x%llx (libunity+0x%x) after popping 0x%llx "
+                "from sp=0x%llx (ins-4=0x%08x)\n",
+                (unsigned long long)nx_arcobj_pc,
+                (unsigned)(nx_arcobj_pc - ub),
+                (unsigned long long)delta, (unsigned long long)cs,
+                *(const volatile uint32_t *)(uintptr_t)(nx_arcobj_pc - 4u));
+    return (int)delta;
+  }
+  debugPrintf("[arcobj] resume: no linked frame on the stack -> plain ret\n");
+  return 0;
 }
 __attribute__((naked)) static void nx_tramp_arcobj(void) {
   __asm__ volatile(
@@ -2849,11 +2913,14 @@ __attribute__((naked)) static void nx_tramp_arcobj(void) {
     "ldp x0, x30, [sp], #16\n"
     "cbnz w9, 3f\n"
     "ret\n"                              /* nothing to mark on a code addr */
-    "3:\n"                                /* pop the tail caller's frame */
-    "ldr x9, [sp, #32]\n"
-    "add sp, sp, #0x30\n"
+    "3:\n"                                /* #397: drop to the linked frame */
+    "mov x17, sp\n"
+    "add x17, x17, x9\n"                  /* x9 = bytes the helper found */
+    "mov sp, x17\n"
+    "adrp x16, nx_arcobj_pc\n"
+    "ldr x16, [x16, :lo12:nx_arcobj_pc]\n"
     "mov w0, wzr\n"
-    "br x9\n"
+    "br x16\n"
     ".Larcobj_ok:\n"
     "ldp x3, x4, [sp], #16\n"
     "ldp x1, x2, [sp], #16\n"
