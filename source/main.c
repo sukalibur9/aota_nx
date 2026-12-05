@@ -2915,6 +2915,7 @@ __attribute__((naked)) static void nx_tramp_arcobj(void) {
     "ret\n"                              /* nothing to mark on a code addr */
     "3:\n"                                /* #397: drop to the linked frame */
     "mov x17, sp\n"
+    "sub x17, x17, #0x30\n"                /* #398: helper's delta starts at cs */
     "add x17, x17, x9\n"                  /* x9 = bytes the helper found */
     "mov sp, x17\n"
     "adrp x16, nx_arcobj_pc\n"
