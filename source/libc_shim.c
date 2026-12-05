@@ -3182,9 +3182,10 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
       void *hp = sh->ptr;
       int refs = sh->refs;
       mutexUnlock(&g_fb_lock);
-      debugPrintf("[mmap] share hit %u KB dev=%llu ino=%llu path=%08llx off=%ld -> %p (owners %d)\n",
+      debugPrintf("[mmap] share hit %u KB dev=%llu ino=%llu path=%08llx name=%s off=%ld -> %p (owners %d)\n",
                   (unsigned)(length >> 10), (unsigned long long)sdev,
                   (unsigned long long)sino, (unsigned long long)(spath & 0xffffffffu),
+                  (fd >= 0 && fd < FDPATH_MAX && g_fdpath[fd][0]) ? g_fdpath[fd] : "?",
                   offset, hp, refs);
       return hp;
     }
@@ -3280,6 +3281,18 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
       if (lseek(fd, offset, SEEK_SET) >= 0)
         while ((size_t)got < length) { long r = read(fd, (char *)q + got, length - got); if (r <= 0) break; got += r; }
       if (cur >= 0) lseek(fd, cur, SEEK_SET);
+      /* #396: name the copy and say whether the file was SHORT. A map that asks
+       * for more than the file holds gets zeros past EOF, and every reader of
+       * that mapping then deserializes zero bytes ("Read 32 bytes but expected
+       * 528 bytes"). Bounded: always when short, otherwise the first 32. */
+      if ((size_t)got < len || got < (long)length) {
+        static unsigned short_n = 0;
+        if (short_n++ < 32)
+          debugPrintf("[mmap396] copy fd=%d path=%s off=0x%lx ask=%u KB got=%ld%s\n",
+                      fd, (fd < FDPATH_MAX && g_fdpath[fd][0]) ? g_fdpath[fd] : "?",
+                      offset, (unsigned)(length >> 10), got,
+                      (size_t)got < length ? "  *** SHORT ***" : "");
+      }
     }
     if ((size_t)got < len) memset((char *)q + got, 0, len - got);
   }
@@ -3295,7 +3308,15 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     g_fb_bytes += alloc;
     if (g_fb_bytes > g_fb_peak) g_fb_peak = g_fb_bytes;
     tracked = 1;
-    if (shareable) share_add_locked((uint8_t *)q, sdev, sino, spath, offset, len);
+    if (shareable) {
+      static unsigned share_new_n = 0;
+      if (share_new_n++ < 32)
+        debugPrintf("[mmap396] share new %u KB path=%08llx name=%s off=%ld -> %p\n",
+                    (unsigned)(length >> 10), (unsigned long long)(spath & 0xffffffffu),
+                    (fd >= 0 && fd < FDPATH_MAX && g_fdpath[fd][0]) ? g_fdpath[fd] : "?",
+                    offset, q);
+      share_add_locked((uint8_t *)q, sdev, sino, spath, offset, len);
+    }
   }
   const size_t total = g_fb_bytes;
   const int nblk = g_fb_n;
@@ -3491,8 +3512,9 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
    * last line of a run that dies inside the map (global-metadata.dat is 15 MB
    * and is mapped right after its open+dup) says whether it was attempted. */
   if (!(flags & BIONIC_MAP_ANONYMOUS) && fd >= 0 && length >= (size_t)(1u << 20))
-    debugPrintf("[mmap] file req %u KB fd=%d off=0x%lx prot=0x%x c=%p\n",
+    debugPrintf("[mmap] file req %u KB fd=%d off=0x%lx prot=0x%x path=%s c=%p\n",
                 (unsigned)(length >> 10), fd, offset, prot,
+                (fd < FDPATH_MAX && g_fdpath[fd][0]) ? g_fdpath[fd] : "?",
                 __builtin_return_address(0));
 
   if ((flags & BIONIC_MAP_FIXED) && addr && (flags & BIONIC_MAP_ANONYMOUS)) {
