@@ -2716,7 +2716,16 @@ uint64_t nx_arc381_skip[NX_ARC381_SITES];   /* NULL container: same place   */
 /* W0 = `ldp x8,x9,[<obj>,#72]` verbatim from the site; W1..W3 = the three
  * words that follow it. x0/x1 are the caller's (0xf9b8ec tail-calls 0xf9b808
  * with x0 = the object, the strh variant stores w1), x30 is the caller's
- * return address -- all saved around the bounded log call. */
+ * return address -- all saved around the bounded log call.
+ *
+ * #400: these two saves are PUSHED x0,x1 first and x16,x30 second, so the
+ * pops must run in reverse. #381 popped x0,x1 first, which put x16 (the
+ * veneer's literal = this stub's own address) into x0 and the caller's x1
+ * into x30. Site 1 then falls into the tail `b 0xf9b808` at 0xf9b8ec, so the
+ * entry-mark worker was entered with obj = nx_arcstub381_1 -- exactly what
+ * every [arcobj] hit since #386 printed (obj=0x39abe6d180 = stub 1, with
+ * x30 = libunity+0x197c95, a .rodata string, because it was the caller's x1).
+ * Site 2 ends in a bare `ret`, so the same swap returned to that string. */
 #define NX_ARC381_STUB(n, noff, W0, W1, W2, W3)                               \
   __attribute__((used, naked)) static void nx_arcstub381_##n(void) {          \
     __asm__ volatile(                                                         \
@@ -2728,16 +2737,16 @@ uint64_t nx_arc381_skip[NX_ARC381_SITES];   /* NULL container: same place   */
       "adrp x16, nx_arc381_hit\n"                                            \
       "add x16, x16, :lo12:nx_arc381_hit\n"                                  \
       "blr x16\n"                                                            \
+      "ldp x16, x30, [sp], #16\n"     /* #400: reverse of the push order */  \
       "ldp x0, x1, [sp], #16\n"                                              \
-      "ldp x16, x30, [sp], #16\n"                                            \
       "adrp x17, nx_arc381_skip\n"                                           \
       "add x17, x17, :lo12:nx_arc381_skip\n"                                 \
       "ldr x17, [x17, #" noff "]\n"                                          \
       "br x17\n"                                                             \
       "1:\n"                                                                 \
       W1 "\n" W2 "\n" W3 "\n"                                                \
+      "ldp x16, x30, [sp], #16\n"     /* #400: x0/x30 used to be swapped */   \
       "ldp x0, x1, [sp], #16\n"                                              \
-      "ldp x16, x30, [sp], #16\n"                                            \
       "adrp x17, nx_arc381_cont\n"                                           \
       "add x17, x17, :lo12:nx_arc381_cont\n"                                 \
       "ldr x17, [x17, #" noff "]\n"                                          \
