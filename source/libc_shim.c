@@ -2080,7 +2080,22 @@ static size_t mmap_overmap_kept_pages(size_t need_pages, size_t len) {
      * 1 MB tail guard (OC_TAIL_GUARD_BYTES) for every slot it hands out, so a
      * boundary-crossing access reads zero pages instead of unmapped VA (which
      * is what Android would have given it). */
-    size_t keep = need_pages > 2 * ua ? need_pages - 2 * ua : 0;
+    /* #406: reserve exactly what Unity keeps. The wrapper length is
+     *     len = size + ua - PAGE          (size = the block Unity will use)
+     * so the real block is need_pages - ua/PAGE + 1 pages. #404/#405 kept
+     * TWO units less (192 MB of a 256 MB block), which made consecutive
+     * reserves OVERLAP by 64 MB: block N+1 was placed on block N's phantom
+     * tail while Unity still believed it owned the whole 256 MB. #405 then
+     * freed a pointer inside that overlap and read a page header the other
+     * block had overwritten:
+     *     [xd] pc=libunity.so+0x168c40c  ldxr x0,[x1]
+     *          far=0x63b7ac8d60 esr=92000005
+     * (Unity's allocator treats [ptr & ~0x3fff] as a page header and indexes
+     * a 0x140-byte slot table from it; the header read back as 0x1C010AA0).
+     * Aliased VA can never be made safe -- two live blocks would hand out
+     * the same pages twice -- so the reservation now covers the real block
+     * and blocks tile at `ua` instead of overlapping. */
+    size_t keep = need_pages > ua ? need_pages - ua + 1 : 0;
     keep = ((keep + ua - 1) / ua) * ua;
     if (keep >= ua && keep < need_pages) return keep;
     return need_pages;
@@ -3675,6 +3690,20 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
                   (unsigned)(length >> 20), op, (unsigned)(ocres >> 20));
       ledger_add(op, ocres < length ? ocres : length, "oc");
       return op;   // reserved-only; committed lazily via mprotect_fake
+    }
+    /* #406: an over-map reserve (len = size + ua - PAGE) that no window can
+     * hold must NOT be served from the heap any more. The heap fallback keeps
+     * only `kept` pages of real memory and promises the rest through
+     * svcMapPhysicalMemory, which this process cannot obtain (system_resource
+     * 0 MB), so the engine would get a block it can neither place nor back.
+     * Failing the reservation is the honest answer: Unity logs the failed
+     * grow and keeps the blocks it already has (live use ~340 MB of the
+     * ~1.3 GB the windows can hold). */
+    if (((length + MMAP_PAGE) % MMAP_UNITY_ALIGN) == 0 &&
+        length + MMAP_PAGE >= 2 * MMAP_UNITY_ALIGN) {
+      debugPrintf("[oc406] no window slot for %u MB over-map -> MAP_FAILED\n",
+                  (unsigned)(length >> 20));
+      errno = ENOMEM; return (void *)-1;
     }
     debugPrintf("[mmap] OC window full for %u MB -> heap-backed arena\n",
                 (unsigned)(length >> 20));
