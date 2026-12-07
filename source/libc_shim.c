@@ -2052,8 +2052,24 @@ extern u64    g_alias_base, g_alias_size;
  * a slot that is smaller than what Unity will really use. */
 static size_t mmap_overmap_kept_pages(size_t need_pages, size_t len) {
   const size_t ua = MMAP_UNITY_ALIGN / MMAP_PAGE;
-  if (((len + MMAP_PAGE) % MMAP_UNITY_ALIGN) == 0 && len + MMAP_PAGE >= 2 * MMAP_UNITY_ALIGN)
-    return need_pages + 1 - ua;
+  if (((len + MMAP_PAGE) % MMAP_UNITY_ALIGN) == 0 && len + MMAP_PAGE >= 2 * MMAP_UNITY_ALIGN) {
+    /* #404: one 64 MB alignment unit of slack is not enough. #402 and #403 both
+     * kept 256 MB of REAL memory for every 320 MB PROT_NONE reserve: #403
+     * served 6 from the OC windows and spilled 3 to mmap_fallback, i.e. 768 MB
+     * of newlib gone before the first scene, and the run then stopped dead on
+     * the 105 MB libil2cpp.so file map ([mmap] 102 MB -> 0x0, heap 1647 MB with
+     * ~33 MB free). Two units drop the kept block to 192 MB, rounded UP to the
+     * 64 MB alignment so an OC window still packs three per 640 MB hole
+     * (#403: 640/576/512/64 MB holes -> 8 slots instead of 6, so only one
+     * reserve spills and that one now costs 192 MB instead of 256 MB).
+     * The 128 MB phantom tail is never committed by this engine: every
+     * [oc371] commit in runs/b402 and runs/b403 is a <= 1 MB run inside the
+     * first ~80 MB of a reserve. */
+    size_t keep = need_pages > 2 * ua ? need_pages - 2 * ua : 0;
+    keep = ((keep + ua - 1) / ua) * ua;
+    if (keep >= ua && keep < need_pages) return keep;
+    return need_pages;
+  }
   return need_pages;
 }
 #define MMAP_BIG_THRESH ((size_t)64 * 1024 * 1024)
@@ -3152,6 +3168,17 @@ int mva_aliases(const void *p, size_t len) {
 
 static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offset) {
   const size_t len = (length + MMAP_PAGE - 1) & ~(size_t)(MMAP_PAGE - 1);
+  /* #404: stage trace for the maps that fail/stall. #403 ended inside this
+   * function for the 105 MB libil2cpp.so map without printing any of its later
+   * lines, so the next run has to say which stage was reached. Bounded. */
+  const int t404 = (length >= ((size_t)8 << 20));
+  static unsigned t404_n = 0;
+  if (t404 && t404_n < 24) {
+    t404_n++;
+    debugPrintf("[mm404] enter %u KB prot=0x%x anon=%d fd=%d off=0x%lx\n",
+                (unsigned)(length >> 10), prot, !!(flags & BIONIC_MAP_ANONYMOUS),
+                fd, offset);
+  }
   /* Build #129: kept-only allocation for Baselib over-map reserves (see the
    * phantom table above). PROT_NONE anon reserves only -- RW maps and file
    * maps may use their full length and are unchanged. */
@@ -3168,11 +3195,18 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
   int shareable = 0;
   if (fd >= 0 && !(flags & BIONIC_MAP_ANONYMOUS) && prot == BIONIC_PROT_READ &&
       length >= FB_SHARE_MIN) {
-    struct stat sst;
-    if (fstat(fd, &sst) == 0) {
-      sdev = sst.st_dev; sino = sst.st_ino; spath = pathh395(fd);
-      shareable = (spath != 0);
-    }
+    /* #404: NO fstat() on this path. fstat_fake() falls through to the real
+     * fstat(), i.e. an fs IPC (fsFileGetSize), and this thread must never park
+     * in one: #403's very last log line is this map --
+     *     [mmap] file req 105115 KB fd=15 ... libil2cpp.so
+     *     [mmap] 102 MB (prot=0x1 anon=0) -> 0x0  [reserved 0 MB]
+     * -- and then every channel went silent, with no [fb316]/[mem403] line, so
+     * the fallback never reached its allocation: it stopped between entering
+     * and memalign(), and the only fs IPC in that window is this fstat().
+     * This port reports st_dev=0/st_ino=0 for every file (#395), so the path
+     * hash alone is the share identity -- the fstat() bought nothing. */
+    spath = pathh395(fd);
+    shareable = (spath != 0);
   }
   if (shareable && !g_share_off) {
     mutexLock(&g_fb_lock);
@@ -3260,6 +3294,9 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
                   (unsigned)(length >> 10), placed ? "re-placed" : "LAST RESORT still aliased",
                   q, (unsigned)(alloc >> 10));
   }
+  if (t404 && t404_n <= 24)
+    debugPrintf("[mm404] alloc asked %u KB -> %u KB @ %p (align %d)\n",
+                (unsigned)(length >> 10), (unsigned)(alloc >> 10), q, aligned);
   if (alloc < len) {
     if (fb_phantom_add((uint8_t *)q + alloc, len - alloc))
       debugPrintf("[fb129] kept-only fallback: %u KB request -> %u KB allocated (+%u MB phantom)\n",
@@ -3362,6 +3399,9 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
                 (unsigned long long)NX366_META_FNV,
                 (h == (uint64_t)NX366_META_FNV) ? "MATCH" : "MISMATCH");
   }
+  if (t404 && t404_n <= 24)
+    debugPrintf("[mm404] done %u KB -> %p got=%ld\n",
+                (unsigned)(length >> 10), q, got);
   debugPrintf("[mmap] fallback %u KB -> %p  anon=%d fd=%d off=0x%lx got=%ld aligned=%d (blocks %d, total %u MB, free=%u MB)\n",
               (unsigned)(length >> 10), q, !!(flags & BIONIC_MAP_ANONYMOUS), fd, offset, got, aligned,
               nblk, (unsigned)(total >> 20), fm);
