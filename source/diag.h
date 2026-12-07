@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>   /* #402: diag402_dump(FILE *) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -98,6 +99,11 @@ int diag_sample_holder_pc(uintptr_t holder_tp, uint64_t *out_pc, uint64_t *out_l
  * diagnostic log lines that must identify the waiter (e.g. [cond] WAIT).
  * Never returns NULL. */
 const char *diag_self_name(void);
+
+/* Build #402: dump the main thread's call chain without pausing it (see the
+ * long comment in diag.c). Writes [stk402] lines to `f`; called from the snoop
+ * thread, the only channel that still writes after the stdio/fs path wedges. */
+void diag402_dump(FILE *f);
 
 /* Build #329: set by the wedge catcher just before it faults on purpose, so the
  * exception handler skips its fs-based dump and re-raises straight away. The

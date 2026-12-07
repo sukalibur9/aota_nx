@@ -855,6 +855,11 @@ static void watchdog_main(void *unused) {
  * alive) from "the process ended" (nothing left to write). Encoding the
  * counters into the fault registers makes the creport answer it: a frozen
  * frame with climbing catcher/sentinel ticks means the process was alive. */
+/* #402: the main-stack candidates ride in x11..x14 (+ count in x15) without
+ * spending asm operands on them -- gcc cannot place 15 "r" operands here
+ * ('asm operand has impossible constraints'). Filled right before the fault. */
+static volatile uint64_t g_wedge402[5];
+
 __attribute__((noinline)) static void wedge330_fault(unsigned long magic,
     unsigned long idle_ms, unsigned long flush_seq, unsigned long frame,
     unsigned long queued, unsigned long dropped,
@@ -862,19 +867,26 @@ __attribute__((noinline)) static void wedge330_fault(unsigned long magic,
     unsigned long lb_alive2, unsigned long lb_wd) {
   /* x0 magic "329!" | x1 idle ms | x2 flush seq | x3 frame | x4 queued |
    * x5 dropped lines | x7 catcher ticks | x8 sentinel ticks | x9 alive2 ticks |
-   * x10 watchdog ticks (#378). A store to address 0 is a translation fault:
+   * x10 watchdog ticks (#378) | x11..x14 the four outermost return addresses
+   * found on the main thread's stack and x15 how many the scan kept (#402).
+   * A store to address 0 is a translation fault:
    * the kernel reports it, our handler re-raises it as a panic, creport writes
    * the file -- including every register and every thread's PC. */
   __asm__ volatile (
       "mov x0, %0\n\tmov x1, %1\n\tmov x2, %2\n\tmov x3, %3\n\t"
       "mov x4, %4\n\tmov x5, %5\n\t"
       "mov x7, %6\n\tmov x8, %7\n\tmov x9, %8\n\tmov x10, %9\n\t"
+      "adrp x6, g_wedge402\n\tadd x6, x6, :lo12:g_wedge402\n\t"
+      "ldp x11, x12, [x6]\n\t"
+      "ldp x13, x14, [x6, #16]\n\t"
+      "ldr x15, [x6, #32]\n\t"
       "mov x6, xzr\n\tstr xzr, [x6]\n\t"
       :: "r"(magic), "r"(idle_ms), "r"(flush_seq), "r"(frame),
          "r"(queued), "r"(dropped),
          "r"(lb_catcher), "r"(lb_sentinel), "r"(lb_alive2), "r"(lb_wd)
       : "x0", "x1", "x2", "x3", "x4", "x5", "x6",
-        "x7", "x8", "x9", "x10", "memory");
+        "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+        "memory");
   /* Unreachable unless address 0 happens to be mapped. */
   svcBreak(BreakReason_Panic, 0, 0);
   for (;;) svcSleepThread(1000000000ULL);
@@ -896,6 +908,81 @@ void nx_diag_exit_fault(unsigned long why, unsigned long code,
       :: "r"(0x30333421ul | (why << 8)), "r"(code), "r"(caller)
       : "x0", "x1", "x2", "x6", "memory");
   for (;;) svcSleepThread(1000000000ULL);
+}
+
+/* ------------------------------------------------------------------ #402
+ * Pause-free main-thread stack scan.
+ *
+ * Every run since #390 ends the same way: frame 1 never returns, the worker
+ * threads park, every log channel goes quiet within ~7 s and -- because this
+ * catcher's own debugPrintf blocks on the wedged stdio/fs path (#289) -- no
+ * creport is produced either. So nothing in the log says WHERE the main thread
+ * is, and svcGetThreadContext3 only answers for a thread the kernel has
+ * stopped. Pausing the main thread is forbidden (#304: a pause inside an fs IPC
+ * wedges fsdev for the rest of the process).
+ *
+ * The stack, however, can be read without touching the thread at all.
+ * main_stack_note() records the main thread's stack range from
+ * diag_watchdog_start(), which runs ON that thread, and stk402_scan() walks the
+ * range for words that point at code whose preceding instruction is a real
+ * bl/blr -- the same filter dump_thread_context uses, so jump-table pointers
+ * and stale data do not flood the log. Candidates are collected low address ->
+ * high; the stack grows down, so the LAST ones are the outermost (certainly
+ * live) frames of the call chain the thread is running right now.
+ */
+typedef struct { uint64_t v; uint64_t at; } diag402_cand;
+#define DIAG402_MAX 64
+static uint64_t g_mstk_lo, g_mstk_hi;
+static diag402_cand g_stk402[DIAG402_MAX];
+static int g_stk402_n;
+
+static void main_stack_note(void) {
+  uintptr_t here = (uintptr_t)&here;
+  MemoryInfo mi; u32 pi;
+  if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)here)) && mi.size) {
+    g_mstk_lo = mi.addr;
+    g_mstk_hi = mi.addr + mi.size;
+  }
+}
+
+static int stk402_scan(void) {
+  g_stk402_n = 0;
+  if (!g_mstk_lo || g_mstk_hi <= g_mstk_lo + 0x1000) return 0;
+  uint64_t lo = (g_mstk_lo + 7) & ~7ull;
+  uint64_t hi = g_mstk_hi & ~7ull;
+  /* Only the top 1 MB: the scan runs every 5 s on the snoop thread and this
+   * thread never sleeps deeper than that (every frame-1 chain seen so far is
+   * within a few hundred KB of the stack top). */
+  if (hi - lo > 0x100000ull) lo = hi - 0x100000ull;
+  for (uint64_t a = lo; a + 8 <= hi && g_stk402_n < DIAG402_MAX; a += 8) {
+    uint64_t v = *(const uint64_t *)(uintptr_t)a;
+    if (v < 0x1000 || (v & 3)) continue;
+    if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
+    uint32_t prev = *(const uint32_t *)(uintptr_t)(v - 4);
+    int is_bl  = (prev & 0xFC000000u) == 0x94000000u;
+    int is_blr = (prev & 0xFFFFFC1Fu) == 0xD63F0000u;
+    if (!is_bl && !is_blr) continue;
+    g_stk402[g_stk402_n].v  = v;
+    g_stk402[g_stk402_n].at = a;
+    g_stk402_n++;
+  }
+  return g_stk402_n;
+}
+
+/* Raw-file friendly dump for the snoop thread (the only channel that keeps
+ * writing after the stdio/fs path wedges). */
+void diag402_dump(FILE *f) {
+  if (!f) return;
+  int n = stk402_scan();
+  fprintf(f, "[stk402] stack=0x%llx..0x%llx top=0x%llx cands=%d\n",
+          (unsigned long long)g_mstk_lo, (unsigned long long)g_mstk_hi,
+          (unsigned long long)g_mstk_hi, n);
+  for (int i = 0; i < n; i++) {
+    char s[40];
+    resolve_addr(s, sizeof s, g_stk402[i].v);
+    fprintf(f, "[stk402]   #%02d d=0x%05llx %s\n", i,
+            (unsigned long long)(g_mstk_hi - g_stk402[i].at), s);
+  }
 }
 
 static void wedge330_main(void *unused) {
@@ -977,16 +1064,29 @@ static void wedge330_main(void *unused) {
      * minute or more, so the windows are now wide enough that only a real
      * wedge trips them, and the wait is visible in the log meanwhile. */
     int trigger = 0;
+    /* #402: 45 s of frame silence AND 30 s of producer silence. The producer
+     * half keeps a legitimately slow first-scene load (which logs fs reads)
+     * from being killed: in #401 nothing logged at all after ~7 s, so the pair
+     * only trips on a real wedge -- and it now trips twice as fast as #382's
+     * 120 s, i.e. while the user is still looking at the black screen. */
     if (tick_to_ns(flush_idle) >= 60000000000ull) trigger = 2;
-    else if (tick_to_ns(frame_idle) >= 120000000000ull) trigger = 1;
+    else if (tick_to_ns(frame_idle) >= 45000000000ull &&
+             tick_to_ns(idle) >= 30000000000ull) trigger = 1;
     else if (tick_to_ns(idle) >= 120000000000ull) trigger = 3;
+    /* #402: the old "still busy" debugPrintf is GONE. Test #401 produced no
+     * creport at all, and the only I/O this catcher ever did was that line:
+     * once the stdio/fs path wedges (#289) the write never returns, so the
+     * thread that exists to fault was parked one line before its own fault.
+     * RAM-only scan instead -- it cannot block, and its result rides in the
+     * creport registers (x11..x15). */
     if (!trigger && tick_to_ns(frame_idle) >= 5000000000ull &&
         (g_lb_catcher % 8u) == 0u)
-      debugPrintf("[wd292] still busy: frame=%d frame_idle=%llums "
-                  "fs_idle=%llums -- alive, not faulting\n",
-                  fr, (unsigned long long)(tick_to_ns(frame_idle) / 1000000ull),
-                  (unsigned long long)(tick_to_ns(flush_idle) / 1000000ull));
+      stk402_scan();
     if (trigger) {
+      int sn = stk402_scan();
+      for (int k = 0; k < 4; k++)
+        g_wedge402[k] = (sn - 1 - k >= 0) ? g_stk402[sn - 1 - k].v : 0;
+      g_wedge402[4] = (uint64_t)sn;
       g_wedge_break = 1;             /* handler: no fs dump, break now */
       wedge330_fault(0x30333321ul | ((unsigned long)trigger << 8),
                      (unsigned long)(tick_to_ns(frame_idle) / 1000000ull),
@@ -1124,6 +1224,7 @@ static void alive2_main(void *unused) {
 void diag_watchdog_start(void) {
   if (g_wd_started) return;
   g_wd_started = 1;
+  main_stack_note();   /* #402: runs on the main thread -- its stack range */
   nro_range_init();
   if (g_last_progress == 0) g_last_progress = now_tick();
   /* Build #265: probe the two userspace locks libnx threadCreate takes
@@ -1181,9 +1282,9 @@ void diag_watchdog_start(void) {
     debugPrintf("[wd330] stall catcher threadCreate rc=0x%x\n", wrc);
     xd_stage("stage:wedge-created");
     if (R_SUCCEEDED(wrc))
-      debugPrintf("[wd330] stall catcher start rc=0x%x (faults only after 120s \
-with no frame progress AND 60s of fs silence; a slow scene load is left \
-alone and logged as 'still busy')\n", threadStart(&w_thr));
+      debugPrintf("[wd330] stall catcher start rc=0x%x (faults after 45s with no \
+frame progress AND 30s of producer silence, or 60s of fs silence; it does NO \
+I/O before the fault, #402)\n", threadStart(&w_thr));
     xd_stage("stage:wedge-started"); }
   /* #318: third, session-independent witness (see alive2_main). */
   { static Thread a_thr;

@@ -1521,6 +1521,9 @@ static void *nx_jobsnoop_thread(void *arg) {
       { extern void es370_dump(FILE *f); es370_dump(sf); }
       /* #369: is the mapped il2cpp metadata still byte-identical? */
       md369_dump(sf);
+      /* #402: main thread's call chain, read from its stack without pausing
+       * it (pause would risk wedging fsdev, #304). */
+      diag402_dump(sf);
     }
     sleep(5);
   }
