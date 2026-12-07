@@ -2065,6 +2065,21 @@ static size_t mmap_overmap_kept_pages(size_t need_pages, size_t len) {
      * The 128 MB phantom tail is never committed by this engine: every
      * [oc371] commit in runs/b402 and runs/b403 is a <= 1 MB run inside the
      * first ~80 MB of a reserve. */
+    /* #405: #404 kept 192 MB and the run reached the engine's first scene, but
+     * it then took a data abort INSIDE a reserve's own last 16 bytes:
+     *     [xd] pc=0x729f953a1c (memcpy+0x1DC, ldp x8,x9,[x4,#-32])
+     *          far=0x5dfbfffff0 esr=0x92000006  (translation fault, level 2)
+     * 0x5dfbfffff0 is 16 bytes before 0x5dfc000000, and that is the END of the
+     * 192 MB kept block reserved at 0x5df0000000 -- whose only committed part
+     * was the 64 MB at its base ([oc371] #9 mprotect-rw len=67108864). The
+     * engine copied ~464 bytes that ended at the boundary, so it read the tail
+     * of a block we had promised but not backed. 1 unit of alignment slack
+     * (kept 256) hides this only by luck; 2 units move the boundary onto a VA
+     * the engine demonstrably reads. The kept split stays -- it is what got
+     * #404 past the map that stopped #403 -- but oc_alloc_locked now commits a
+     * 1 MB tail guard (OC_TAIL_GUARD_BYTES) for every slot it hands out, so a
+     * boundary-crossing access reads zero pages instead of unmapped VA (which
+     * is what Android would have given it). */
     size_t keep = need_pages > 2 * ua ? need_pages - 2 * ua : 0;
     keep = ((keep + ua - 1) / ua) * ua;
     if (keep >= ua && keep < need_pages) return keep;
@@ -2405,6 +2420,35 @@ extern uintptr_t mem288_top_caller(unsigned *n, unsigned *live_mb, unsigned *max
 // Reserve address space in the OC window. Mirrors mmap_arena_alloc_locked's
 // 256MB-aligned tail-overflow so Unity's 511MB over-map nets one 256MB slot.
 // caller holds g_mmap_lock.
+static int oc_commit_locked(void *addr, size_t len);   /* #405: defined below */
+
+/* Build #405: pages at the tail of a reservation that are committed up front.
+ * The engine commits 64 MB regions lazily (mprotect-rw), so every page past
+ * the region it actually asked for is unbacked VA -- but a memcpy that ends on
+ * the block boundary reads the last bytes of the block anyway (#404: 464 bytes
+ * ending at 0x5dfc000000, fault at 0x5dfbfffff0). One page would cover that
+ * fault; 1 MB covers any chunk size the engine uses for its boundary copies at
+ * a cost of at most 1 MB per reserve. Returns pages that could not be backed. */
+#ifndef OC_TAIL_GUARD_BYTES
+#define OC_TAIL_GUARD_BYTES ((size_t)1 << 20)
+#endif
+static int oc_tail_guard_locked(OcWin *W, size_t first, size_t pages) {
+  size_t g = OC_TAIL_GUARD_BYTES / MMAP_PAGE;
+  if (!g) return 0;
+  if (g > pages) g = pages;
+  size_t at = first + pages - g;
+  int failed = oc_commit_locked(W->base + at * MMAP_PAGE, g * MMAP_PAGE);
+  static unsigned n = 0;
+  if (n < 24) {
+    n++;
+    debugPrintf("[oc405] tail guard %u KB @ %p..%p of a %u MB block %s\n",
+                (unsigned)((g * MMAP_PAGE) >> 10), W->base + at * MMAP_PAGE,
+                W->base + (first + pages) * MMAP_PAGE,
+                (unsigned)((pages * MMAP_PAGE) >> 20), failed ? "FAILED" : "ok");
+  }
+  return failed;
+}
+
 static void *oc_alloc_locked(size_t len, size_t *got) {
   *got = 0;
   size_t need = (len + MMAP_PAGE - 1) / MMAP_PAGE; if (!need) need = 1;
@@ -2421,6 +2465,8 @@ static void *oc_alloc_locked(size_t len, size_t *got) {
     for (size_t i = 0; i + p1_need <= W->pages; i += step) {
       size_t run = 0; while (run < p1_need && !W->used[i + run]) run++;
       if (run == p1_need) {
+        /* #405: never hand out a block whose last bytes are unmapped VA. */
+        if (oc_tail_guard_locked(W, i, p1_need)) continue;
         if (p1_need < need &&
             !oc_phantom_add(W->base + (i + p1_need) * MMAP_PAGE,
                             (need - p1_need) * MMAP_PAGE)) {
@@ -2428,6 +2474,7 @@ static void *oc_alloc_locked(size_t len, size_t *got) {
           if (i + need > W->pages) continue;
           size_t frun = 0; while (frun < need && !W->used[i + frun]) frun++;
           if (frun < need) continue;
+          if (oc_tail_guard_locked(W, i, need)) continue;
           for (size_t k = 0; k < need; k++) W->used[i + k] = 1;
           *got = need * MMAP_PAGE; return W->base + i * MMAP_PAGE;
         }
@@ -2442,6 +2489,7 @@ static void *oc_alloc_locked(size_t len, size_t *got) {
       size_t avail = W->pages - i; if (avail < kept) continue;
       size_t run = 0; while (run < avail && !W->used[i + run]) run++;
       if (run == avail) {
+        if (oc_tail_guard_locked(W, i, avail)) continue;   /* #405 */
         for (size_t k = 0; k < avail; k++) W->used[i + k] = 1;
         *got = avail * MMAP_PAGE; return W->base + i * MMAP_PAGE;
       }
