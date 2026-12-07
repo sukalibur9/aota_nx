@@ -2048,6 +2048,141 @@ static void nx_bs399_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #401: an implausible element count in the serialized-array reader.
+ *
+ * Log #400 is the first run with the arc381 pop order fixed (#400) and it is
+ * clean on every front we have been chasing: no [arcobj], [arcnull], [arclist]
+ * or [bs399] hit, frame 0 returns, frame 1 runs, the scene load starts. It then
+ * dies on an allocation that cannot be real:
+ *
+ *   [xd] desc=0x101 pc=aota_nx+0x935cc8 far=0 esr=92000045
+ *   ins+0 ...+0x935cc8: 3d800000  str q0,[x0]        (x0 = 0)
+ *   lr = libunity+0xf3b910, x2 = x4 = 0x1b1a55080, x9 = 0
+ *   Unity: Trying to allocate: 7275368576B ... MemoryLabel: TempOverflow
+ *   [oc125] alloc fail #6 7039 MB / [fb316] memalign FAILED 7208956 KB
+ *
+ * aota_nx+0x935cc8 is memset (nm: memset = 0x935c40), reached with dest=NULL
+ * and len 0x1b1a55080 = 4 * 0x6c695420 through the tail call at 0x5a31f4
+ * (`b memset@plt`) of the vector-resize helper 0x5a31a8: the 7,27 GB chunk
+ * failed, the helper stored the new count anyway and zero-filled from the NULL
+ * base. 0x6c695420 is the 4-byte element count that 0xf3b8bc read from its
+ * stream (cursor [x0+56], limit [x0+64]):
+ *
+ *   0xf3b8f4: ldr w8,[x8]           (memory path, cursor already advanced)
+ *   0xf3b8ec: ldr w8,[sp,#12]       (file path, 4 bytes just read)
+ *   0xf3b900: sxtw x1,w8; mov x0,x20; mov w2,#1; bl 0x5a31a8   <- resize dst
+ *   0xf3b910: ldr w8,[sp,#12]; cbz w8; ldr x1,[x20]; lsl w2,w8,#2; bl 0xf9cc3c
+ *
+ * 1.818.813.472 elements is not an array this game can hold (4-byte items,
+ * 4 GB of RAM), so the count is garbage -- the Rewired ControllerDataFiles
+ * layout mismatch logged just before this ("Read 56 bytes but expected 2364
+ * bytes") is the likely reason the stream is one object out of step. Both
+ * entry paths converge on 0xf3b900, so one hook covers memory and file
+ * streams: counts above 64M elements (256 MB of 4-byte items) skip the resize
+ * and the read, leaving the destination vector empty, and log the stream, its
+ * cursor/limit and the bytes that produced the count. The skip path writes 0
+ * into the stock count slot [sp,#12], so the stock code at 0xf3b910 takes its
+ * own cbz and returns -- no allocation, no memset. Ordinary counts replay the
+ * four displaced words unchanged.
+ * Verify-first: the four words at 0xf3b900 are compared before patching.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_as401_cont;   /* -> libunity+0xf3b910 */
+volatile uint64_t nx_as401_resize;     /* -> libunity+0x5a31a8 */
+__attribute__((used)) static uint64_t nx_as401_hits;
+__attribute__((used, noinline)) static int nx_as401_rd(uint64_t a, uint64_t *v) {
+  MemoryInfo mi; u32 pi;
+  if (!a || (a >> 39)) return 0;
+  if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R)) return 0;
+  *v = *(volatile uint64_t *)a;
+  return 1;
+}
+__attribute__((used, noinline)) static void nx_as401_bad(uint64_t stream, uint64_t dst,
+                                                         uint32_t count, uint64_t lr) {
+  uint64_t n = ++nx_as401_hits;
+  if (n > 8 && (n & 63u) != 0u) return;
+  uint64_t cur = 0, end = 0, f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+  uint64_t f4 = 0, f5 = 0, f6 = 0, f7 = 0;
+  nx_as401_rd(stream + 0x38, &cur);
+  nx_as401_rd(stream + 0x40, &end);
+  nx_as401_rd(stream + 0x00, &f0); nx_as401_rd(stream + 0x08, &f1);
+  nx_as401_rd(stream + 0x10, &f2); nx_as401_rd(stream + 0x18, &f3);
+  nx_as401_rd(stream + 0x20, &f4); nx_as401_rd(stream + 0x28, &f5);
+  nx_as401_rd(stream + 0x30, &f6); nx_as401_rd(stream + 0x38, &f7);
+  uint64_t b0 = 0, b1 = 0;
+  int rb = nx_as401_rd(cur, &b0) && nx_as401_rd(cur + 8, &b1);
+  debugPrintf("[as401] implausible array count #%llu count=0x%x (%u elems, %u MB) "
+              "stream=0x%llx dst=0x%llx cur=0x%llx end=0x%llx room=0x%llx lr=0x%llx -> empty\n",
+              (unsigned long long)n, (unsigned)count, (unsigned)count,
+              (unsigned)(((uint64_t)count * 4u) >> 20),
+              (unsigned long long)stream, (unsigned long long)dst,
+              (unsigned long long)cur, (unsigned long long)end,
+              (unsigned long long)(end > cur ? end - cur : 0),
+              (unsigned long long)lr);
+  debugPrintf("[as401] stream+00=0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx "
+              "curbytes=%s 0x%llx 0x%llx\n",
+              (unsigned long long)f0, (unsigned long long)f1, (unsigned long long)f2,
+              (unsigned long long)f3, (unsigned long long)f4, (unsigned long long)f5,
+              (unsigned long long)f6, (unsigned long long)f7,
+              rb ? "ok" : "unreadable",
+              (unsigned long long)b0, (unsigned long long)b1);
+}
+__attribute__((naked)) static void nx_tramp_as401(void) {
+  __asm__ volatile(
+    "mov w9, #0x04000000\n"              /* 64M elements = 256 MB of u32 */
+    "cmp w8, w9\n"
+    "b.hs 2f\n"                           /* implausible count: do not resize */
+    "sxtw x1, w8\n"                       /* displaced stock 0xf3b900 */
+    "mov x0, x20\n"                       /* displaced stock 0xf3b904 */
+    "mov w2, #1\n"                        /* displaced stock 0xf3b908 */
+    "stp x30, x0, [sp, #-16]!\n"
+    "adrp x16, nx_as401_resize\n"
+    "ldr x16, [x16, :lo12:nx_as401_resize]\n"
+    "blr x16\n"                           /* displaced stock 0xf3b90c */
+    "ldp x30, x0, [sp], #16\n"
+    "b 3f\n"
+    "2:\n"
+    "str wzr, [sp, #12]\n"                /* stock reloads the count from here */
+    "stp x19, x30, [sp, #-16]!\n"
+    "mov x0, x19\n"                       /* stream */
+    "mov x1, x20\n"                       /* destination vector */
+    "mov w2, w8\n"                        /* count */
+    "mov x3, x30\n"                       /* caller lr */
+    "adrp x16, nx_as401_bad\n"
+    "add x16, x16, :lo12:nx_as401_bad\n"
+    "blr x16\n"
+    "ldp x19, x30, [sp], #16\n"
+    "3:\n"
+    "adrp x16, nx_ret_as401_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_as401_cont]\n"
+    "br x16\n"                            /* -> 0xf3b910, stock cbz w8 */
+  );
+}
+#define NX_AS401_VA 0xf3b900u
+static void nx_as401_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x93407d01u, 0xaa1403e0u, 0x52800022u, 0x97d99e27u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_AS401_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[as401] SKIP: array-count read mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_as401_cont = ub + 0xf3b910u;
+  nx_as401_resize = ub + 0x5a31a8u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_as401,
+    (uint32_t)((uintptr_t)nx_tramp_as401 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_AS401_VA), patch, sizeof patch);
+  debugPrintf("[as401] hooked array-count read @ %p -> tramp %p cont %p resize %p\n",
+              (void *)(ub + NX_AS401_VA), (void *)nx_tramp_as401,
+              (void *)nx_ret_as401_cont, (void *)nx_as401_resize);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #315: the registry array still reaches the introsort at 0xc52ff8 with
  * NULL element pointers. Test #314 (xd.log) faulted at libunity+0xc507e8,
  * far=0x18, esr=0x92000005 -- `ldr w8,[x0,#24]` in the comparator with x0=0
@@ -3943,6 +4078,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_msg364_install(ub);     /* Build #364: get() with idx<0 / no array -> default */
   nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
   nx_bs399_install(ub);      /* #399: negative script index in the layout bitmap */
+  nx_as401_install(ub);      /* #401: 7 GB array count from a desynced stream */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
