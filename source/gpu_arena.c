@@ -44,6 +44,12 @@
 #include "util.h"        /* debugPrintf */
 #include "diag.h"        /* diag_sample_holder_pc (#298) */
 
+/* #403: allocation-failure report (defined next to the census helpers below).
+ * The wrappers earlier in this file need it before its definition. */
+void mem403_fail(const char *what, size_t sz, size_t al, void *caller);
+void mem287_heap_mb(unsigned *used_mb, unsigned *free_mb);
+void mem340_heap_detail(unsigned *ordblks, unsigned *keepcost_kb);
+
 
 /* ---- heap-corruption guard (save-load asset processing) --------------------
  * A crash on UnityMain inside _free_r showed free() handed 0x3d636c1c3d1fcf53 --
@@ -439,10 +445,14 @@ static void *mva_guard(void *p, size_t al, size_t sz, int use_memalign) {
 
 void *__wrap_malloc(size_t sz) {
 #if CANARY_ENABLE
-  void *p = mva_guard(__real_malloc(sz + 8), 0, sz, 0);   /* #363 */
+  void *rp = __real_malloc(sz + 8);
+  if (!rp) mem403_fail("malloc", sz, 0, (void *)__builtin_return_address(0));   /* #403 */
+  void *p = mva_guard(rp, 0, sz, 0);   /* #363 */
   can_track(p, sz, (uintptr_t)__builtin_return_address(0)); m145_track(p, sz, (uintptr_t)__builtin_return_address(0)); return p;
 #else
-  return mva_guard(__real_malloc(sz), 0, sz, 0);          /* #363 */
+  void *p = mva_guard(__real_malloc(sz), 0, sz, 0);          /* #363 */
+  if (!p) mem403_fail("malloc", sz, 0, (void *)__builtin_return_address(0));   /* #403 */
+  return p;
 #endif
 }
 /* GPU-allocation accounting. libdrm_nouveau's nouveau_bo_new() backs EVERY GPU
@@ -898,6 +908,34 @@ void mem340_heap_detail(unsigned *ordblks, unsigned *keepcost_kb) {
   if (keepcost_kb) *keepcost_kb = (unsigned)((unsigned)mi.keepcost >> 10);
 }
 
+/* Build #403: name the allocation that returns NULL.
+ *
+ * Every fatal fault from #339 to #402 is the same shape -- an allocator hands
+ * back NULL and the caller stores through it (libil2cpp+0x2c3e0b8 in #339,
+ * +0x2c3e140 in #402: `str x19,[x0]`, x0=0, far=0, esr=0x92000045). Not one of
+ * those runs logged WHICH request failed or how much room was actually left,
+ * so "heap is full" stayed a guess. mva_guard() (#363) also hides the NULL of
+ * a plain malloc, so log at the wrapper: size, caller, malloc's own census,
+ * and -- the decision-relevant number -- the distance from the current break to
+ * fake_heap_end, i.e. how much the heap could still have grown. */
+extern char *fake_heap_start, *fake_heap_end;
+void mem403_fail(const char *what, size_t sz, size_t al, void *caller) {
+  static unsigned n;
+  const unsigned this_n = n++;                 /* count every failure, log 8 */
+  if (this_n >= 8) return;
+  unsigned hu = 0, hf = 0, hob = 0, hkc = 0;
+  mem287_heap_mb(&hu, &hf);
+  mem340_heap_detail(&hob, &hkc);
+  unsigned long brk_mb = 0, room_mb = 0;
+  const uintptr_t brk = (uintptr_t)sbrk(0);
+  if (fake_heap_start && brk) brk_mb = (unsigned long)((brk - (uintptr_t)fake_heap_start) >> 20);
+  if (fake_heap_end && brk)   room_mb = (unsigned long)(((uintptr_t)fake_heap_end - brk) >> 20);
+  debugPrintf("[mem403] %s FAILED #%u size=%u KB align=%zu caller=%p | heap %u/%u MB "
+              "free-chunks %u top-chunk %u KB | brk %lu MB, brk-room %lu MB\n",
+              what, this_n + 1, (unsigned)(sz >> 10), al, caller, hu, hf, hob, hkc,
+              brk_mb, room_mb);
+}
+
 /* ---- build #376: who asks nvmap for memory, and how much --------------------
  * Test #375's Atmosphere report answered the question #374 could not: every
  * thread is parked, and the one thread with a real stack is sitting in
@@ -1036,6 +1074,7 @@ void *__wrap_memalign(size_t al, size_t sz) {
     }
   }
   if (!p) p = __real_memalign(al ? al : 8, sz);
+  if (!p) mem403_fail("memalign", sz, al, (void *)__builtin_return_address(0));   /* #403 */
   p = mva_guard(p, al, sz, 1);              /* #363 */
   if (al >= 0x1000) {                       /* nouveau_bo_new signature */
     if (!p) {
@@ -1077,7 +1116,9 @@ void *__wrap_calloc(size_t n, size_t s) {
   if (p) { memset(p, 0, sz); can_track(p, sz, (uintptr_t)__builtin_return_address(0)); m145_track(p, sz, (uintptr_t)__builtin_return_address(0)); }
   return p;
 #else
-  return __real_calloc(n, s);
+  void *p = __real_calloc(n, s);
+  if (!p) mem403_fail("calloc", s ? n * s : 0, 0, (void *)__builtin_return_address(0));   /* #403 */
+  return p;
 #endif
 }
 void *__wrap_realloc(void *p, size_t sz) {
@@ -1098,7 +1139,9 @@ void *__wrap_realloc(void *p, size_t sz) {
     gpua_free(p);
     return q;
   }
-  return __real_realloc(p, sz);
+  void *q = __real_realloc(p, sz);
+  if (!q && sz) mem403_fail("realloc", sz, 0, (void *)__builtin_return_address(0));   /* #403 */
+  return q;
 #endif
 }
 

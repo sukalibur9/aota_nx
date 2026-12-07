@@ -528,6 +528,65 @@ static void oc288_probe_nonstack_window(void) {
     debugPrintf("[oc288] NOT armed: oc_arena_add_window failed (slots full?)\n");
 }
 
+/* Build #403: arm a VA-only OC window inside the ALIAS region.
+ *
+ * #402 ended in a real crash instead of a hang, and it is an allocation that
+ * returned NULL: libil2cpp+0x2c3e140 `str x19,[x0]` with x0=0 (far=0,
+ * esr=0x92000045) while [nv376] showed the newlib heap climbing 1744 -> 1800
+ * MB and `heap=1800/19 MB` at the last GPU map. At that moment the engine holds
+ * nine 320 MB PROT_NONE reserves (Unity's Dynamic Heap): five were served by
+ * the stack-region OC windows (cheap VA, committed lazily), and the other four
+ * fell through to mmap_fallback, which memalign()s 256 MB of REAL heap for
+ * each ([fb129] phantom tail ... +63 MB). ~1 GB of the 2800 MB newlib heap was
+ * spent on reservations the engine never touches -- that is the memory the
+ * scene load runs out of.
+ *
+ * svcMapMemory only accepts a destination inside a region this process owns.
+ * The stack region is exhausted (#402: 1792 MB of ~2045 MB armed, the rest
+ * fragmented below the 256 MB over-map granularity), and #288's probe of an
+ * address-space hole failed rc=0xdc01 (KernelError_InvalidAddress). The alias
+ * region is the other region the kernel lets us map into and nothing in this
+ * port uses it; overcommit_reserve_window() already walks a candidate at its
+ * top with svcQueryMemory and refuses unless every page is unmapped. So probe
+ * one page there and arm it as an extra OC window only if the kernel accepts
+ * the alias. A refusal changes nothing (the log says why).
+ */
+#define OC403_ALIAS_WINDOW ((size_t)3072 * 1024 * 1024)
+static void oc403_alias_window(void) {
+  void *win = overcommit_reserve_window(OC403_ALIAS_WINDOW);
+  if (!win) {
+    debugPrintf("[oc403] alias window: no clean %u MB at the top of the alias region -- not armed\n",
+                (unsigned)(OC403_ALIAS_WINDOW >> 20));
+    return;
+  }
+  void *src = __real_memalign(0x1000, 0x1000);
+  if (!src) { debugPrintf("[oc403] alias probe: test page alloc failed -- not armed\n"); return; }
+  *(volatile u32 *)src = 0x403ABC;
+  Result rc = svcMapMemory(win, src, 0x1000);
+  if (R_FAILED(rc)) {
+    debugPrintf("[oc403] alias probe @ %p FAILED rc=0x%x -- not armed\n", win, rc);
+    free(src);
+    return;
+  }
+  u32 v = *(volatile u32 *)win;
+  Result u = svcUnmapMemory(win, src, 0x1000);
+  free(src);
+  if (v != 0x403ABC || R_FAILED(u)) {
+    debugPrintf("[oc403] alias probe @ %p read=0x%x unmap=0x%x -- not armed\n", win, v, u);
+    return;
+  }
+  size_t got = OC403_ALIAS_WINDOW;
+  virtmemLock();
+  VirtmemReservation *rv = virtmemAddReservation(win, got);
+  virtmemUnlock();
+  if (oc_arena_add_window(win, got))
+    debugPrintf("[oc403] ARMED alias window %u MB @ %p (reservation %s) -- big PROT_NONE "
+                "reserves now stay VA-only instead of eating the heap\n",
+                (unsigned)(got >> 20), win, rv ? "ok" : "N/A");
+  else
+    debugPrintf("[oc403] NOT armed: oc_arena_add_window failed (slots full?)\n");
+}
+
 /* Try to set up alias-region overcommit, recording each step's outcome into the
  * g_oc_* globals (logged from main). Alias-region overcommit turned out to be
  * impossible on this process: svcMapPhysicalMemory requires a non-zero kernel
@@ -5140,6 +5199,9 @@ int main(int argc, char *argv[]) {
    * reject aliasing; the stack region is maxed). Arms an extra window only if
    * the kernel accepts an alias test there; otherwise diagnostic only. */
   oc288_probe_nonstack_window();
+
+  /* Build #403: one more VA-only window, in the alias region (see above). */
+  oc403_alias_window();
 
   /* (Removed: an inherited ZOOKEEPER block that forced a PORTRAIT surface here
    * -- 1080x1920 docked / 720x1280 handheld. The Room Three is landscape, and
