@@ -299,7 +299,28 @@ void *unity_make_prefs(void){
  * es370 lookup called from libunity+0xf9b808. Serve 0 so the engine keeps
  * graphics on the main thread and never builds that context. */
 #define CFG383_GFX_THREADING "0"
+/* [cfg407] The blocks #406 could not place are the engine's bucket allocator
+ * ("MemoryManager: Using 'Dynamic Heap' Allocator"), and its block size is
+ * still the stock 256 MB: run #406 served six 319 MB over-map requests with
+ * `[OC reserve 256 MB]` (0x60e4000000, 0x60f4000000, 0x60c0000000, 0x60d0000000,
+ * 0x6124000000, 0x6110000000) plus one 64 MB gfx block, then had no window slot
+ * for the seventh (`[oc125] alloc fail #1 319 MB: w0 576/640 maxrun 64 |
+ * w1 512/512 | w2 256/384 maxrun 128 | w3 256/256, reserved-total 1600 MB`,
+ * `[oc406] ... -> MAP_FAILED`), and Unity answered `System out of memory!` and
+ * then wrote through a NULL allocator (`libunity+0x1239428`,
+ * `stp xzr,xzr,[x0,#0x40]`, far=0x40). Seven such blocks are 1792 MB of fresh
+ * VA and only ~1600 MB of stack region is armable, so the request volume
+ * itself has to shrink. `strings libunity.so` lists
+ * `memorysetup-bucket-allocator-block-size|-block-count|-bucket-count|
+ * -granularity`, so serve the block size as the same 64 MB the other labels
+ * already use (run logs show those two gfx reserves as 127 MB requests =
+ * 64 MB blocks, i.e. the engine does honour these keys), and give the bucket
+ * allocator a 12-block budget so its total (768 MB) still fits one window. */
+#define CFG407_BUCKET_BYTES "67108864"
+#define CFG407_BUCKET_COUNT "12"
 static const struct { const char *key; const char *val; } cfg146_keys[] = {
+  { "memorysetup-bucket-allocator-block-size", CFG407_BUCKET_BYTES },
+  { "memorysetup-bucket-allocator-block-count", CFG407_BUCKET_COUNT },
   { "memorysetup-main-allocator-block-size", CFG146_BLOCK_BYTES },
   { "memorysetup-gfx-main-allocator-block-size", CFG146_BLOCK_BYTES },
   { "memorysetup-gfx-thread-allocator-block-size", CFG146_BLOCK_BYTES },
