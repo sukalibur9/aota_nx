@@ -316,8 +316,28 @@ void *unity_make_prefs(void){
  * already use (run logs show those two gfx reserves as 127 MB requests =
  * 64 MB blocks, i.e. the engine does honour these keys), and give the bucket
  * allocator a 12-block budget so its total (768 MB) still fits one window. */
+/* [cfg408] #407 proved the keys are honoured, and it proved the shape of the
+ * reservation: the bucket allocator asks for block-size * block-count in ONE
+ * mmap (64 MB x 12 = 768 MB, log `[mmap] 831 MB ... [OC reserve 768 MB]` at
+ * 0x7d2c000000, right after the 256 MB block at 0x7d1c000000). Everything else
+ * stayed at 256 MB blocks (`[mmap] 319 MB`), so #407 placed
+ *     256 (JNI_OnLoad) + 768 (bucket) + 256 + 256 = 1536 MB
+ * inside the 1344 MB window w0, then had to start the next 256 MB block in
+ * w1 (448 MB), and the following one failed:
+ *     [oc125] alloc fail #1 319 MB: w0 used 1280/1344 maxrun 64 |
+ *     w1 used 256/448 maxrun 192 | w2 used 0/64 maxrun 64
+ *     [oc406] no window slot for 319 MB over-map -> MAP_FAILED
+ * Unity then walked its OOM path and wrote through a NULL allocator
+ * (libunity+0x122962c, `str wzr,[x0]`, x0=0). The engine's total appetite is
+ * 768 + N*256 = 1792 MB (#406: 7 x 256), and 7 blocks cannot be packed into
+ * the armed 1344/448/64 MB holes (5 + 1 = 6 blocks max) no matter the order,
+ * because each block needs its OWN contiguous 256 MB. So shrink the bucket
+ * reservation instead: 64 MB x 6 = 384 MB, which lowers the appetite to
+ * 384 + 4 x 256 = 1408 MB -- 448 MB of slack in the same holes. 6 blocks still
+ * give Unity ~2x the 197 MB it had committed when #407 died, and the log will
+ * say so if the bucket ever runs dry (it would ask for a new 384 MB region). */
 #define CFG407_BUCKET_BYTES "67108864"
-#define CFG407_BUCKET_COUNT "12"
+#define CFG407_BUCKET_COUNT "6"
 static const struct { const char *key; const char *val; } cfg146_keys[] = {
   { "memorysetup-bucket-allocator-block-size", CFG407_BUCKET_BYTES },
   { "memorysetup-bucket-allocator-block-count", CFG407_BUCKET_COUNT },
