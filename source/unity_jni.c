@@ -290,7 +290,27 @@ void *unity_make_prefs(void){
  * the 102 MB libil2cpp file map failed and the engine died. Serve the file
  * with those block sizes rewritten to 64 MB, and log the stock content so
  * what the game shipped is on record. */
-#define CFG146_BLOCK_BYTES "67108864"
+/* [cfg411] #410 measured the floor of the bucket trick: `[cfg146] override ...
+ * -block-count: ... appended 2` was honoured, yet every reserve still came out
+ * as a 256 MB block (`[mmap] 319 MB ... [OC reserve 256 MB]` six times, 0x468c/
+ * 0x469c/0x46ac/0x46bc/0x46cc + one fail), i.e. 64 MB x 2 was rounded up to the
+ * 256 MB minimum region. Armed windows #410 were 1344 + 192 + 128 + 128 MB and
+ * five blocks (1280 MB + 63 MB over-map slack = 1343 MB) is exactly what 1344
+ * can hold, so the sixth had no slot:
+ *     [oc125] alloc fail #1 319 MB: w0 used 1280/1344 maxrun 64 |
+ *     w1 0/192 | w2 0/128 | w3 0/128 | reserved-total 1280 committed 262
+ *     [oc406] no window slot for 319 MB over-map -> MAP_FAILED
+ * Unity again walked the OOM path (libunity+0x122962c, far=0x10). But the six
+ * 256 MB blocks are the SEVEN non-bucket allocators of the memorysetup table
+ * (#406, before any bucket key existed, reserved seven of them) each asking for
+ * 4 x block-size: that is why the 64 MB keys of #146 never produced 64 MB
+ * regions while the bucket (block-size x block-count in one mmap) did change
+ * size. So halve the unit: 32 MB x 4 = 128 MB regions. Seven of those plus a
+ * 128 MB bucket is ~1024 MB total (packed 1280 MB with over-map slack), which
+ * fits the 1344 MB window with ~64 MB to spare instead of running out. Watch
+ * in #411: request size should drop from `[mmap] 319 MB` to `[mmap] 191 MB`
+ * and `[oc125]`/`[oc406]` should disappear. */
+#define CFG146_BLOCK_BYTES "33554432"
 /* [cfg383] stock boot.config ships gfx-threading-mode=4, i.e. Unity renders
  * from its own render thread. On Android that thread is the one ARCore's
  * "shared secondary main thread GLES context" targets, and with ARCore
@@ -378,7 +398,7 @@ void *unity_make_prefs(void){
  * bucket and #409: 256 MB bucket all asked for the same four), so lowering the
  * bucket only trims the initial Dynamic Heap, not the growth count. */
 #define CFG407_BUCKET_BYTES "67108864"
-#define CFG407_BUCKET_COUNT "2"
+#define CFG407_BUCKET_COUNT "4"
 static const struct { const char *key; const char *val; } cfg146_keys[] = {
   { "memorysetup-bucket-allocator-block-size", CFG407_BUCKET_BYTES },
   { "memorysetup-bucket-allocator-block-count", CFG407_BUCKET_COUNT },
