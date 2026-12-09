@@ -3686,8 +3686,16 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
     mutexUnlock(&g_mmap_lock);
     if (op) {
       __atomic_add_fetch(&g_c288_oc, 1, __ATOMIC_RELAXED);   /* #288 census */
-      debugPrintf("[mmap] %u MB (prot=0x0 anon=1) -> %p  [OC reserve %u MB]\n",
-                  (unsigned)(length >> 20), op, (unsigned)(ocres >> 20));
+      /* #412: name the caller. Every big over-map reserve is one 256 MB block
+       * of the engine's Dynamic Heap, and the only way left to make the demand
+       * fit the armed windows is to know WHICH libunity call site asks for it
+       * (the bucket one comes from the AssetManager path in initJni, the growth
+       * ones from the job/scene loader). `lr` is the instruction after the call
+       * into this shim, so `lr - [mod] libunity.so virtbase` is its VA in
+       * libunity.so. */
+      debugPrintf("[mmap] %u MB (prot=0x0 anon=1) -> %p  [OC reserve %u MB] lr=%p\n",
+                  (unsigned)(length >> 20), op, (unsigned)(ocres >> 20),
+                  __builtin_return_address(0));
       ledger_add(op, ocres < length ? ocres : length, "oc");
       return op;   // reserved-only; committed lazily via mprotect_fake
     }
@@ -3701,8 +3709,8 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
      * ~1.3 GB the windows can hold). */
     if (((length + MMAP_PAGE) % MMAP_UNITY_ALIGN) == 0 &&
         length + MMAP_PAGE >= 2 * MMAP_UNITY_ALIGN) {
-      debugPrintf("[oc406] no window slot for %u MB over-map -> MAP_FAILED\n",
-                  (unsigned)(length >> 20));
+      debugPrintf("[oc406] no window slot for %u MB over-map -> MAP_FAILED lr=%p\n",
+                  (unsigned)(length >> 20), __builtin_return_address(0));
       errno = ENOMEM; return (void *)-1;
     }
     debugPrintf("[mmap] OC window full for %u MB -> heap-backed arena\n",

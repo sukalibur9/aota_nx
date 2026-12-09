@@ -310,7 +310,23 @@ void *unity_make_prefs(void){
  * fits the 1344 MB window with ~64 MB to spare instead of running out. Watch
  * in #411: request size should drop from `[mmap] 319 MB` to `[mmap] 191 MB`
  * and `[oc125]`/`[oc406]` should disappear. */
-#define CFG146_BLOCK_BYTES "33554432"
+/* [cfg412] #411 measured what the 32 MB keys really do: NOTHING to the region
+ * size, and one region MORE. Every non-bucket allocator still asked for a
+ * 256 MB block (`[mmap] 319 MB ... [OC reserve 256 MB]`), but the run made
+ * EIGHT big requests instead of #410's six:
+ *     7 x 319 MB served in 832 + 832 MB windows (+ one 64 MB block),
+ *     then  `[oc125] alloc fail #1 319 MB: w0 used 832/832 maxrun 0 |
+ *            w1 used 768/832 maxrun 64 | w2 used 0/128 maxrun 128`,
+ *     `[oc406] no window slot for 319 MB over-map -> MAP_FAILED`,
+ *     `Unity: Could not allocate memory: System out of memory! ... 128B`,
+ *     crash inside Unity's own OOM writer:
+ *     `pc=libunity.so+0x1239428 far=0x40 esr=92000045`, ins `a9047c1f`
+ *     (`stp xzr,xzr,[x48,#0x40]` class) with x0=0.
+ * So 32 MB is below the engine's region floor (region stays 256 MB) and it
+ * also made the loader ask for one more region, i.e. strictly worse than the
+ * 64 MB keys of #410 (`[mmap] 319 MB` six times). Go back to 64 MB and take
+ * the one 256 MB block out of the demand a different way: the bucket below. */
+#define CFG146_BLOCK_BYTES "67108864"
 /* [cfg383] stock boot.config ships gfx-threading-mode=4, i.e. Unity renders
  * from its own render thread. On Android that thread is the one ARCore's
  * "shared secondary main thread GLES context" targets, and with ARCore
@@ -398,7 +414,25 @@ void *unity_make_prefs(void){
  * bucket and #409: 256 MB bucket all asked for the same four), so lowering the
  * bucket only trims the initial Dynamic Heap, not the growth count. */
 #define CFG407_BUCKET_BYTES "67108864"
-#define CFG407_BUCKET_COUNT "4"
+/* [cfg412] Demand is what has to shrink, and the bucket is the cheapest block
+ * to shrink: it is ONE mmap of block-size x block-count (#407: 64 MB x 12 =
+ * 768 MB in a single `[mmap] 831 MB`), and it is rounded up to the next power
+ * of two (#408: 384 MB -> `[mmap] 575 MB ... [OC reserve 512 MB]`).
+ * 64 MB x 4 = 256 MB is what #409/#410 measured as one more 256 MB block, so
+ * the total appetite was
+ *     256 (boot region) + 256 (bucket) + 4 x 256 (Dynamic Heap growth)
+ *     = 1536 MB = six 256 MB blocks,
+ * and the armed windows pack only five of those in the #410 layout
+ * (1344 + 192 + 128 + 128 MB -> floor(1344/256) = 5). One block instead of
+ * four makes the bucket a plain 64 MB region (`[mmap] 127 MB`), already seen
+ * in #406/#411, so the demand becomes
+ *     5 x 256 + 64 = 1344 MB,
+ * which fits the #410 layout exactly (five blocks in the 1344 MB window, the
+ * 64 MB bucket in a spare 128 MB one) and #411's layout (832 + 832 -> 3 + 2)
+ * with 448 MB to spare. The engine grows the Dynamic Heap by asking for more
+ * 256 MB regions later, and that growth is the only thing left to fit; the
+ * log line to watch is still the number of `[mmap] 319 MB` served. */
+#define CFG407_BUCKET_COUNT "1"
 static const struct { const char *key; const char *val; } cfg146_keys[] = {
   { "memorysetup-bucket-allocator-block-size", CFG407_BUCKET_BYTES },
   { "memorysetup-bucket-allocator-block-count", CFG407_BUCKET_COUNT },
