@@ -336,8 +336,27 @@ void *unity_make_prefs(void){
  * 384 + 4 x 256 = 1408 MB -- 448 MB of slack in the same holes. 6 blocks still
  * give Unity ~2x the 197 MB it had committed when #407 died, and the log will
  * say so if the bucket ever runs dry (it would ask for a new 384 MB region). */
+/* [cfg409] #408 honoured the keys again, but the bucket reservation did NOT
+ * drop to 384 MB -- it came out as a 512 MB block, i.e. rounded up to the next
+ * power of two (`[mmap] 575 MB ... [OC reserve 512 MB]` at 0x2b1c000000, the
+ * same slot #407 gave the 768 MB bucket). Measured demand of #408, in order:
+ *     256 (JNI_OnLoad) + 512 (bucket) + 256 + 256 + 256, then a 6th 256 ->
+ *     [oc125] alloc fail #1 319 MB: w0 used 768/768 maxrun 0 |
+ *     w1 used 512/576 maxrun 64 | w2 used 256/448 maxrun 192
+ *     [oc406] ... -> MAP_FAILED   (again Unity's NULL-writer, libunity+0x122962c)
+ * Total 1792 MB, and the armed windows are 768 + 576 + 448 = 1792 MB -- equal,
+ * but 256 MB blocks can only be packed as 3 + 2 + 1 = 6 per those hole sizes,
+ * so 256 MB (64 + 192) stays unusable and the 7th slot cannot exist. The
+ * window VA is capped by fact, not by policy: the stack region is 2048 MB with
+ * four holes (554/67/623/801 MB) and 64 MB alignment eats 51/56/47/33 MB, so
+ * 1792 MB is the maximum armable and [oc288]/[oc403] probes show no other
+ * region accepts svcMapMemory (rc=0xdc01). Appetite must fall instead.
+ * 64 MB x 4 = 256 MB is already a power of two, so the bucket asks for a
+ * 256 MB block: 1 (boot) + 1 (bucket) + 4 (Dynamic Heap) = 6 x 256 = 1536 MB,
+ * which is exactly what 768/576/448 can hold. Anything past that still fails,
+ * so the log line to watch is how many 319 MB requests are served. */
 #define CFG407_BUCKET_BYTES "67108864"
-#define CFG407_BUCKET_COUNT "6"
+#define CFG407_BUCKET_COUNT "4"
 static const struct { const char *key; const char *val; } cfg146_keys[] = {
   { "memorysetup-bucket-allocator-block-size", CFG407_BUCKET_BYTES },
   { "memorysetup-bucket-allocator-block-count", CFG407_BUCKET_COUNT },

@@ -80,7 +80,15 @@
  * funds GPUA_BYTES at 1080p (imports_os_extra.c). If a future title stalls or
  * the "[oc] committed" line ever approaches this cap, raise it -- the log
  * prints pool usage on every commit, so it is directly observable. */
-#define OC_POOL_BYTES       ((size_t)384 * 1024 * 1024)
+/* Build #409: 384 -> 416. #408 (bucket 6 x 64 MB) showed the engine wants SIX
+ * 256 MB reservations: one at JNI_OnLoad, the bucket block, then four Dynamic
+ * Heap regions; each region commits 64 MB right after it is reserved
+ * (`[oc371] mprotect-rw len=67108864`), plus the 1 MB #405 tail guard. Six
+ * regions therefore need 6 x 65 = 390 MB of pool, so the 384 MB pool would
+ * have failed the 6th region's commit and left unbacked VA the engine writes
+ * into. 416 MB covers 390 MB and leaves 26 MB for later commits inside those
+ * regions, at a cost of 32 MB of newlib heap (#408 had heap=421/114 MB). */
+#define OC_POOL_BYTES       ((size_t)416 * 1024 * 1024)
 
 /* Graphics-driver headroom, held back from the newlib heap.
  *
