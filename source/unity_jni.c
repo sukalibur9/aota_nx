@@ -355,8 +355,30 @@ void *unity_make_prefs(void){
  * 256 MB block: 1 (boot) + 1 (bucket) + 4 (Dynamic Heap) = 6 x 256 = 1536 MB,
  * which is exactly what 768/576/448 can hold. Anything past that still fails,
  * so the log line to watch is how many 319 MB requests are served. */
+/* [cfg410] #409 honoured the keys and the rounding behaved as predicted: a
+ * 64 MB x 4 bucket came out as one 256 MB block (`[mmap] 319 MB ... [OC reserve
+ * 256 MB]`). But the packed windows could still only serve FIVE blocks:
+ *     armed 704 @0x571c000000, 448, 384, 256 (holes 747/499/497/302 MB)
+ *     5 x 256 served (`[oc] committed 262/416 MB`), then
+ *     [oc125] alloc fail #1 319 MB: w0 used 512/704 maxrun 192 |
+ *     w1 used 256/448 maxrun 192 | w2 used 256/384 maxrun 128 | w3 256/256 maxrun 0
+ *     [oc406] no window slot for 319 MB over-map -> MAP_FAILED
+ * and Unity again wrote through a NULL allocator (libunity+0x122962c, far=0x10).
+ * 768 MB of window VA is armable in this ASLR layout but 256 MB blocks only pack
+ * as 2+1+1+1, so 512 MB (192+192+128) is unusable slack -- the stack region
+ * cannot hold six 256 MB blocks no matter the layout (#408: 554/623/801 MB holes
+ * gave 7 slots, #409: 302/747/499/497 gives 5, both equal floor(hole/256) sums).
+ * So the sixth request must be SMALLER than 256 MB, not merely fewer: give the
+ * bucket 2 blocks (128 MB total, already a power of two) and its reserve becomes
+ * a 128 MB block = a 191 MB request, which fits the 192 MB runs w0/w1 still
+ * leave behind. Total appetite then drops to
+ *     256 (JNI_OnLoad) + 128 (bucket) + 4 x 256 (Dynamic Heap growth) = 1408 MB
+ * and every one of the six fits with 64 MB to spare. The four 256 MB growth
+ * regions are NOT set by the bucket keys (#407: 768 MB bucket, #408: 512 MB
+ * bucket and #409: 256 MB bucket all asked for the same four), so lowering the
+ * bucket only trims the initial Dynamic Heap, not the growth count. */
 #define CFG407_BUCKET_BYTES "67108864"
-#define CFG407_BUCKET_COUNT "4"
+#define CFG407_BUCKET_COUNT "2"
 static const struct { const char *key; const char *val; } cfg146_keys[] = {
   { "memorysetup-bucket-allocator-block-size", CFG407_BUCKET_BYTES },
   { "memorysetup-bucket-allocator-block-count", CFG407_BUCKET_COUNT },
