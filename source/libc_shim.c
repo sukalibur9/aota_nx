@@ -2382,7 +2382,13 @@ static unsigned g_c288_req, g_c288_oc, g_c288_arena, g_c288_fb, g_c288_null;
 /* Build #413: budget for over-map reserves served from the heap fallback when no
  * OC window has a 256 MB slot left (see the [oc413] block in mmap_fake). 1024 MB
  * = four 256 MB blocks on top of the five to six the windows hold, and it keeps
- * the newlib heap below the ~1.8 GB point where #402's fallback ran dry. */
+ * the newlib heap below the ~1.8 GB point where #402's fallback ran dry.
+ * #414: the budget is charged the REAL block size (256 MB), not the request
+ * length (319 MB). #413 charged `length >> 20`, so three fallbacks used 957 MB
+ * and the fourth -- the 9th 256 MB reserve of the run -- was refused at
+ * 957/1024 MB even though only 768 MB of heap were really held. Unity then
+ * printed "System out of memory!" at 256B and faulted at libunity+0xcedaa0.
+ * #413 demand was 9 x 256 MB reserves + 3 x 64 MB: 5+3 served, the 9th failed. */
 #ifndef OC413_FALLBACK_MAX_MB
 #define OC413_FALLBACK_MAX_MB 1024u
 #endif
@@ -3732,19 +3738,25 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
     if (((length + MMAP_PAGE) % MMAP_UNITY_ALIGN) == 0 &&
         length + MMAP_PAGE >= 2 * MMAP_UNITY_ALIGN) {
       unsigned mb413 = (unsigned)(length >> 20);
+      /* #414: the heap really holds `length + PAGE - MMAP_UNITY_ALIGN` bytes
+       * ([fb129] kept-only fallback 327676 KB -> 262144 KB), i.e. 256 MB. */
+      unsigned mb413_real = (unsigned)
+          ((length + MMAP_PAGE - MMAP_UNITY_ALIGN + ((size_t)1 << 20) - 1) >> 20);
+      if (mb413_real < 1u) mb413_real = 1u;
       unsigned used413 = __atomic_load_n(&g_oc413_fb_mb, __ATOMIC_RELAXED);
-      if (used413 + mb413 > (unsigned)OC413_FALLBACK_MAX_MB) {
+      if (used413 + mb413_real > (unsigned)OC413_FALLBACK_MAX_MB) {
         debugPrintf("[oc413] over-map %u MB over heap-fallback budget (%u/%u MB) -> MAP_FAILED lr=%p\n",
                     mb413, used413, (unsigned)OC413_FALLBACK_MAX_MB,
                     __builtin_return_address(0));
         errno = ENOMEM; return (void *)-1;
       }
-      __atomic_add_fetch(&g_oc413_fb_mb, mb413, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&g_oc413_fb_mb, mb413_real, __ATOMIC_RELAXED);
       unsigned n413 = __atomic_add_fetch(&g_oc413_fb_blocks, 1, __ATOMIC_RELAXED);
       debugPrintf("[oc413] no window slot for %u MB over-map -> heap fallback #%u "
-                  "(budget %u/%u MB) lr=%p\n", mb413, n413, used413 + mb413,
-                  (unsigned)OC413_FALLBACK_MAX_MB, __builtin_return_address(0));
-      c413q = 1;
+                  "(budget %u/%u MB, block %u MB) lr=%p\n", mb413, n413,
+                  used413 + mb413_real, (unsigned)OC413_FALLBACK_MAX_MB, mb413_real,
+                  __builtin_return_address(0));
+      c413q = mb413_real;
     } else {
       debugPrintf("[mmap] OC window full for %u MB -> heap-backed arena\n",
                   (unsigned)(length >> 20));
@@ -3789,8 +3801,8 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
       return q;
     }
     if (c288q) __atomic_add_fetch(&g_c288_null, 1, __ATOMIC_RELAXED);   /* #288 census */
-    if (c413q) {   /* #413: give the budget back -- nothing was served */
-      __atomic_sub_fetch(&g_oc413_fb_mb, (unsigned)(length >> 20), __ATOMIC_RELAXED);
+    if (c413q) {   /* #413/#414: give the budget back -- nothing was served */
+      __atomic_sub_fetch(&g_oc413_fb_mb, (unsigned)c413q, __ATOMIC_RELAXED);
       __atomic_sub_fetch(&g_oc413_fb_blocks, 1, __ATOMIC_RELAXED);
       debugPrintf("[oc413] heap fallback FAILED for %u MB -> budget released (%u/%u MB)\n",
                   (unsigned)(length >> 20),
