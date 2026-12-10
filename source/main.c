@@ -4499,6 +4499,65 @@ static void nx_scene_census(int frame) { (void)frame; }
 #endif
 
 /* ---------------------------------------------------------------------------
+ * #417: which assemblies does the managed side really have?
+ *
+ * Run #416 reached the first scene load and printed 333x "script unknown or not
+ * yet loaded ... different serialization layout" plus 704x "The referenced
+ * script on this Behaviour ... is missing", the same pair #393/#398/#403 saw.
+ * Both messages mean one thing: MonoScript::GetClass() came back NULL for a
+ * script Unity just deserialized. That is either (a) the managed image really
+ * lacks the class, or (b) the asset bytes are read wrong.
+ *
+ * This probe answers (a) directly and only once: at frame 1, on the Unity main
+ * thread, right BEFORE nativeRender is entered (the errors appear inside that
+ * call), enumerate il2cpp's own assembly list and ask it for a class the game
+ * owns. A missing/empty Assembly-CSharp, or classes=0 for an image, means the
+ * asset reads are innocent. `il2cpp_image_get_class_count` and friends are
+ * plain read-only queries, so nothing is mutated.
+ * ------------------------------------------------------------------------- */
+static void nx_asmprobe(int frame) {
+  static int done;
+  if (done || frame != 1) return;
+  done = 1;
+  typedef void        *(*dget_fn)(void);
+  typedef void       **(*dasms_fn)(void *, size_t *);
+  typedef void        *(*aimg_fn)(void *);
+  typedef const char  *(*iname_fn)(void *);
+  typedef size_t       (*icount_fn)(void *);
+  typedef void        *(*cfrom_fn)(void *, const char *, const char *);
+  dget_fn  dget  = (dget_fn) so_try_find_addr_rx(&il2cpp_mod, "il2cpp_domain_get");
+  dasms_fn dasms = (dasms_fn)so_try_find_addr_rx(&il2cpp_mod, "il2cpp_domain_get_assemblies");
+  aimg_fn  aimg  = (aimg_fn) so_try_find_addr_rx(&il2cpp_mod, "il2cpp_assembly_get_image");
+  iname_fn iname = (iname_fn)so_try_find_addr_rx(&il2cpp_mod, "il2cpp_image_get_name");
+  icount_fn icnt  = (icount_fn)so_try_find_addr_rx(&il2cpp_mod, "il2cpp_image_get_class_count");
+  cfrom_fn cfrom = (cfrom_fn)so_try_find_addr_rx(&il2cpp_mod, "il2cpp_class_from_name");
+  if (!dget || !dasms || !aimg || !iname || !icnt) {
+    debugPrintf("[asm417] SKIP: il2cpp domain/image exports not found\n");
+    return;
+  }
+  void *dom = dget();
+  size_t n = 0;
+  void **asms = dom ? dasms(dom, &n) : NULL;
+  debugPrintf("[asm417] domain=%p assemblies=%zu list=%p cfrom=%p\n",
+              dom, n, (void *)asms, (void *)cfrom);
+  if (!asms) return;
+  int hits = 0;
+  for (size_t i = 0; i < n && i < 48; i++) {
+    void *img = aimg(asms[i]);
+    if (!img) { debugPrintf("[asm417] #%zu image=NULL\n", i); continue; }
+    const char *nm = iname(img);
+    debugPrintf("[asm417] #%zu \"%s\" classes=%zu\n", i, nm ? nm : "?", icnt(img));
+    if (!cfrom || !nm) continue;
+    if (cfrom(img, "Rewired.Data", "ControllerDataFiles")) {
+      debugPrintf("[asm417] ControllerDataFiles FOUND in \"%s\"\n", nm);
+      hits++;
+    }
+  }
+  if (cfrom && !hits)
+    debugPrintf("[asm417] ControllerDataFiles NOT FOUND in %zu assemblies\n", n);
+}
+
+/* ---------------------------------------------------------------------------
  * Managed-state probe. Asks the il2cpp runtime, once a second, whether a camera
  * and a scene actually exist -- see OS_MANAGED_PROBE_LIST in nx_patch_os.h
  * for the derivation and for how to read the output.
@@ -6034,6 +6093,7 @@ int main(int argc, char *argv[]) {
      * even happen, did it return" was unanswerable from the log. xd_stage
      * writes and fsyncs its own fd, so these two lines survive a hang. */
     if (frame == 0) xd_stage("stage:render0-call");
+    nx_asmprobe(frame);   /* #417: one-shot il2cpp assembly census, frame 1 */
     debugPrintf("[render] nativeRender frame=%d calling...\n", frame);
     int render_ret = Unity_nativeRender(fake_env, fake_unityplayer_thiz);
     if (frame == 0) xd_stage("stage:render0-returned");
