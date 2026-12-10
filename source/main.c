@@ -2459,6 +2459,91 @@ static void nx_as420_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #421: what does an object look like when its script class is NULL?
+ *
+ * #420 removed the last crash (the memcpy guard never fired and no fault
+ * happened), but the run still ends in a black screen with 358x "different
+ * serialization layout" and 732x "The referenced script (Unknown) on this
+ * Behaviour is missing!". That second line is format 0x140fdc, printed by
+ * 0xf600a0..0xf60154 when w20 == -7, and the name falls back to the literal
+ * "Unknown" at 0x1b5065: the class slot [obj+0x10] exists but holds the
+ * "missing" state. Every caller asks an object for its class through the leaf
+ * at 0xf81384 (`ldr x8,[x0,#16]; cbz x8; ldr x0,[x8]; ret`), so logging the
+ * first NULL answers is the cheapest way to tell a data problem (PPtr words in
+ * the object) from a resolution problem (class table). The probe keeps the
+ * stock behaviour exactly: NULL stays NULL, non-NULL still returns [slot].
+ * Verify-first: the four words at 0xf81384 are compared before patching.
+ * ------------------------------------------------------------------------- */
+__attribute__((used)) static uint64_t nx_sc421_calls, nx_sc421_nulls;
+__attribute__((used, noinline)) static void nx_sc421_probe(uint64_t obj, uint64_t cls,
+                                                           uint64_t lr) {
+  nx_sc421_calls++;
+  if (cls) {
+    if ((nx_sc421_calls & 4095u) == 0u)
+      debugPrintf("[sc421] calls=%llu null=%llu\n",
+                  (unsigned long long)nx_sc421_calls, (unsigned long long)nx_sc421_nulls);
+    return;
+  }
+  uint64_t n = ++nx_sc421_nulls;
+  if (n > 32u && (n & 255u) != 0u) return;
+  uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0, w8 = 0;
+  int ok = (obj && nx365_readable((uintptr_t)obj, 0x48));
+  if (ok) {
+    const volatile uint64_t *p = (const volatile uint64_t *)(uintptr_t)obj;
+    w0 = p[0]; w1 = p[1]; w2 = p[2]; w3 = p[3]; w4 = p[4];
+    w5 = p[5]; w6 = p[6]; w7 = p[7]; w8 = p[8];
+  }
+  debugPrintf("[sc421] NULL class #%llu obj=0x%llx lr=0x%llx readable=%d calls=%llu "
+              "w=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx\n",
+              (unsigned long long)n, (unsigned long long)obj, (unsigned long long)lr, ok,
+              (unsigned long long)nx_sc421_calls,
+              (unsigned long long)w0, (unsigned long long)w1, (unsigned long long)w2,
+              (unsigned long long)w3, (unsigned long long)w4, (unsigned long long)w5,
+              (unsigned long long)w6, (unsigned long long)w7, (unsigned long long)w8);
+}
+__attribute__((naked)) static void nx_tramp_sc421(void) {
+  __asm__ volatile(
+    "stp x0, x1, [sp, #-32]!\n"
+    "str x30, [sp, #16]\n"
+    "ldr x1, [x0, #16]\n"                 /* the class slot, as stock loads it */
+    "mov x2, x30\n"                       /* caller, to name the site */
+    "adrp x16, nx_sc421_probe\n"
+    "add x16, x16, :lo12:nx_sc421_probe\n"
+    "blr x16\n"
+    "ldr x30, [sp, #16]\n"
+    "ldp x0, x1, [sp], #32\n"
+    "ldr x8, [x0, #16]\n"                 /* displaced stock 0xf81384 */
+    "cbz x8, 1f\n"                        /* displaced stock 0xf81388 */
+    "ldr x0, [x8]\n"                      /* displaced stock 0xf8138c */
+    "ret\n"                              /* displaced stock 0xf81390 */
+    "1:\n"
+    "mov x0, xzr\n"                       /* displaced stock 0xf81394 */
+    "ret\n"
+  );
+}
+#define NX_SC421_VA 0xf81384u
+static void nx_sc421_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9400808u, 0xb4000068u, 0xf9400100u, 0xd65f03c0u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_SC421_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[sc421] SKIP: class-getter mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_sc421,
+    (uint32_t)((uintptr_t)nx_tramp_sc421 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_SC421_VA), patch, sizeof patch);
+  debugPrintf("[sc421] hooked class-getter @ %p -> tramp %p\n",
+              (void *)(ub + NX_SC421_VA), (void *)nx_tramp_sc421);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #315: the registry array still reaches the introsort at 0xc52ff8 with
  * NULL element pointers. Test #314 (xd.log) faulted at libunity+0xc507e8,
  * far=0x18, esr=0x92000005 -- `ldr w8,[x0,#24]` in the comparator with x0=0
@@ -4451,6 +4536,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_bs399_install(ub);      /* #399: negative script index in the layout bitmap */
   nx_as401_install(ub);      /* #401: 7 GB array count from a desynced stream */
   nx_as420_install(ub);      /* #420: memcpy from a NULL array in 0xf3b7f0 */
+  nx_sc421_install(ub);      /* #421: who asks for a class and gets NULL */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
