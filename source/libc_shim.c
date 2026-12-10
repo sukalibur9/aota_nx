@@ -357,6 +357,55 @@ static futex_slot_t *futex_slot_find(volatile int32_t *uaddr) {
  * fifth of a second. */
 #define FUTEX_ASSIST_LIMIT 16u
 
+/* ---------------------------------------------------------------------------
+ * Build #419: name the producers a stuck waiter is missing.
+ *
+ * runs/b418 ended exactly like this (debug.log tail):
+ *   [futex] TIMEOUT ua=0x134c005604 ... tid=1331 ... (req 4294967295ms, nobody produced)
+ *   [futex] TIMEOUT ua=0x134c005604 ... tid=1331 ...
+ *   [futex] FAKEWAKE ua=0x250b44ca80 ... tid=1333
+ *   [futex] TIMEOUT ua=0x250b44ca80 ... tid=1333 ... (nobody produced)
+ * then every channel went silent with frame 1 still inside nativeRender.
+ * tid 1331 is Loading.AsyncRead and tid 1333 is Loading.PreloadManager, so the
+ * first-scene load is what stops, and both stop on a futex nobody wakes.
+ *
+ * "nobody produced" only means nobody produced DURING the 160 ms the assists
+ * covered, and the WAKE trace is rate-limited (first 100, then every 1024th),
+ * so the log cannot say whether a late wake ever arrives. This table records
+ * the addresses that escalated to a timeout; any FUTEX_WAKE on one of them is
+ * then printed as [fxlate] no matter how far into the run it happens. */
+#define FXSTUCK_MAX 8
+typedef struct { void *ua; unsigned hits; } FxStuck;
+static FxStuck g_fxstuck[FXSTUCK_MAX];
+
+static void fxstuck_note(const void *ua) {
+  for (int i = 0; i < FXSTUCK_MAX; i++) {
+    void *cur = __atomic_load_n(&g_fxstuck[i].ua, __ATOMIC_ACQUIRE);
+    if (cur == ua) {
+      __atomic_fetch_add(&g_fxstuck[i].hits, 1u, __ATOMIC_RELAXED);
+      return;
+    }
+    if (!cur) {
+      void *expect = NULL;
+      if (__atomic_compare_exchange_n(&g_fxstuck[i].ua, &expect, (void *)ua,
+                                      0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+      if (expect == ua) return;      /* another thread recorded it first */
+    }
+  }
+}
+
+/* 1 (and bump the hit count) if this address already timed out at least once. */
+static int fxstuck_hit(const void *ua) {
+  for (int i = 0; i < FXSTUCK_MAX; i++) {
+    if (__atomic_load_n(&g_fxstuck[i].ua, __ATOMIC_ACQUIRE) == ua) {
+      __atomic_fetch_add(&g_fxstuck[i].hits, 1u, __ATOMIC_RELAXED);
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* Build #288: pulse a futex address from a DIFFERENT thread (currently the
  * vsync pacer, vsync_fake.c). This is what a FUTEX_WAKE does minus the
  * caller accounting: bump the slot generation under the slot mutex and wake
@@ -804,6 +853,15 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
                           (void *)uaddr, val, assists, gettid_fake(), caller,
                           (unsigned long long)(ns / 1000000ULL));
             timeout_log++;
+            /* #419: remember the address so a late producer is named. */
+            if (assists == FUTEX_ASSIST_LIMIT + 1) {
+              fxstuck_note((const void *)uaddr);
+              debugPrintf("[fxstuck] ua=%p val=%d tid=%d cycle=%llums callers=%p,%p,%p,%p\n",
+                          (void *)uaddr, val, gettid_fake(),
+                          (unsigned long long)(ns / 1000000ULL),
+                          __builtin_return_address(0), __builtin_return_address(1),
+                          __builtin_return_address(2), __builtin_return_address(3));
+            }
             errno = ETIMEDOUT; ret = -1;
           }
         } else {
@@ -889,6 +947,14 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
                         "(infinite wait, no producer)\n",
                         (void *)uaddr, val, assists, gettid_fake(), caller);
           timeout_log_i++;
+          /* #419: remember the address so a late producer is named. */
+          if (assists == FUTEX_ASSIST_LIMIT + 1) {
+            fxstuck_note((const void *)uaddr);
+            debugPrintf("[fxstuck] ua=%p val=%d tid=%d cycle=inf callers=%p,%p,%p,%p\n",
+                        (void *)uaddr, val, gettid_fake(),
+                        __builtin_return_address(0), __builtin_return_address(1),
+                        __builtin_return_address(2), __builtin_return_address(3));
+          }
           errno = ETIMEDOUT; ret = -1;
         }
       }
@@ -916,6 +982,12 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
                     (chk && chk->refcount > 0) ? "[HAS-WAITERS]" : "[no-waiters]");
       }
     }
+    /* #419: an address that already timed out at least once is the one the
+     * black screen is waiting on -- print every wake for it, bypassing the
+     * rate limit above. */
+    if (fxstuck_hit((const void *)uaddr))
+      debugPrintf("[fxlate] wake ua=%p n=%d tid=%d caller=%p (address had timed out)\n",
+                  (void *)uaddr, val, gettid_fake(), __builtin_return_address(0));
     fxown_wake(uaddr);
     /* Build #91: signal ONLY the slot of this exact address, bumping its
      * generation under the slot mutex so no waiter can miss it or mistake
