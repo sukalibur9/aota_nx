@@ -4773,6 +4773,9 @@ static const unsigned char* glGetString_log(unsigned int name) {
  * UnitySwappyWrapperInit. If we return NULL, Unity may not handle it and
  * crash with null deref later (seen at libunity.so+0x11038d8, far=0xe8).
  * Provide a dummy init that returns a non-null handle. */
+/* #418 (nx_il2cpp_api.c): logs/traces the il2cpp_* pointers libunity dlsym()s. */
+void *nx_api418_track(const char *symbol, void *real);
+
 static void* UnitySwappyWrapperInit_stub(void) {
   debugPrintf("[swappy] UnitySwappyWrapperInit_stub called -> dummy handle\n");
   return (void*)0x5CA1AB1E;
@@ -4783,7 +4786,14 @@ void *dlsym_fake(void *handle, const char *symbol) {
   if (!symbol) return NULL;
   /* 1) a real export from a loaded module (il2cpp/unity/main) */
   void *p = so_resolve_external(symbol);
-  if (p) return p;
+  if (p) {
+    /* #418: libunity reaches il2cpp only through this dlsym() (it imports no
+     * il2cpp_* symbol at all), so the MonoScript class lookup happens through
+     * the pointers handed out here. nx_il2cpp_api.c logs each resolution and
+     * wraps the class-resolution calls. */
+    if (!strncmp(symbol, "il2cpp_", 7)) return nx_api418_track(symbol, p);
+    return p;
+  }
   /* 2) one of our libc/GLES/EGL shims (the engine dlopen()s libGLESv2.so etc.
    *    and dlsym()s glGetString/glGetIntegerv, which are shims, not exports) */
   uintptr_t shim = dynlib_find_export(symbol);

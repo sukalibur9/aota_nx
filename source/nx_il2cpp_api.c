@@ -1,0 +1,161 @@
+/* nx_il2cpp_api.c -- #418: watch the il2cpp API calls Unity makes while it
+ * resolves a MonoScript class.
+ *
+ * Evidence that set this up (#417): the managed side is COMPLETE. The probe
+ * printed 117 assemblies, "Assembly-CSharp.dll" with 1028 classes, and
+ * il2cpp_class_from_name() found Rewired.Data.ControllerDataFiles. Yet the scene
+ * load still prints "The referenced script (Unknown) on this Behaviour is
+ * missing!" -- the format string at libunity+0x140fdc, whose %s is the script
+ * name Unity got back from its MonoScriptCache lookup. So the MonoScript asset
+ * loads, and the CLASS LOOKUP is what fails.
+ *
+ * libunity has no il2cpp imports at all (349 dynsyms, none of them il2cpp_*);
+ * it resolves the API by name at runtime (see the resolver loop at
+ * libunity+0xf766..: [module+648] is passed to dlsym() and the result is
+ * stored in a global table at libunity+0x17a8000). So the natural place to
+ * observe -- and to break -- this path is dlsym_fake().
+ *
+ * nx_api418_track() logs every il2cpp_* symbol Unity resolves (once per name,
+ * so a NULL is visible) and returns a logging wrapper for the seven functions
+ * that take part in class resolution. A wrapper only adds a log line, so the
+ * engine sees identical results and the run is still a normal run.
+ *
+ * Read the log like this:
+ *   [dlsym418] il2cpp_class_from_name -> 0x....   (NULL here = dlsym failed)
+ *   [api418] class_from_name img="Assembly-CSharp.dll" ns="" name="ScreenFade" -> 0x0
+ * A miss with the RIGHT names means il2cpp's own lookup is at fault; a miss
+ * with names that differ from the [asm417] list (e.g. assembly "Assembly-CSharp"
+ * instead of "Assembly-CSharp.dll") means Unity is asking for the wrong image.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+extern int debugPrintf(char *text, ...);
+extern void *so_resolve_external(const char *name);
+
+typedef struct Il2CppImage Il2CppImage;
+typedef struct Il2CppClass Il2CppClass;
+typedef struct Il2CppDomain Il2CppDomain;
+typedef struct Il2CppAssembly Il2CppAssembly;
+
+static const char *(*r_image_name)(const Il2CppImage *);
+static const char *(*r_class_get_name)(const Il2CppClass *);
+static void *(*r_class_from_name)(const Il2CppImage *, const char *, const char *);
+static size_t (*r_image_class_count)(const Il2CppImage *);
+static const Il2CppClass *(*r_image_get_class)(const Il2CppImage *, size_t);
+static const Il2CppAssembly **(*r_domain_asm)(const Il2CppDomain *, size_t *);
+static const Il2CppImage *(*r_asm_image)(const Il2CppAssembly *);
+
+/* Total lines this file may add to debug.log. The scene load asks for hundreds
+ * of classes; a flood would push the useful first hits out of the ring. */
+static int g_budget = 500;
+
+static void *res(const char *n, void **slot) {
+  if (!*slot) *slot = so_resolve_external(n);
+  return *slot;
+}
+
+static const char *img_name(const Il2CppImage *img) {
+  if (!img) return "(nil)";
+  if (!res("il2cpp_image_get_name", (void **)&r_image_name)) return "?";
+  const char *n = r_image_name(img);
+  return n ? n : "?";
+}
+
+/* ---- wrappers ---------------------------------------------------------- */
+
+static void *w_class_from_name(const Il2CppImage *img, const char *ns, const char *name) {
+  const char *iname = img_name(img);
+  void *c = r_class_from_name ? r_class_from_name(img, ns, name) : NULL;
+  if (g_budget-- > 0)
+    debugPrintf("[api418] class_from_name img=\"%s\" ns=\"%s\" name=\"%s\" -> %p\n",
+                iname, ns ? ns : "", name ? name : "", c);
+  return c;
+}
+
+static const char *w_image_name(const Il2CppImage *img) {
+  const char *n = r_image_name ? r_image_name(img) : NULL;
+  if (g_budget-- > 0)
+    debugPrintf("[api418] image_name %p -> \"%s\"\n", (void *)img, n ? n : "(nil)");
+  return n;
+}
+
+static size_t w_class_count(const Il2CppImage *img) {
+  size_t n = r_image_class_count ? r_image_class_count(img) : 0;
+  if (g_budget-- > 0)
+    debugPrintf("[api418] image_get_class_count \"%s\" -> %zu\n", img_name(img), n);
+  return n;
+}
+
+static const Il2CppClass *w_image_class(const Il2CppImage *img, size_t idx) {
+  const Il2CppClass *c = r_image_get_class ? r_image_get_class(img, idx) : NULL;
+  if (g_budget-- > 0) {
+    const char *cn = (c && res("il2cpp_class_get_name", (void **)&r_class_get_name))
+                       ? r_class_get_name(c) : "(nil)";
+    debugPrintf("[api418] image_get_class \"%s\"[%zu] -> %p \"%s\"\n",
+                img_name(img), idx, (void *)c, cn ? cn : "(nil)");
+  }
+  return c;
+}
+
+static const Il2CppAssembly **w_domain_asm(const Il2CppDomain *d, size_t *count) {
+  const Il2CppAssembly **a = r_domain_asm ? r_domain_asm(d, count) : NULL;
+  if (g_budget-- > 0)
+    debugPrintf("[api418] domain_get_assemblies list=%p n=%zu\n",
+                (void *)a, count ? *count : (size_t)0);
+  return a;
+}
+
+static const Il2CppImage *w_asm_image(const Il2CppAssembly *as) {
+  const Il2CppImage *i = r_asm_image ? r_asm_image(as) : NULL;
+  if (g_budget-- > 0)
+    debugPrintf("[api418] assembly_get_image %p -> %p \"%s\"\n",
+                (void *)as, (void *)i, img_name(i));
+  return i;
+}
+
+/* ---- dlsym side ------------------------------------------------------- */
+
+#define TRACK_MAX 256
+static char t_name[TRACK_MAX][48];
+static int  t_seen;
+static int  t_budget = 300;
+
+void *nx_api418_track(const char *symbol, void *real) {
+  /* Log the resolution once per name: this is where a NULL shows up if our
+   * resolver and Unity's expectation disagree. */
+  int known = 0;
+  for (int i = 0; i < t_seen; i++)
+    if (!strcmp(t_name[i], symbol)) { known = 1; break; }
+  if (!known && t_seen < TRACK_MAX) {
+    strncpy(t_name[t_seen], symbol, sizeof(t_name[0]) - 1);
+    t_name[t_seen][sizeof(t_name[0]) - 1] = 0;
+    t_seen++;
+    if (t_budget-- > 0)
+      debugPrintf("[dlsym418] %s -> %p\n", symbol, real);
+  }
+
+  if (!strcmp(symbol, "il2cpp_class_from_name")) {
+    r_class_from_name = real; return (void *)w_class_from_name;
+  }
+  if (!strcmp(symbol, "il2cpp_image_get_name")) {
+    r_image_name = real; return (void *)w_image_name;
+  }
+  if (!strcmp(symbol, "il2cpp_image_get_class_count")) {
+    r_image_class_count = real; return (void *)w_class_count;
+  }
+  if (!strcmp(symbol, "il2cpp_image_get_class")) {
+    r_image_get_class = real; return (void *)w_image_class;
+  }
+  if (!strcmp(symbol, "il2cpp_domain_get_assemblies")) {
+    r_domain_asm = real; return (void *)w_domain_asm;
+  }
+  if (!strcmp(symbol, "il2cpp_assembly_get_image")) {
+    r_asm_image = real; return (void *)w_asm_image;
+  }
+  if (!strcmp(symbol, "il2cpp_class_get_name")) {
+    r_class_get_name = real;
+  }
+  return real;
+}
