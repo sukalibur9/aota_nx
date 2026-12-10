@@ -3287,6 +3287,101 @@ static void nx_arcobj_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #415: #414 served all nine reserves (five window + four heap
+ * fallback, budget 1024/1024) and still died in STOCK code, at the object
+ * builder that turns a count into allocated storage:
+ *
+ *   [xd] desc=0x101 pc=libunity.so+0xf8c8a0 far=0 esr=92000045
+ *   [xd] ins+0 = f900001f str xzr,[x0]      (x0 = 0, x19 = 0, x20 = 0x52)
+ *   [xd] lr = libunity.so+0xf890d0         (= the call site 0xf890cc)
+ *
+ * 0xf88acc is the caller: `bl 0x122bbac` (MemoryManager::Allocate, size 0xb0,
+ * align 8, count 82, file/line args) puts the result in x21 and then hands it
+ * to 0xf890a8 as `this`. The value was NULL, so the first store of the builder
+ * faulted. Nothing in the log explains the NULL: no `[oc413] ... budget`, no
+ * `MAP_FAILED`, no `mem403` (so it is not our malloc), and the OC pool still had
+ * 144 MB of its 416 MB free while the window commits all succeeded. So the
+ * allocator that refused is inside libunity.
+ *
+ * This build does not pretend to know which one. It turns the crash into one
+ * log line and lets the engine continue with a NULL storage pointer, which is
+ * what Unity's own "allocation failed" path does: the log names the caller
+ * (`lr` of 0xf88acc) and the count, so the next run says which object and which
+ * allocator gave up. Verify-first: the four displaced words are compared before
+ * the site is patched. */
+__attribute__((used)) static volatile uint64_t nx_b415_alloc;   /* ub + 0x122bbac */
+__attribute__((used)) static volatile uint64_t nx_b415_ctor;    /* ub + 0xf890a8  */
+__attribute__((used)) static volatile uint64_t nx_b415_cont;    /* ub + 0xf88b0c  */
+__attribute__((used, noinline)) static void nx_b415_hit(uint64_t lr, uint64_t count) {
+  static unsigned n;
+  n++;
+  if (n <= 8 || (n & 255u) == 0u)
+    debugPrintf("[b415] Allocate(176,8,count=%llu) -> NULL lr=0x%llx (n=%u) -> storage left NULL\n",
+                (unsigned long long)count, (unsigned long long)lr, n);
+}
+__attribute__((naked)) static void nx_tramp_b415(void) {
+  __asm__ volatile(
+    "sub sp, sp, #0x50\n"
+    "stp x0, x1, [sp, #0x00]\n"
+    "stp x2, x3, [sp, #0x10]\n"
+    "stp x4, x5, [sp, #0x20]\n"
+    "str x30, [sp, #0x30]\n"
+    "adrp x16, nx_b415_alloc\n"
+    "ldr x16, [x16, :lo12:nx_b415_alloc]\n"
+    "blr x16\n"                             /* displaced stock 0xf88afc */
+    "cbnz x0, 1f\n"
+    "ldr x1, [sp, #0x30]\n"                 /* caller of the builder */
+    "mov x2, x19\n"                         /* element count */
+    "adrp x16, nx_b415_hit\n"
+    "add x16, x16, :lo12:nx_b415_hit\n"
+    "blr x16\n"
+    "mov x21, xzr\n"
+    "add sp, sp, #0x50\n"
+    "adrp x16, nx_b415_cont\n"
+    "ldr x16, [x16, :lo12:nx_b415_cont]\n"
+    "br x16\n"                             /* -> 0xf88b0c */
+    "1:\n"
+    "ldp x2, x3, [sp, #0x10]\n"
+    "ldp x4, x5, [sp, #0x20]\n"
+    "mov x21, x0\n"                         /* displaced stock 0xf88b04 */
+    "and x1, x19, #0xffff\n"                /* displaced stock 0xf88b00 */
+    "adrp x16, nx_b415_ctor\n"
+    "ldr x16, [x16, :lo12:nx_b415_ctor]\n"
+    "blr x16\n"                             /* displaced stock 0xf88b08 */
+    "ldr x30, [sp, #0x30]\n"
+    "add sp, sp, #0x50\n"
+    "adrp x16, nx_b415_cont\n"
+    "ldr x16, [x16, :lo12:nx_b415_cont]\n"
+    "br x16\n"                             /* -> 0xf88b0c */
+  );
+}
+#define NX_B415_VA 0xf88afcu
+static void nx_b415_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x940a8c2cu, 0x92403e61u, 0xaa0003f5u, 0x94000168u };
+  const volatile uint32_t *cur = (const volatile uint32_t *)(ub + NX_B415_VA);
+  if (cur[0] != exp[0] || cur[1] != exp[1] ||
+      cur[2] != exp[2] || cur[3] != exp[3]) {
+    debugPrintf("[b415] SKIP: builder mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_b415_alloc = ub + 0x122bbacu;
+  nx_b415_ctor  = ub + 0xf890a8u;
+  nx_b415_cont  = ub + 0xf88b0cu;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_b415,
+    (uint32_t)((uintptr_t)nx_tramp_b415 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_B415_VA), patch, sizeof patch);
+  debugPrintf("[b415] hooked object builder @ %p -> tramp %p cont %p (alloc %p ctor %p)\n",
+              (void *)(ub + NX_B415_VA), (void *)nx_tramp_b415,
+              (void *)(ub + 0xf88b0cu), (void *)(ub + 0x122bbacu),
+              (void *)(ub + 0xf890a8u));
+}
+
+/* ---------------------------------------------------------------------------
  * Build #390: #389 removed the ret-to-.rodata crash (xdraw.log has no PC
  * alignment fault) and the run went on into the entry-mark caller. It then
  * faulted deeper, in stock code:
@@ -4147,6 +4242,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_arcobj_install(ub);     /* Build #386: a code address is not an object */
   nx_arcnull_install(ub);    /* Build #390: NULL dispatch in the job loop   */
   nx_arclist_install(ub);    /* #392/#393: code / unreadable slot in the scan */
+  nx_b415_install(ub);       /* #415: Allocate() returned NULL in the builder */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
