@@ -2351,6 +2351,114 @@ static void nx_as401_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #420: a NULL array copy inside the stream reader (0xf3b7f0).
+ *
+ * runs/b419 (xdraw.log):
+ *   [xd] faulting thread tid=1503
+ *   [xd] desc=0x101 pc=0x18c906d9d0 far=0 esr=92000005
+ *   [xd] lr=sdmc:/switch/aota/libunity.so+0xf3b8a4
+ *   [xd] ins+0 0x18c906d9d0: a940342c   (ldp w12,w13,[x1] inside memcpy)
+ *   [xd] x0=0x65e92d7020 x1=0 x2=0x1d19994 x8=0x746665
+ * lr = 0xf3b8a4 is exactly the instruction after `bl memcpy` in the helper at
+ * 0xf3b7f0, i.e. `bl 0x1690900` at 0xf3b8a0 (`ldr w8,[x19,#8]` / `ldr x1,[sp]`
+ * / `lsl x2,x8,#2` / `bl memcpy`). So the engine asked memcpy to read 0x746665
+ * * 4 = 30.5 MB from a NULL source into the object's vector.
+ *
+ * x1 is the array the sibling reader (0xf3b8bc, hooked as #401) just built in
+ * the caller's 32-byte stream scratch; it came back empty, while `[x19+8]`
+ * held a count that was never re-read into it. The log names the trigger in
+ * plain words just before the fault:
+ *   Unity: A scripted object (probably Rewired.Data.Mapping.HardwareJoystickMap?)
+ *     has a different serialization layout when loading.
+ *     (Read 1788 bytes but expected 4912 bytes)
+ * i.e. the same desynced-stream family as #400/#401/#416, one object earlier:
+ * the mismatch leaves the next read producing a count with no data.
+ *
+ * The #401 guard cannot see this site (different function, no shared tail), so
+ * hook 0xf3b894: helper gets dst (x0, the pointer the resize call returned),
+ * src (x1 = [sp]) and the count, and answers "skip" only when the count is
+ * non-zero and either pointer is NULL -- the exact state that faults. The skip
+ * path zeroes the object's count ([obj+8]) so nothing later walks the phantom
+ * array, and jumps straight to 0xf3b8a4; ordinary copies replay the four
+ * displaced words (the `bl` via blr, with x30 saved).
+ * Verify-first: the four words at 0xf3b894 are compared before patching.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_as420_cont;    /* -> libunity+0xf3b8a4 */
+volatile uint64_t nx_as420_memcpy;      /* -> libunity+0x1690900 */
+__attribute__((used)) static uint64_t nx_as420_hits;
+__attribute__((used, noinline)) static int nx_as420_guard(uint64_t dst, uint64_t src,
+                                                         uint64_t obj, uint32_t count) {
+  if (!count || (dst && src)) return 0;
+  uint64_t n = ++nx_as420_hits;
+  if (obj) *(volatile uint32_t *)(obj + 8) = 0;   /* leave the array empty */
+  if (n <= 8 || (n & 63u) == 0u)
+    debugPrintf("[as420] NULL array copy #%llu count=0x%x (%u elems, %u MB) dst=0x%llx "
+                "src=0x%llx obj=0x%llx -> empty\n",
+                (unsigned long long)n, (unsigned)count, (unsigned)count,
+                (unsigned)(((uint64_t)count * 4u) >> 20),
+                (unsigned long long)dst, (unsigned long long)src,
+                (unsigned long long)obj);
+  return 1;
+}
+__attribute__((naked)) static void nx_tramp_as420(void) {
+  __asm__ volatile(
+    "stp x0, x1, [sp, #-48]!\n"
+    "stp x2, x3, [sp, #16]\n"
+    "str x30, [sp, #32]\n"
+    "ldr w3, [x19, #8]\n"                 /* count the stock instruction loads */
+    "mov x2, x19\n"                       /* obj */
+    "adrp x16, nx_as420_guard\n"
+    "add x16, x16, :lo12:nx_as420_guard\n"
+    "blr x16\n"
+    "cbnz w0, 1f\n"                       /* NULL with a non-zero count: skip */
+    "ldp x2, x3, [sp, #16]\n"
+    "ldr x30, [sp, #32]\n"
+    "ldp x0, x1, [sp], #48\n"
+    "ldr w8, [x19, #8]\n"                 /* displaced stock 0xf3b894 */
+    "ldr x1, [sp]\n"                      /* displaced stock 0xf3b898 */
+    "lsl x2, x8, #2\n"                    /* displaced stock 0xf3b89c */
+    "stp x30, x16, [sp, #-16]!\n"
+    "adrp x16, nx_as420_memcpy\n"
+    "ldr x16, [x16, :lo12:nx_as420_memcpy]\n"
+    "blr x16\n"                           /* displaced stock 0xf3b8a0 */
+    "ldp x30, x16, [sp], #16\n"
+    "b 2f\n"
+    "1:\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldr x30, [sp, #32]\n"
+    "ldp x0, x1, [sp], #48\n"
+    "2:\n"
+    "adrp x16, nx_ret_as420_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_as420_cont]\n"
+    "br x16\n"                            /* -> 0xf3b8a4 */
+  );
+}
+#define NX_AS420_VA 0xf3b894u
+static void nx_as420_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xb9400a68u, 0xf94003e1u, 0xd37ef502u, 0x941d5418u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_AS420_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[as420] SKIP: NULL array copy site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_as420_cont = ub + 0xf3b8a4u;
+  nx_as420_memcpy = ub + 0x1690900u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_as420,
+    (uint32_t)((uintptr_t)nx_tramp_as420 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_AS420_VA), patch, sizeof patch);
+  debugPrintf("[as420] hooked NULL array copy @ %p -> tramp %p cont %p memcpy %p\n",
+              (void *)(ub + NX_AS420_VA), (void *)nx_tramp_as420,
+              (void *)nx_ret_as420_cont, (void *)nx_as420_memcpy);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #315: the registry array still reaches the introsort at 0xc52ff8 with
  * NULL element pointers. Test #314 (xd.log) faulted at libunity+0xc507e8,
  * far=0x18, esr=0x92000005 -- `ldr w8,[x0,#24]` in the comparator with x0=0
@@ -4342,6 +4450,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
   nx_bs399_install(ub);      /* #399: negative script index in the layout bitmap */
   nx_as401_install(ub);      /* #401: 7 GB array count from a desynced stream */
+  nx_as420_install(ub);      /* #420: memcpy from a NULL array in 0xf3b7f0 */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
