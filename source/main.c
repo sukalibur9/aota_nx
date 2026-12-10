@@ -2110,6 +2110,99 @@ static void nx_bs399_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #416: #415's builder hook never fired -- the run died earlier, in the
+ * serialized-array reader, inside OUR own resume point:
+ *
+ *   [xd] desc=0x101 pc=aota_nx+0x936b88 far=0 esr=92000045   (memset)
+ *   [xd] ins+0 = 3d800000  str q0,[x0]      (x0 = 0, x2 = x4 = 0x1d19994)
+ *   [xd] lr    = aota_nx+0xcf6a8           (inside nx_tramp_as401)
+ *   Unity: A scripted object ... (Read 56 bytes but expected 2364 bytes)
+ *
+ * Chain (all stock): 0xf3b900 (our #401 site) -> 0x5a31a8 grow helper ->
+ * 0x58bd8c -> `bl 0x122bb3c` (MemoryManager::Allocate of count*4 bytes) which
+ * returns NULL, and 0x5a31a8 then memsets (new-old)*4 bytes at base+old*4 =
+ * NULL. The count from the out-of-step stream was 0x746665 = 7,630,437 u32
+ * elements (0x1d19994 bytes), small enough to pass the #401 threshold of 64M.
+ * The last heap line before the crash is `[nv376] heap=1586/14 MB`, so the
+ * allocator had no room; [mem403] stayed silent, so it was not our malloc.
+ *
+ * #416 stops guessing at the allocator and makes the vector safe:
+ *   - 0x5a31dc (`ldr x9,[x19]`, right after the grow call) is hooked. When the
+ *     base is NULL the requested size is undone (`str x21,[x19,#16]` restores
+ *     the old size) and the memset is skipped: the vector stays empty instead
+ *     of claiming storage it does not have.
+ *   - the #401 trampoline now also clears the caller's count slot [sp,#12]
+ *     when the base is NULL, because 0xf3b910 would otherwise read count*4
+ *     bytes from NULL.
+ * Both paths print one `[sz416]` line with vector base/size/capacity.
+ * Verify-first: the four words at 0x5a31dc are compared before patching.
+ * ------------------------------------------------------------------------- */
+__attribute__((used)) static volatile uint64_t nx_sz416_cont;   /* ub + 0x5a31ec */
+__attribute__((used)) static uint64_t nx_sz416_hits;
+__attribute__((used, noinline)) static void nx_sz416_note(uint64_t vec, uint64_t count) {
+  uint64_t base = 0, size = 0, cap = 0;
+  MemoryInfo mi; u32 pi;
+  if (vec && !(vec >> 39) && R_SUCCEEDED(svcQueryMemory(&mi, &pi, vec)) && (mi.perm & Perm_R)) {
+    base = *(volatile uint64_t *)(vec + 0);
+    size = *(volatile uint64_t *)(vec + 16);
+    cap  = *(volatile uint64_t *)(vec + 24);
+  }
+  uint64_t n = ++nx_sz416_hits;
+  if (n > 16 && (n & 255u) != 0u) return;
+  debugPrintf("[sz416] NULL vector base #%llu vec=0x%llx count=%llu base=0x%llx "
+              "size=0x%llx cap=0x%llx -> growth cancelled\n",
+              (unsigned long long)n, (unsigned long long)vec,
+              (unsigned long long)count, (unsigned long long)base,
+              (unsigned long long)size, (unsigned long long)cap);
+}
+__attribute__((naked)) static void nx_tramp_sz416(void) {
+  __asm__ volatile(
+    "stp x9, x2, [sp, #-16]!\n"
+    "ldr x9, [x19]\n"                     /* displaced stock 0x5a31dc */
+    "ldp x20, x19, [sp, #0x20]\n"         /* displaced stock 0x5a31e0 */
+    "lsl x2, x8, #2\n"                    /* displaced stock 0x5a31e4 */
+    "mov w1, wzr\n"                       /* displaced stock 0x5a31e8 */
+    "cbnz x9, 1f\n"
+    "mov x0, x19\n"                        /* vector */
+    "lsr x1, x2, #2\n"                    /* element count */
+    "adrp x16, nx_sz416_note\n"
+    "add x16, x16, :lo12:nx_sz416_note\n"
+    "blr x16\n"
+    "str x21, [x19, #16]\n"                /* keep the old size, base is NULL */
+    "ldp x9, x2, [sp], #16\n"
+    "ldp x30, x21, [sp], #32\n"            /* 0x5a31f0, memset skipped */
+    "ret\n"
+    "1:\n"
+    "ldp x9, x2, [sp], #16\n"
+    "adrp x16, nx_sz416_cont\n"
+    "ldr x16, [x16, :lo12:nx_sz416_cont]\n"
+    "br x16\n"                            /* -> 0x5a31ec */
+  );
+}
+#define NX_SZ416_VA 0x5a31dcu
+static void nx_sz416_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9400269u, 0xa9414ff4u, 0xd37ef502u, 0x2a1f03e1u };
+  const volatile uint32_t *cur = (const volatile uint32_t *)(ub + NX_SZ416_VA);
+  if (cur[0] != exp[0] || cur[1] != exp[1] ||
+      cur[2] != exp[2] || cur[3] != exp[3]) {
+    debugPrintf("[sz416] SKIP: vector grow mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_sz416_cont = ub + 0x5a31ecu;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_sz416,
+    (uint32_t)((uintptr_t)nx_tramp_sz416 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_SZ416_VA), patch, sizeof patch);
+  debugPrintf("[sz416] hooked vector grow @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_SZ416_VA), (void *)nx_tramp_sz416,
+              (void *)nx_sz416_cont);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #401: an implausible element count in the serialized-array reader.
  *
  * Log #400 is the first run with the arc381 pop order fixed (#400) and it is
@@ -2214,6 +2307,19 @@ __attribute__((naked)) static void nx_tramp_as401(void) {
     "blr x16\n"
     "ldp x19, x30, [sp], #16\n"
     "3:\n"
+    "ldr x9, [x20]\n"                     /* vector base after the resize */
+    "cbnz x9, 4f\n"
+    "ldr w9, [sp, #12]\n"                 /* stock count slot */
+    "cbz w9, 4f\n"
+    "str wzr, [sp, #12]\n"                /* do not read into a NULL base (#416) */
+    "stp x0, x30, [sp, #-16]!\n"
+    "mov x0, x20\n"
+    "mov x1, x9\n"
+    "adrp x16, nx_sz416_note\n"
+    "add x16, x16, :lo12:nx_sz416_note\n"
+    "blr x16\n"
+    "ldp x0, x30, [sp], #16\n"
+    "4:\n"
     "adrp x16, nx_ret_as401_cont\n"
     "ldr x16, [x16, :lo12:nx_ret_as401_cont]\n"
     "br x16\n"                            /* -> 0xf3b910, stock cbz w8 */
@@ -4243,6 +4349,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_arcnull_install(ub);    /* Build #390: NULL dispatch in the job loop   */
   nx_arclist_install(ub);    /* #392/#393: code / unreadable slot in the scan */
   nx_b415_install(ub);       /* #415: Allocate() returned NULL in the builder */
+  nx_sz416_install(ub);      /* #416: NULL vector base before the memset */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
