@@ -935,6 +935,7 @@ typedef struct { uint64_t v; uint64_t at; } diag402_cand;
 static uint64_t g_mstk_lo, g_mstk_hi;
 static diag402_cand g_stk402[DIAG402_MAX];
 static int g_stk402_n;
+static int g_stk422_skip;   /* #422: candidates whose v-4 page is unmapped */
 
 static void main_stack_note(void) {
   uintptr_t here = (uintptr_t)&here;
@@ -947,6 +948,7 @@ static void main_stack_note(void) {
 
 static int stk402_scan(void) {
   g_stk402_n = 0;
+  g_stk422_skip = 0;
   if (!g_mstk_lo || g_mstk_hi <= g_mstk_lo + 0x1000) return 0;
   uint64_t lo = (g_mstk_lo + 7) & ~7ull;
   uint64_t hi = g_mstk_hi & ~7ull;
@@ -958,6 +960,14 @@ static int stk402_scan(void) {
     uint64_t v = *(const uint64_t *)(uintptr_t)a;
     if (v < 0x1000 || (v & 3)) continue;
     if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
+    /* v-4 may be on the page just BELOW the module (#422: a stack slot that
+     * equals a module's load base made this read fault the scanner). Probe it
+     * exactly like dump_thread_context does before dereferencing. */
+    { MemoryInfo pmi; u32 ppi;
+      if (R_FAILED(svcQueryMemory(&pmi, &ppi, v - 4)) || !(pmi.perm & Perm_R)) {
+        g_stk422_skip++;
+        continue;
+      } }
     uint32_t prev = *(const uint32_t *)(uintptr_t)(v - 4);
     int is_bl  = (prev & 0xFC000000u) == 0x94000000u;
     int is_blr = (prev & 0xFFFFFC1Fu) == 0xD63F0000u;
@@ -974,9 +984,9 @@ static int stk402_scan(void) {
 void diag402_dump(FILE *f) {
   if (!f) return;
   int n = stk402_scan();
-  fprintf(f, "[stk402] stack=0x%llx..0x%llx top=0x%llx cands=%d\n",
+  fprintf(f, "[stk402] stack=0x%llx..0x%llx top=0x%llx cands=%d skip422=%d\n",
           (unsigned long long)g_mstk_lo, (unsigned long long)g_mstk_hi,
-          (unsigned long long)g_mstk_hi, n);
+          (unsigned long long)g_mstk_hi, n, g_stk422_skip);
   for (int i = 0; i < n; i++) {
     char s[40];
     resolve_addr(s, sizeof s, g_stk402[i].v);
