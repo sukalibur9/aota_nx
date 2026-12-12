@@ -3760,6 +3760,115 @@ static void nx_arcnull_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #423: NULL lazy-init target in the object read callback (0xf3b50c).
+ *
+ * runs/b422 (xdraw.log, faulting thread tid=1521):
+ *   [xd] desc=0x101 pc=libunity.so+0xf3b588 far=0x78 esr=92000005
+ *   [xd] x19=0x6f4b6cf910 x20=0
+ *   ins-4 ...+0xf3b584: f9400a74  ldr x20,[x19,#16]
+ *   ins   ...+0xf3b588: 3941e288  ldrb w8,[x20,#120]      <-- far = 0x78
+ *   ins+4 ...+0xf3b58c: 350001a8  cbnz w8, 0xf3b5c0
+ *
+ * 0xf3b50c is the read callback that the queue drain at 0xf3fb58 calls for
+ * every 0x90-byte element. It takes a target from [x19+0x10] and treats it as
+ * a lazily initialised object: read the byte flag at +120, and when the flag
+ * is clear build an argument at sp+0x28, call 0xf97cf0/0xf35e8c, then set the
+ * flag. A NULL target makes that flag read fault at 0x78.
+ *
+ * With a NULL target there is nothing to initialise and the sp+0x28 argument
+ * cannot be built (stock never writes that slot on any other path), so the
+ * read is abandoned: log the container and return through the stock epilogue
+ * at 0xf3b5d8. A non-NULL target replays the four displaced words and
+ * continues at 0xf3b594 exactly as stock.
+ * Verify-first: the four words at 0xf3b584 are compared before patching. */
+volatile uint64_t nx_ob423_cont;    /* -> libunity+0xf3b5c0 (init done) */
+volatile uint64_t nx_ob423_cont2;   /* -> libunity+0xf3b594 (init path) */
+volatile uint64_t nx_ob423_skip;    /* -> libunity+0xf3b5d8 (epilogue)  */
+__attribute__((used)) static uint64_t nx_ob423_hits;
+__attribute__((used, noinline)) static int nx_ob423_rd(uint64_t a, uint64_t *v) {
+  MemoryInfo mi; u32 pi;
+  if (!a || (a >> 39)) return 0;
+  if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R)) return 0;
+  *v = *(volatile uint64_t *)a;
+  return 1;
+}
+__attribute__((used, noinline)) static void nx_ob423_null(uint64_t ctx,
+                                                         uint64_t obj) {
+  uint64_t n = ++nx_ob423_hits;
+  uint64_t o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+  uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0;
+  if (n > 8 && (n & 63u) != 0u) return;
+  nx_ob423_rd(obj + 0x00, &o0); nx_ob423_rd(obj + 0x08, &o1);
+  nx_ob423_rd(obj + 0x10, &o2); nx_ob423_rd(obj + 0x18, &o3);
+  nx_ob423_rd(ctx + 0x30, &c0); nx_ob423_rd(ctx + 0x38, &c1);
+  nx_ob423_rd(ctx + 0x40, &c2); nx_ob423_rd(ctx + 0x48, &c3);
+  nx_ob423_rd(ctx + 0x50, &c4); nx_ob423_rd(ctx + 0x58, &c5);
+  debugPrintf("[ob423] NULL lazy-init target #%llu obj=0x%llx ctx=0x%llx "
+              "-> object read abandoned\n",
+              (unsigned long long)n, (unsigned long long)obj,
+              (unsigned long long)ctx);
+  debugPrintf("[ob423] obj+00=0x%llx +08=0x%llx +10=0x%llx +18=0x%llx "
+              "ctx+30=0x%llx +38=0x%llx +40=0x%llx +48=0x%llx +50=0x%llx +58=0x%llx\n",
+              (unsigned long long)o0, (unsigned long long)o1,
+              (unsigned long long)o2, (unsigned long long)o3,
+              (unsigned long long)c0, (unsigned long long)c1,
+              (unsigned long long)c2, (unsigned long long)c3,
+              (unsigned long long)c4, (unsigned long long)c5);
+}
+__attribute__((naked)) static void nx_tramp_ob423(void) {
+  __asm__ volatile(
+    "ldr x20, [x19, #16]\n"              /* displaced stock 0xf3b584 */
+    "cbnz x20, 1f\n"
+    "mov x0, x1\n"                       /* job context */
+    "mov x1, x19\n"                      /* container   */
+    "adrp x16, nx_ob423_null\n"
+    "add x16, x16, :lo12:nx_ob423_null\n"
+    "blr x16\n"
+    "adrp x16, nx_ob423_skip\n"
+    "ldr x16, [x16, :lo12:nx_ob423_skip]\n"
+    "br x16\n"                           /* -> 0xf3b5d8, stock epilogue */
+    "1:\n"
+    "ldrb w8, [x20, #120]\n"             /* displaced stock 0xf3b588 */
+    "cbnz w8, 2f\n"                       /* displaced stock 0xf3b58c */
+    "add x8, sp, #0x28\n"                 /* displaced stock 0xf3b590 */
+    "adrp x16, nx_ob423_cont2\n"
+    "ldr x16, [x16, :lo12:nx_ob423_cont2]\n"
+    "br x16\n"                           /* -> 0xf3b594 */
+    "2:\n"
+    "adrp x16, nx_ob423_cont\n"
+    "ldr x16, [x16, :lo12:nx_ob423_cont]\n"
+    "br x16\n"                           /* -> 0xf3b5c0 */
+  );
+}
+#define NX_OB423_VA 0xf3b584u
+static void nx_ob423_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9400a74u, 0x3941e288u, 0x350001a8u,
+                                   0x9100a3e8u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_OB423_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[ob423] SKIP: lazy-init read mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ob423_cont = ub + 0xf3b5c0u;
+  nx_ob423_cont2 = ub + 0xf3b594u;
+  nx_ob423_skip = ub + 0xf3b5d8u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_ob423,
+    (uint32_t)((uintptr_t)nx_tramp_ob423 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_OB423_VA), patch, sizeof patch);
+  debugPrintf("[ob423] hooked NULL-guarded lazy init @ %p -> tramp %p "
+              "cont %p skip %p\n",
+              (void *)(ub + NX_OB423_VA), (void *)nx_tramp_ob423,
+              (void *)nx_ob423_cont, (void *)nx_ob423_skip);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #392: #391 faulted in the 512-slot scan, not at the dispatch itself.
  *
  *   [xd] desc=0x101 pc=libunity.so+0x122ecdc far=0xf90023fed101c42f esr=92000004
@@ -4542,6 +4651,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_arc381_install(ub);     /* Build #381: ARCore entry-mark with a NULL container list */
   nx_arcobj_install(ub);     /* Build #386: a code address is not an object */
   nx_arcnull_install(ub);    /* Build #390: NULL dispatch in the job loop   */
+  nx_ob423_install(ub);      /* #423: NULL lazy-init target in the reader   */
   nx_arclist_install(ub);    /* #392/#393: code / unreadable slot in the scan */
   nx_b415_install(ub);       /* #415: Allocate() returned NULL in the builder */
   nx_sz416_install(ub);      /* #416: NULL vector base before the memset */
