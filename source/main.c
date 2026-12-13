@@ -1180,6 +1180,18 @@ static fn_v        Unity_nativeApplicationUnload;
  * ------------------------------------------------------------------------- */
 volatile uint64_t nx_push_count, nx_sched_count, nx_complete_count;
 volatile uint64_t nx_ret_push, nx_ret_sched, nx_ret_complete;
+/* Build #428: the LAST job that entered push and schedule, with its two
+ * arguments and its caller.
+ *
+ * runs/b427 froze 3 s after frame 1 with the job queue stuck: snoop printed
+ * the same line 114 times (push=68 sched=69 compl=0 count=2, heap 1916/71 MB),
+ * so no job was ever completed after the first burst. The counters alone say
+ * a job is pending but not WHICH one, so this stores x0/x1/x30 (first two
+ * arguments + return address) of the last push and the last schedule. Those
+ * three stores are plain stp/str into .bss: no locks, no calls, so the
+ * trampoline still costs the same and cannot deadlock. The snoop thread
+ * resolves each word to module+offset when it prints [js428]. */
+volatile uint64_t nx_js428_push[3], nx_js428_sched[3];
 
 __attribute__((naked)) static void nx_tramp_push(void) {
   __asm__ volatile(
@@ -1190,6 +1202,10 @@ __attribute__((naked)) static void nx_tramp_push(void) {
     "add x17, x17, #1\n"
     "stlxr w15, x17, [x16]\n"
     "cbnz w15, .Lnx_inc_push\n"
+    "adrp x16, nx_js428_push\n"        /* #428: remember this job */
+    "add x16, x16, :lo12:nx_js428_push\n"
+    "stp x0, x1, [x16]\n"
+    "str x30, [x16, #16]\n"
     "stp x29, x30, [sp, #-0x60]!\n"   /* displaced from 0x121c744 */
     "stp x28, x27, [sp, #0x10]\n"
     "stp x26, x25, [sp, #0x20]\n"
@@ -1209,6 +1225,10 @@ __attribute__((naked)) static void nx_tramp_schedule(void) {
     "add x17, x17, #1\n"
     "stlxr w15, x17, [x16]\n"
     "cbnz w15, .Lnx_inc_sched\n"
+    "adrp x16, nx_js428_sched\n"       /* #428: remember this job */
+    "add x16, x16, :lo12:nx_js428_sched\n"
+    "stp x0, x1, [x16]\n"
+    "str x30, [x16, #16]\n"
     "sub sp, sp, #0xa0\n"             /* displaced from 0x1219f18 */
     "stp x30, x27, [sp, #0x50]\n"
     "stp x26, x25, [sp, #0x60]\n"
@@ -1456,6 +1476,48 @@ static void *nx_reg365_thread(void *arg) {  const uintptr_t ub = (uintptr_t)arg;
   return NULL;
 }
 
+/* Build #428: print the last job push/schedule and, while jobs are pending,
+ * the raw words of the queue header, its implementation and the js2 object.
+ * Reads are probed with nx365_readable(), so a stale pointer cannot fault the
+ * snoop thread. Output goes to snoop.log, the channel that keeps working. */
+static void js428_sym(char *b, size_t n, uint64_t a) {
+  if (!a) { snprintf(b, n, "0"); return; }
+  so_module *m = so_find_module_by_addr((const void *)(uintptr_t)a);
+  if (m)
+    snprintf(b, n, "%.20s+0x%llx", m->name,
+             (unsigned long long)(a - (uint64_t)(uintptr_t)m->load_virtbase));
+  else
+    snprintf(b, n, "0x%llx", (unsigned long long)a);
+}
+static void js428_words(FILE *f, const char *tag, uintptr_t p, int n) {
+  if (!p || (p & 7u)) return;
+  fprintf(f, "[js428] %s", tag);
+  for (int i = 0; i < n; i++) {
+    uint64_t v = 0;
+    if (nx365_readable(p + 8u * (uintptr_t)i, 8)) v = *(volatile uint64_t *)(p + 8u * (uintptr_t)i);
+    fprintf(f, " %llx", (unsigned long long)v);
+  }
+  fprintf(f, "\n");
+}
+static void js428_dump(FILE *f, void *qptr, int32_t count, void *impl, void *js2) {
+  if (!f) return;
+  char a[48], b[48], c[48], d[48], e[48], g[48];
+  js428_sym(a, sizeof a, nx_js428_push[0]);
+  js428_sym(b, sizeof b, nx_js428_push[1]);
+  js428_sym(c, sizeof c, nx_js428_push[2]);
+  js428_sym(d, sizeof d, nx_js428_sched[0]);
+  js428_sym(e, sizeof e, nx_js428_sched[1]);
+  js428_sym(g, sizeof g, nx_js428_sched[2]);
+  fprintf(f, "[js428] push x0=%s x1=%s lr=%s | sched x0=%s x1=%s lr=%s count=%d\n",
+          a, b, c, d, e, g, (int)count);
+  if (count > 0) {
+    js428_words(f, "q", (uintptr_t)qptr, 12);
+    js428_words(f, "impl", (uintptr_t)impl + 64u, 12);
+    js428_words(f, "js2", (uintptr_t)js2, 8);
+  }
+  fflush(f);
+}
+
 static void *nx_jobsnoop_thread(void *arg) {
   (void)arg;
   while (!unity_mod.load_virtbase) sleep(1);
@@ -1588,6 +1650,8 @@ static void *nx_jobsnoop_thread(void *arg) {
        * thread sleeps where and whether its wakeup was lost. */
       diag426_dump(sf);
       { extern void futex_dump_slots(FILE *f); futex_dump_slots(sf); }
+      /* #428: which job is still pending in the frozen queue. */
+      js428_dump(sf, qptr, count, impl, js2);
     }
     sleep(5);
   }
