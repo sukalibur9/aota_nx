@@ -2460,9 +2460,18 @@ static unsigned g_c288_req, g_c288_oc, g_c288_arena, g_c288_fb, g_c288_null;
  * and the fourth -- the 9th 256 MB reserve of the run -- was refused at
  * 957/1024 MB even though only 768 MB of heap were really held. Unity then
  * printed "System out of memory!" at 256B and faulted at libunity+0xcedaa0.
- * #413 demand was 9 x 256 MB reserves + 3 x 64 MB: 5+3 served, the 9th failed. */
+ * #413 demand was 9 x 256 MB reserves + 3 x 64 MB: 5+3 served, the 9th failed.
+ * #425: 1024 -> 1280 MB (five 256 MB blocks). #424 asked for TEN 256 MB reserves
+ * (5 window + 4 fallback = 1024 MB, budget exactly full), so the 10th got
+ * `[oc413] ... over heap-fallback budget (1024/1024 MB) -> MAP_FAILED` and Unity
+ * printed "Could not allocate memory: System out of memory!" at 176 B and then
+ * wrote through a NULL storage pointer. The budget was the only thing that
+ * refused: newlib's arena was at `heap=1833/13 MB` with ~950 MB of brk room left
+ * below the 2800 MB fake_heap_end, so a fifth 256 MB block (real heap pages) is
+ * affordable. Keep the cap at 5 blocks and watch `brk-room` in the [oc413] line:
+ * if it drops near zero, the fallback must go back down, not up. */
 #ifndef OC413_FALLBACK_MAX_MB
-#define OC413_FALLBACK_MAX_MB 1024u
+#define OC413_FALLBACK_MAX_MB 1280u
 #endif
 static unsigned g_oc413_fb_blocks, g_oc413_fb_mb;
 
@@ -3824,10 +3833,16 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
       }
       __atomic_add_fetch(&g_oc413_fb_mb, mb413_real, __ATOMIC_RELAXED);
       unsigned n413 = __atomic_add_fetch(&g_oc413_fb_blocks, 1, __ATOMIC_RELAXED);
-      debugPrintf("[oc413] no window slot for %u MB over-map -> heap fallback #%u "
-                  "(budget %u/%u MB, block %u MB) lr=%p\n", mb413, n413,
-                  used413 + mb413_real, (unsigned)OC413_FALLBACK_MAX_MB, mb413_real,
-                  __builtin_return_address(0));
+      {
+        extern char *fake_heap_end;   /* main.c: end of the newlib arena */
+        const uintptr_t brk425 = (uintptr_t)sbrk(0);
+        const unsigned long room425 = (fake_heap_end && brk425)
+            ? (unsigned long)(((uintptr_t)fake_heap_end - brk425) >> 20) : 0ul;
+        debugPrintf("[oc413] no window slot for %u MB over-map -> heap fallback #%u "
+                    "(budget %u/%u MB, block %u MB, brk-room %lu MB) lr=%p\n", mb413, n413,
+                    used413 + mb413_real, (unsigned)OC413_FALLBACK_MAX_MB, mb413_real,
+                    room425, __builtin_return_address(0));
+      }
       c413q = mb413_real;
     } else {
       debugPrintf("[mmap] OC window full for %u MB -> heap-backed arena\n",
