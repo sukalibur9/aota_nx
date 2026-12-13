@@ -51,6 +51,59 @@ static const Il2CppImage *(*r_asm_image)(const Il2CppAssembly *);
  * of classes; a flood would push the useful first hits out of the ring. */
 static int g_budget = 500;
 
+/* ---- #424: keep watching after the scene load starts -------------------
+ * Why: #423's log has exactly 500 [api418] lines and the LAST one is at line
+ * 4245, while frame 1 starts at line 4450. The budget was spent during boot,
+ * so "Unity never asked il2cpp for a game class" (#418) was never actually
+ * observed -- the recorder was simply silent by then. #424 arms a fresh
+ * budget right before frame 1's nativeRender (nx_api424_arm), keeps a per-image
+ * tally that survives the line budget, and prints the caller (lr) so the engine
+ * function that asks is named. */
+static volatile int g_armed;
+static int g_boot_budget = 240;
+static int g_scene_budget = 1500;
+static unsigned g_scene_calls;
+static unsigned g_image_class_calls;
+
+#define TALLY_MAX 12
+static struct { const char *name; unsigned calls, hits, misses; } g_tally[TALLY_MAX];
+static int g_tally_n;
+
+void nx_api424_arm(void) {
+  g_armed = 1;
+  debugPrintf("[api424] armed before frame 1: class_from_name budget %d lines, tally on\n",
+              g_scene_budget);
+}
+
+static void api_tally(const char *iname, int hit) {
+  for (int i = 0; i < g_tally_n; i++) {
+    if (g_tally[i].name == iname || (g_tally[i].name && iname &&
+                                     !strcmp(g_tally[i].name, iname))) {
+      g_tally[i].calls++;
+      if (hit) g_tally[i].hits++; else g_tally[i].misses++;
+      return;
+    }
+  }
+  if (g_tally_n < TALLY_MAX) {
+    g_tally[g_tally_n].name = iname;
+    g_tally[g_tally_n].calls = 1;
+    g_tally[g_tally_n].hits = hit ? 1u : 0u;
+    g_tally[g_tally_n].misses = hit ? 0u : 1u;
+    g_tally_n++;
+    debugPrintf("[api424] new image \"%s\" (tally slot %d, image_get_class calls so far %u)\n",
+                iname ? iname : "?", g_tally_n - 1, g_image_class_calls);
+  }
+}
+
+static void api_dump_tally(void) {
+  for (int i = 0; i < g_tally_n; i++)
+    debugPrintf("[api424] tally img=\"%s\" calls=%u hits=%u misses=%u\n",
+                g_tally[i].name ? g_tally[i].name : "?",
+                g_tally[i].calls, g_tally[i].hits, g_tally[i].misses);
+  debugPrintf("[api424] tally total class_from_name=%u image_get_class=%u\n",
+              g_scene_calls, g_image_class_calls);
+}
+
 static void *res(const char *n, void **slot) {
   if (!*slot) *slot = so_resolve_external(n);
   return *slot;
@@ -68,9 +121,22 @@ static const char *img_name(const Il2CppImage *img) {
 static void *w_class_from_name(const Il2CppImage *img, const char *ns, const char *name) {
   const char *iname = img_name(img);
   void *c = r_class_from_name ? r_class_from_name(img, ns, name) : NULL;
-  if (g_budget-- > 0)
+  if (g_armed) {
+    /* #424: the scene-load phase. Every call is data: a miss with the right
+     * assembly/namespace/name means il2cpp refused, a name Unity never sends
+     * means the MonoScript never reached the lookup. */
+    unsigned n = ++g_scene_calls;
+    api_tally(iname, c != NULL);
+    if (g_scene_budget-- > 0)
+      debugPrintf("[api424] #%u class_from_name img=\"%s\" ns=\"%s\" name=\"%s\" "
+                  "-> %p lr=%p\n",
+                  n, iname, ns ? ns : "", name ? name : "", c,
+                  __builtin_return_address(0));
+    if ((n & 255) == 0) api_dump_tally();
+  } else if (g_boot_budget-- > 0) {
     debugPrintf("[api418] class_from_name img=\"%s\" ns=\"%s\" name=\"%s\" -> %p\n",
                 iname, ns ? ns : "", name ? name : "", c);
+  }
   return c;
 }
 
@@ -90,6 +156,7 @@ static size_t w_class_count(const Il2CppImage *img) {
 
 static const Il2CppClass *w_image_class(const Il2CppImage *img, size_t idx) {
   const Il2CppClass *c = r_image_get_class ? r_image_get_class(img, idx) : NULL;
+  g_image_class_calls++;
   if (g_budget-- > 0) {
     const char *cn = (c && res("il2cpp_class_get_name", (void **)&r_class_get_name))
                        ? r_class_get_name(c) : "(nil)";

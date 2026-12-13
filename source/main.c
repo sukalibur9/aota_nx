@@ -6399,6 +6399,10 @@ int main(int argc, char *argv[]) {
      * writes and fsyncs its own fd, so these two lines survive a hang. */
     if (frame == 0) xd_stage("stage:render0-call");
     nx_asmprobe(frame);   /* #417: one-shot il2cpp assembly census, frame 1 */
+    /* #424: switch the il2cpp API recorder to its scene-load budget here.
+     * #423 showed every [api418] line was spent before this point, so the
+     * recorder was silent while the missing-script errors were printed. */
+    { extern void nx_api424_arm(void); if (frame == 1) nx_api424_arm(); }
     debugPrintf("[render] nativeRender frame=%d calling...\n", frame);
     int render_ret = Unity_nativeRender(fake_env, fake_unityplayer_thiz);
     if (frame == 0) xd_stage("stage:render0-returned");
