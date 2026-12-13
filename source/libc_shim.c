@@ -350,6 +350,47 @@ static futex_slot_t *futex_slot_find(volatile int32_t *uaddr) {
   return s;
 }
 
+/* Build #426: who is still waiting, and what the word holds now.
+ *
+ * runs/b425 froze with frame 1 inside nativeRender and no crash: snoop
+ * counters and heap stopped moving, so no thread made progress. The last
+ * debug lines are futex waits ([futex] WAIT tid=716 val=-8388607) and a
+ * semaphore post loop from Loading.PreloadManager (tid=715). A wait whose
+ * word already changed is a lost wakeup in this emulation, not a game bug,
+ * and the log cannot tell those apart. This dump (snoop thread, every 5 s)
+ * prints every slot with a live waiter: address, the value IN the word right
+ * now, generation, waiter count and consecutive fake-wakes. A waiter whose
+ * word no longer equals what it waited for should have been woken -- compare
+ * [futex] WAIT val= with the printed val=. */
+void futex_dump_slots(FILE *f) {
+  if (!f) return;
+  int shown = 0, total = 0;
+  for (int i = 0; i < FUTEX_SLOTS && shown < 32; i++) {
+    if (!futex_slots[i].uaddr || futex_slots[i].refcount <= 0) continue;
+    total++;
+    int32_t val = 0; int readable = 0;
+    { MemoryInfo mi; u32 pi;
+      if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, futex_slots[i].uaddr)) &&
+          (mi.perm & Perm_R)) {
+        val = *(volatile int32_t *)futex_slots[i].uaddr;
+        readable = 1;
+      } }
+    if (readable)
+      fprintf(f, "[fx426] ua=0x%llx val=%d gen=%llu waiters=%d fakewake=%u\n",
+              (unsigned long long)futex_slots[i].uaddr, (int)val,
+              (unsigned long long)futex_slots[i].gen,
+              futex_slots[i].refcount, futex_slots[i].fakewake);
+    else
+      fprintf(f, "[fx426] ua=0x%llx val=unreadable gen=%llu waiters=%d fakewake=%u\n",
+              (unsigned long long)futex_slots[i].uaddr,
+              (unsigned long long)futex_slots[i].gen,
+              futex_slots[i].refcount, futex_slots[i].fakewake);
+    shown++;
+  }
+  fprintf(f, "[fx426] active=%d shown=%d\n", total, shown);
+  fflush(f);
+}
+
 /* Build #288: how many consecutive fake-wakes on one address we tolerate
  * before reporting a real timeout instead of an invented "woken". 16 x 10 ms
  * = 160 ms: long enough that a merely delayed producer still wins the race,

@@ -1583,6 +1583,11 @@ static void *nx_jobsnoop_thread(void *arg) {
       /* #402: main thread's call chain, read from its stack without pausing
        * it (pause would risk wedging fsdev, #304). */
       diag402_dump(sf);
+      /* #426: same scan for EVERY engine thread stack we handed out, plus the
+       * fake-futex slots that still have waiters. Together they say which
+       * thread sleeps where and whether its wakeup was lost. */
+      diag426_dump(sf);
+      { extern void futex_dump_slots(FILE *f); futex_dump_slots(sf); }
     }
     sleep(5);
   }

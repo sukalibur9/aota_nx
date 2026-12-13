@@ -105,6 +105,12 @@ const char *diag_self_name(void);
  * thread, the only channel that still writes after the stdio/fs path wedges. */
 void diag402_dump(FILE *f);
 
+/* Build #426: remember every intercepted thread stack (buf..top) so the snoop
+ * thread can scan all of them for return addresses at a stall, and print them.
+ * See the long comment in diag.c. */
+void diag426_add_stack(void *buf, void *top);
+void diag426_dump(FILE *f);
+
 /* Build #329: set by the wedge catcher just before it faults on purpose, so the
  * exception handler skips its fs-based dump and re-raises straight away. The
  * resulting Atmosphere creport (written by another process) is the only dump

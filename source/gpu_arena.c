@@ -3134,6 +3134,8 @@ __attribute__((used)) void createthread185_log_create(void *entry, void *arg, vo
     void *buf = __real_memalign(0x1000, 0x40000);
     if (buf) {
       createthread196_stack_top = (uintptr_t)buf + 0x40000;
+      /* #426: the snoop thread scans these stacks at a stall (see diag.c). */
+      diag426_add_stack(buf, (void *)createthread196_stack_top);
       debugPrintf("[stack268] fresh stack buffer=%p top=%p (n=%u)\n",
                   buf, (void *)createthread196_stack_top, createthread185_n);
     } else {

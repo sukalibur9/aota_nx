@@ -995,6 +995,63 @@ void diag402_dump(FILE *f) {
   }
 }
 
+/* ------------------------------------------------------------------ #426
+ * Every engine thread's stack, scanned without pausing anyone.
+ *
+ * runs/b425 froze with frame 1 still inside nativeRender: the whole process
+ * stopped (snoop counters frozen, heap 1920/82 MB) and only the snoop thread
+ * kept writing. The main-thread scan (#402) says the main thread sits in a
+ * deep libil2cpp chain, but not what the other 25 threads wait on, so the
+ * deadlock cannot be named. Each intercepted CreateThread gets its own 256 KB
+ * buffer (gpu_arena.c, #268), so its stack range is known at create time.
+ * Here we remember each range and, on the snoop thread, walk it for return
+ * addresses exactly like stk402_scan. Printed innermost first: for a parked
+ * thread that is the call that is not returning, i.e. the wait it sleeps in.
+ */
+#define DIAG426_MAX 40
+static struct { void *buf; uintptr_t top; } g_thr426[DIAG426_MAX];
+static unsigned g_thr426_n;
+
+void diag426_add_stack(void *buf, void *top) {
+  if (!buf || !top || g_thr426_n >= DIAG426_MAX) return;
+  g_thr426[g_thr426_n].buf = buf;
+  g_thr426[g_thr426_n].top = (uintptr_t)top;
+  g_thr426_n++;
+}
+
+void diag426_dump(FILE *f) {
+  if (!f) return;
+  fprintf(f, "[thr426] stacks=%u\n", g_thr426_n);
+  for (unsigned s = 0; s < g_thr426_n; s++) {
+    uintptr_t top = g_thr426[s].top & ~7ull;
+    uintptr_t lo = (uintptr_t)g_thr426[s].buf;
+    if (!lo || top <= lo + 0x1000) continue;
+    if (top - lo > 0x40000ull) lo = top - 0x40000ull;   /* 256 KB buffer */
+    int shown = 0;
+    for (uintptr_t a = lo; a + 8 <= top && shown < 10; a += 8) {
+      uint64_t v = *(const uint64_t *)a;
+      if (v < 0x1000 || (v & 3)) continue;
+      if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
+      { MemoryInfo pmi; u32 ppi;
+        if (R_FAILED(svcQueryMemory(&pmi, &ppi, v - 4)) || !(pmi.perm & Perm_R))
+          continue; }
+      uint32_t prev = *(const uint32_t *)(uintptr_t)(v - 4);
+      int is_bl  = (prev & 0xFC000000u) == 0x94000000u;
+      int is_blr = (prev & 0xFFFFFC1Fu) == 0xD63F0000u;
+      if (!is_bl && !is_blr) continue;
+      { char nm[40];
+        resolve_addr(nm, sizeof nm, v);
+        fprintf(f, "[thr426] s%02u #%d d=0x%05llx %s\n", s, shown,
+                (unsigned long long)(top - a), nm); }
+      shown++;
+    }
+    if (!shown) fprintf(f, "[thr426] s%02u buf=0x%llx top=0x%llx no-frames\n",
+                        s, (unsigned long long)(uintptr_t)g_thr426[s].buf,
+                        (unsigned long long)top);
+  }
+  fflush(f);
+}
+
 static void wedge330_main(void *unused) {
   (void)unused;
   uint64_t last_change = now_tick();
