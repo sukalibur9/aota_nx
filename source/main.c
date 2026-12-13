@@ -2464,6 +2464,122 @@ static void nx_as420_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #427: a string assign built from a garbage length (0x583f38).
+ *
+ * runs/b426log (xdraw.log):
+ *   [xd] desc=0x101 pc=sdmc:/switch/aota/libunity.so+0x583f50 far=0 esr=92000045
+ *   [xd] lr=sdmc:/switch/aota/libunity.so+0x583f50
+ *   [xd] ins-4 ...+0x583f4c: 9444326d   bl memcpy@plt
+ *   [xd] ins+0 ...+0x583f50: 38356aff   strb wzr,[x23, x21]
+ *   [xd] x20 00000000656d6167   ("game" -- a word of text, not a length)
+ *   [xd] x21 0  x23 0
+ * pc == lr because memcpy returned: the fault is the NUL write right after it.
+ * x23 is the buffer the stock code allocated at 0x583f3c (`bl 0x122bb3c`) and
+ * it is NULL, while x20 -- the length the caller asked for -- holds ASCII
+ * "game". So the reader handed this string the 4 bytes it read from a stream
+ * that is out of step; the allocation of 0x656d6167 bytes fails, and the stock
+ * epilogue then writes a terminator through a NULL pointer.
+ *
+ * The desync itself is already named in the same log:
+ *   Unity: A scripted object (probably Rewired.Data.Mapping.HardwareJoystickMap?)
+ *     has a different serialization layout when loading.
+ *     (Read 980 bytes but expected 5284 bytes)
+ *   Unity: The file '.../sharedassets0.assets' is corrupted! [Position out of bounds!]
+ * and the #401 guard right after it reads a count of 0x206e6f69 ("ion ").
+ * #401/#416/#420 cover the array sites; this one is the string site, so the
+ * same rule is applied here: a length that no string in this game can have, or
+ * an allocation that returns NULL, leaves the destination string untouched
+ * (`b 0x583ee8`, the stock epilogue that returns x19) instead of faulting.
+ * Ordinary lengths replay the four displaced words, the `bl` via blr.
+ * Verify-first: the four words at 0x583f38 are compared before patching.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ss427_cont;    /* -> libunity+0x583f48 */
+volatile uint64_t nx_ss427_nop;     /* -> libunity+0x583ee8 (mov x0,x19; epilogue) */
+volatile uint64_t nx_ss427_alloc;   /* -> libunity+0x122bb3c */
+__attribute__((used)) static uint64_t nx_ss427_hits;
+__attribute__((used, noinline)) static void nx_ss427_bad(uint64_t str, uint64_t len,
+                                                         unsigned why) {
+  uint64_t n = ++nx_ss427_hits;
+  if (n > 8 && (n & 63u)) return;
+  debugPrintf("[ss427] %s #%llu len=0x%llx (%u MB) str=0x%llx -> string kept unchanged\n",
+              why == 1u ? "implausible string length" : "string buffer alloc returned NULL",
+              (unsigned long long)n, (unsigned long long)len, (unsigned)len,
+              (unsigned long long)str);
+}
+__attribute__((naked)) static void nx_tramp_ss427(void) {
+  __asm__ volatile(
+    "csel x22, x19, x9, cc\n"            /* displaced stock 0x583f38 (flags live) */
+    "stp x0, x1, [sp, #-64]!\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "movz w16, #0x400, lsl #16\n"        /* 64 MB: no string here is that long */
+    "cmp x20, x16\n"
+    "b.hs 2f\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldr x1, [sp, #8]\n"
+    "ldr x0, [sp]\n"
+    "ldr x30, [sp, #48]\n"
+    "adrp x16, nx_ss427_alloc\n"
+    "ldr x16, [x16, :lo12:nx_ss427_alloc]\n"
+    "blr x16\n"                          /* displaced stock 0x583f3c */
+    "add sp, sp, #64\n"
+    "cbz x0, 3f\n"
+    "mov x1, x22\n"                      /* displaced stock 0x583f40 */
+    "mov x2, x21\n"                      /* displaced stock 0x583f44 */
+    "adrp x16, nx_ss427_cont\n"
+    "ldr x16, [x16, :lo12:nx_ss427_cont]\n"
+    "br x16\n"                           /* -> 0x583f48 (stock memcpy + NUL) */
+    "2:\n"
+    "add sp, sp, #64\n"
+    "mov x0, x19\n"
+    "mov x1, x20\n"
+    "mov w2, #1\n"
+    "adrp x16, nx_ss427_bad\n"
+    "add x16, x16, :lo12:nx_ss427_bad\n"
+    "blr x16\n"
+    "b 4f\n"
+    "3:\n"
+    "mov x0, x19\n"
+    "mov x1, x20\n"
+    "mov w2, #2\n"
+    "adrp x16, nx_ss427_bad\n"
+    "add x16, x16, :lo12:nx_ss427_bad\n"
+    "blr x16\n"
+    "4:\n"
+    "adrp x16, nx_ss427_nop\n"
+    "ldr x16, [x16, :lo12:nx_ss427_nop]\n"
+    "br x16\n"                           /* -> 0x583ee8, stock epilogue */
+  );
+}
+#define NX_SS427_VA 0x583f38u
+static void nx_ss427_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x9a893276u, 0x94329f00u, 0xaa1603e1u, 0xaa1503e2u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_SS427_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[ss427] SKIP: string assign site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ss427_cont = ub + 0x583f48u;
+  nx_ss427_nop = ub + 0x583ee8u;
+  nx_ss427_alloc = ub + 0x122bb3cu;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_ss427,
+    (uint32_t)((uintptr_t)nx_tramp_ss427 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_SS427_VA), patch, sizeof patch);
+  debugPrintf("[ss427] hooked string assign @ %p -> tramp %p cont %p nop %p alloc %p\n",
+              (void *)(ub + NX_SS427_VA), (void *)nx_tramp_ss427,
+              (void *)nx_ss427_cont, (void *)nx_ss427_nop, (void *)nx_ss427_alloc);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #421: what does an object look like when its script class is NULL?
  *
  * #420 removed the last crash (the memcpy guard never fired and no fault
@@ -4660,6 +4776,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_arclist_install(ub);    /* #392/#393: code / unreadable slot in the scan */
   nx_b415_install(ub);       /* #415: Allocate() returned NULL in the builder */
   nx_sz416_install(ub);      /* #416: NULL vector base before the memset */
+  nx_ss427_install(ub);      /* #427: string assign from a garbage length */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
