@@ -583,6 +583,92 @@ static void dump_thread_context(const char *name, const ThreadContext *ctx) {
   }
 }
 
+/* ------------------------------------------------------------------ #432
+ * The snoop thread is the ONE channel that outlived every freeze (#430: 120
+ * cycles over ~10 min; #431: 141 cycles while every other channel stopped at
+ * cycle 2). The #431 stage words prove why the others are useless here: they
+ * are not blocked in a write -- sentinel and alive2 both sit at stage 12
+ * ("write returned") with their lifebeat frozen, the watchdog at 21 and the
+ * catcher at 10, i.e. all four stopped being scheduled within ~5-7 s, long
+ * before any of them could fault. So the stall catcher can never produce the
+ * creport that lists every thread's PC.
+ *
+ * Therefore THIS thread does the job. It reads every thread's context and
+ * stack with svcGetThreadContext3 ONLY -- no svcSetThreadActivity anywhere, so
+ * it can never repeat #304's mistake (pausing a thread inside an fs IPC wedges
+ * fsdev for the rest of the process). A thread still running simply has no
+ * context to report; that is stated, never forced. When main.c sees the same
+ * signature for several cycles it writes this dump to snoop.log, flushes it,
+ * and then faults on purpose: Atmosphere's creport is a separate process with
+ * its own fs session, so it reports PC + stack for EVERY thread even when our
+ * fs path is dead.
+ */
+static int d432_is_ret(uint64_t v) {
+  if (!v) return 0;
+  { MemoryInfo mi; u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)(v - 4))) || !(mi.perm & Perm_R)) return 0; }
+  uint32_t prev = ((const uint32_t *)(uintptr_t)(v - 4))[0];
+  return ((prev & 0xFC000000u) == 0x94000000u) ||
+         ((prev & 0xFFFFFC1Fu) == 0xD63F0000u);
+}
+
+void diag432_dump_all(FILE *f) {
+  if (!f) return;
+  fprintf(f, "[d432] ---- every thread, pause-free (#304) ----\n");
+  for (int i = 0; i < DIAG_MAX_THREADS; i++) {
+    if (!g_threads[i].in_use || !g_threads[i].handle) continue;
+    if (g_threads[i].handle == threadGetCurHandle()) continue;
+    char nm[32];
+    memcpy(nm, g_threads[i].name, sizeof nm); nm[sizeof nm - 1] = 0;
+    ThreadContext c;
+    Result gr = svcGetThreadContext3(&c, g_threads[i].handle);
+    if (R_FAILED(gr)) {
+      fprintf(f, "[d432] %-24s tid=%llu kind=%s fs=%d%d(%.16s'%.48s'): "
+                 "no ctx rc=0x%x (still running)\n",
+              nm[0] ? nm : "?", (unsigned long long)g_threads[i].tid,
+              wait_kind_name(g_threads[i].wait_kind),
+              g_threads[i].in_fs, g_threads[i].fs_depth,
+              g_threads[i].fs_op, g_threads[i].fs_path, gr);
+      continue;
+    }
+    /* ThreadContext spells pc/sp/lr as one-word members in this libnx; the
+     * cast keeps this right whichever shape the installed header uses. */
+    uint64_t cpc = *(const uint64_t *)(const void *)&c.pc;
+    uint64_t clr = *(const uint64_t *)(const void *)&c.lr;
+    uint64_t csp = *(const uint64_t *)(const void *)&c.sp;
+    { char sp[48], sl[48];
+      resolve_addr(sp, sizeof sp, cpc);
+      resolve_addr(sl, sizeof sl, clr);
+      fprintf(f, "[d432] %-24s tid=%llu kind=%s pc=%s lr=%s sp=%llx\n",
+              nm[0] ? nm : "?", (unsigned long long)g_threads[i].tid,
+              wait_kind_name(g_threads[i].wait_kind), sp, sl,
+              (unsigned long long)csp); }
+    int printed = 0;
+    for (uint64_t a = csp; printed < 10 && a < csp + 0x4000ull; a += 8) {
+      { MemoryInfo mi; u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R)) break; }
+      uint64_t v = ((const uint64_t *)(uintptr_t)a)[0];
+      if (!d432_is_ret(v)) continue;
+      char r[48]; resolve_addr(r, sizeof r, v);
+      fprintf(f, "[d432]     ret@+0x%-5llx %s\n",
+              (unsigned long long)(a - csp), r);
+      printed++;
+    }
+  }
+  fflush(f);
+}
+
+/* Fault ON PURPOSE from the snoop thread, after its dump is flushed. No fs
+ * write happens here (g_wedge_break makes the exception handler re-raise at
+ * once, #329): creport is the only thing that survives a dead fs path. */
+void diag432_fault(unsigned long why) {
+  g_wedge_break = 1;
+  __asm__ volatile ("mov x0, %0\n\tmov x6, xzr\n\tstr xzr, [x6]\n\t"
+                    :: "r"(0x30343221ul | ((why & 0xfful) << 8))
+                    : "x0", "x6", "memory");
+  for (;;) svcSleepThread(1000000000ULL);
+}
+
 /* Pause just long enough to snapshot, RESUME before printing (so the watchdog
  * can't deadlock on a stdio/heap lock the paused thread was holding). */
 static void snapshot_thread(DiagThread *t) {

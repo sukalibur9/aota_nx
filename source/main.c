@@ -1579,6 +1579,15 @@ static void *nx_jobsnoop_thread(void *arg) {
   { pthread_t rt;
     if (pthread_create(&rt, NULL, nx_reg365_thread, (void *)ub) == 0)
       pthread_detach(rt); }
+  /* #432: the freeze detector lives HERE, on the one thread that survived
+   * every freeze. #431's stage words showed sentinel/alive2/wd/catcher all stop
+   * being scheduled ~5-7 s in (stage 12/21/10, lifebeat frozen), so the stall
+   * catcher can never reach its fault. This thread only needs to see the same
+   * progress signature for 4 cycles (20 s) with frame <= 1: then it writes
+   * diag432_dump_all() to snoop.log, flushes it, and faults -- creport carries
+   * PC+stack for every thread even with our fs path dead. */
+  uint64_t sig432 = 0;
+  int same432 = 0, fired432 = 0, last_frame432 = -999, framelo432 = 0;
   for (;;) {
     void *qptr = *(void *volatile *)(ub + NX_JS_VA_QUEUE);
     unsigned flag = *(volatile uint8_t *)(ub + NX_JS_VA_FLAG);
@@ -1658,6 +1667,35 @@ static void *nx_jobsnoop_thread(void *arg) {
      * inside one fs write; "lb= frozen" means the thread itself is gone. */
     char lb431[128]; lb431[0] = 0;
     { extern void diag431_beacons(char *, size_t); diag431_beacons(lb431, sizeof lb431); }
+    /* #432: is ANYTHING in this process still moving? frame + job counters +
+     * heap + produced/flushed bytes are read from RAM only, so this test keeps
+     * working after the fs path dies. */
+    {
+      uint64_t s = ((uint64_t)(unsigned)diag_frame_now() << 56) ^
+                   ((uint64_t)(unsigned)count << 44) ^
+                   (nx_push_count << 36) ^ (nx_complete_count << 28) ^
+                   ((uint64_t)heap_used << 12) ^
+                   (uint64_t)(log_ring_queued() & 0xfffull) ^
+                   ((uint64_t)(log_flush_seq() & 0x7ffull) << 1);
+      int fr = diag_frame_now();
+      if (fr == last_frame432) framelo432++; else { framelo432 = 0; last_frame432 = fr; }
+      if (s == sig432) same432++; else { same432 = 0; sig432 = s; }
+      if (!fired432 && fr <= 1 && (same432 >= 3 || framelo432 >= 8)) {
+        fired432 = 1;
+        if (sf) {
+          fprintf(sf, "[d432] FROZEN: frame=%d same_sig=%d frame_still=%d "
+                      "count=%d push=%llu compl=%llu heap=%u/%u ring=%lu flush=%lu\n",
+                  fr, same432, framelo432, (int)count,
+                  (unsigned long long)nx_push_count,
+                  (unsigned long long)nx_complete_count, heap_used, heap_free,
+                  log_ring_queued(), log_flush_seq());
+          { extern void diag432_dump_all(FILE *); diag432_dump_all(sf); }
+          fflush(sf);
+        }
+        { extern void diag432_fault(unsigned long);
+          diag432_fault((unsigned long)((same432 & 0xff) | ((framelo432 & 0xff) << 8))); }
+      }
+    }
     unsigned fl431st = 0; long fl431last = 0;
     { extern void log431_flusher(unsigned *, long *); log431_flusher(&fl431st, &fl431last); }
     if (sf) {

@@ -111,6 +111,12 @@ void diag402_dump(FILE *f);
 void diag426_add_stack(void *buf, void *top);
 void diag426_dump(FILE *f);
 
+/* Build #432: the snoop thread -- the only channel that survived #430/#431 --
+ * dumps every thread's context and stack without ever pausing one (#304), and
+ * then faults on purpose so Atmosphere's creport lists all threads. */
+void diag432_dump_all(FILE *f);
+void diag432_fault(unsigned long why);
+
 /* Build #329: set by the wedge catcher just before it faults on purpose, so the
  * exception handler skips its fs-based dump and re-raises straight away. The
  * resulting Atmosphere creport (written by another process) is the only dump
