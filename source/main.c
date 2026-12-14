@@ -1191,7 +1191,7 @@ volatile uint64_t nx_ret_push, nx_ret_sched, nx_ret_complete;
  * three stores are plain stp/str into .bss: no locks, no calls, so the
  * trampoline still costs the same and cannot deadlock. The snoop thread
  * resolves each word to module+offset when it prints [js428]. */
-volatile uint64_t nx_js428_push[3], nx_js428_sched[3];
+volatile uint64_t nx_js428_push[5], nx_js428_sched[5];
 
 __attribute__((naked)) static void nx_tramp_push(void) {
   __asm__ volatile(
@@ -1205,7 +1205,8 @@ __attribute__((naked)) static void nx_tramp_push(void) {
     "adrp x16, nx_js428_push\n"        /* #428: remember this job */
     "add x16, x16, :lo12:nx_js428_push\n"
     "stp x0, x1, [x16]\n"
-    "str x30, [x16, #16]\n"
+    "stp x2, x3, [x16, #16]\n"        /* #430: wake target + generation */
+    "str x30, [x16, #32]\n"
     "stp x29, x30, [sp, #-0x60]!\n"   /* displaced from 0x121c744 */
     "stp x28, x27, [sp, #0x10]\n"
     "stp x26, x25, [sp, #0x20]\n"
@@ -1228,7 +1229,8 @@ __attribute__((naked)) static void nx_tramp_schedule(void) {
     "adrp x16, nx_js428_sched\n"       /* #428: remember this job */
     "add x16, x16, :lo12:nx_js428_sched\n"
     "stp x0, x1, [x16]\n"
-    "str x30, [x16, #16]\n"
+    "stp x2, x3, [x16, #16]\n"        /* #430 */
+    "str x30, [x16, #32]\n"
     "sub sp, sp, #0xa0\n"             /* displaced from 0x1219f18 */
     "stp x30, x27, [sp, #0x50]\n"
     "stp x26, x25, [sp, #0x60]\n"
@@ -1505,12 +1507,36 @@ static void js428_dump(FILE *f, void *qptr, int32_t count, void *impl, void *js2
   char a[48], b[48], c[48], d[48], e[48], g[48];
   js428_sym(a, sizeof a, nx_js428_push[0]);
   js428_sym(b, sizeof b, nx_js428_push[1]);
-  js428_sym(c, sizeof c, nx_js428_push[2]);
+  js428_sym(c, sizeof c, nx_js428_push[4]);
   js428_sym(d, sizeof d, nx_js428_sched[0]);
   js428_sym(e, sizeof e, nx_js428_sched[1]);
-  js428_sym(g, sizeof g, nx_js428_sched[2]);
+  js428_sym(g, sizeof g, nx_js428_sched[4]);
   fprintf(f, "[js429] push x0=%s x1=%s lr=%s | sched x0=%s x1=%s lr=%s count=%d\n",
           a, b, c, d, e, g, (int)count);
+  /* #430: push's x2 is the futex target the engine wakes (libunity+0x121c838
+   * -> futex_wake(x2, 1)) and x3 is the (generation<<32 | job) token the wake
+   * is conditional on ([push_x0+0x40] == low32(x3), 0x121c830). Both are
+   * printed DEAD: they are the last push before the freeze, which is the one
+   * whose wake the workers never got. */
+  {
+    char i2[48], j2[48];
+    js428_sym(i2, sizeof i2, nx_js428_push[2]);
+    js428_sym(j2, sizeof j2, nx_js428_sched[2]);
+    fprintf(f, "[js430] push x2=%s x3hi=%llx x3lo=%llx | sched x2=%s x3hi=%llx x3lo=%llx"
+               " | push_arg0+0x40=%llx\n",
+            i2,
+            (unsigned long long)(nx_js428_push[3] >> 32),
+            (unsigned long long)(nx_js428_push[3] & 0xffffffffu),
+            j2,
+            (unsigned long long)(nx_js428_sched[3] >> 32),
+            (unsigned long long)(nx_js428_sched[3] & 0xffffffffu),
+            (unsigned long long)((nx_js428_push[0] && !(nx_js428_push[0] & 7u) &&
+                                  nx365_readable(nx_js428_push[0] + 0x40u, 8))
+                                 ? *(volatile uint64_t *)(nx_js428_push[0] + 0x40u) : 0));
+    /* #430: the object push was told to wake, and the callback word it calls
+     * at +56 before queueing (0x121c790). */
+    js428_words(f, "wakeobj", (uintptr_t)nx_js428_push[2], 14);
+  }
   if (count > 0) {
     /* #429: #428 named the queue (push x0 == impl) but not the job. Unity's
      * push (libunity+0x121c744) indexes 64-byte job records from [queue+8] by

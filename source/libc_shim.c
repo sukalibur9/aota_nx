@@ -291,6 +291,21 @@ typedef struct {
   u64 gen;          // bumped under m on every FUTEX_WAKE for uaddr
   int refcount;     // waiters currently attached
   unsigned fakewake; // #288: consecutive fake-wakes with no genuine pulse
+  /* Build #430: the value the last waiter asked to be woken from, its tid and
+   * how many FUTEX_WAKE calls ever reached this address. runs/b429 froze with
+   * 25 threads asleep on 25 different words, every one of them holding
+   * 0xFF80xxxx (a claimed job-queue lock, see libunity+0x121b77c), gen==0 (no
+   * wake ever delivered) while 15 finished jobs waited in the queue ring
+   * (head=0 tail=15). The pair exp/now separates the two possible causes:
+   *   exp == now  -> genuine deadlock: the lock holder never released, so no
+   *                  wake was ever owed;
+   *   exp != now  -> our emulation lost the wake (the word changed and the
+   *                  waiter was not told).
+   * wakes==0 on a contended address says the producer never called futex
+   * WAKE at all, which points at the engine, not the shim. */
+  int wait_val;
+  int wait_tid;
+  unsigned wakes;
   fx_lock_t m;      // #289: CAS lock, was Mutex -- see the note above
   CondVar cv;       // signaled only for THIS uaddr
 } futex_slot_t;
@@ -376,15 +391,19 @@ void futex_dump_slots(FILE *f) {
         readable = 1;
       } }
     if (readable)
-      fprintf(f, "[fx426] ua=0x%llx val=%d gen=%llu waiters=%d fakewake=%u\n",
+      fprintf(f, "[fx426] ua=0x%llx val=%d exp=%d gen=%llu waiters=%d tid=%d wakes=%u fakewake=%u\n",
               (unsigned long long)futex_slots[i].uaddr, (int)val,
+              futex_slots[i].wait_val,
               (unsigned long long)futex_slots[i].gen,
-              futex_slots[i].refcount, futex_slots[i].fakewake);
+              futex_slots[i].refcount, futex_slots[i].wait_tid,
+              futex_slots[i].wakes, futex_slots[i].fakewake);
     else
-      fprintf(f, "[fx426] ua=0x%llx val=unreadable gen=%llu waiters=%d fakewake=%u\n",
+      fprintf(f, "[fx426] ua=0x%llx val=unreadable exp=%d gen=%llu waiters=%d tid=%d wakes=%u fakewake=%u\n",
               (unsigned long long)futex_slots[i].uaddr,
+              futex_slots[i].wait_val,
               (unsigned long long)futex_slots[i].gen,
-              futex_slots[i].refcount, futex_slots[i].fakewake);
+              futex_slots[i].refcount, futex_slots[i].wait_tid,
+              futex_slots[i].wakes, futex_slots[i].fakewake);
     shown++;
   }
   fprintf(f, "[fx426] active=%d shown=%d\n", total, shown);
@@ -729,6 +748,10 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
      * a value change that never happens. */
     {
       int slot_idx = (int)(s - futex_slots);
+      /* #430: remember what this waiter asked for, so [fx426] can compare it
+       * with the word's current value. Plain stores: the slot is held here. */
+      s->wait_val = val;
+      s->wait_tid = gettid_fake();
       static const volatile int *last_logged_ua = NULL;
       static int last_logged_val = 0;
       /* #320: this trace was written for the black-screen deadlock hunt and
@@ -1040,6 +1063,7 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
       fx_lock(&s->m);
       u64 gen_before = s->gen;
       s->gen++;
+      s->wakes++;       /* #430: a wake really reached this address */
       s->fakewake = 0;  /* #288: a real wake clears the consecutive-timeout count */
       condvarWakeAll(&s->cv);
       fx_unlock(&s->m);
