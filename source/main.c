@@ -1499,7 +1499,8 @@ static void js428_words(FILE *f, const char *tag, uintptr_t p, int n) {
   }
   fprintf(f, "\n");
 }
-static void js428_dump(FILE *f, void *qptr, int32_t count, void *impl, void *js2) {
+static void js428_dump(FILE *f, void *qptr, int32_t count, void *impl, void *js2,
+                       uint64_t q0) {
   if (!f) return;
   char a[48], b[48], c[48], d[48], e[48], g[48];
   js428_sym(a, sizeof a, nx_js428_push[0]);
@@ -1508,11 +1509,23 @@ static void js428_dump(FILE *f, void *qptr, int32_t count, void *impl, void *js2
   js428_sym(d, sizeof d, nx_js428_sched[0]);
   js428_sym(e, sizeof e, nx_js428_sched[1]);
   js428_sym(g, sizeof g, nx_js428_sched[2]);
-  fprintf(f, "[js428] push x0=%s x1=%s lr=%s | sched x0=%s x1=%s lr=%s count=%d\n",
+  fprintf(f, "[js429] push x0=%s x1=%s lr=%s | sched x0=%s x1=%s lr=%s count=%d\n",
           a, b, c, d, e, g, (int)count);
   if (count > 0) {
+    /* #429: #428 named the queue (push x0 == impl) but not the job. Unity's
+     * push (libunity+0x121c744) indexes 64-byte job records from [queue+8] by
+     * a 16-bit index, so push x1 should be such a record: its first words
+     * hold the job function + user data. The queue header words at +128/+192
+     * are the head/tail that push compares before it signals (0x121b7a0), and
+     * impl+64 is the semaphore whose value decides if a worker ever wakes. */
     js428_words(f, "q", (uintptr_t)qptr, 12);
-    js428_words(f, "impl", (uintptr_t)impl + 64u, 12);
+    js428_words(f, "impl", (uintptr_t)impl, 16);
+    js428_words(f, "impl+0x80", (uintptr_t)impl + 0x80u, 8);
+    js428_words(f, "impl+0xc0", (uintptr_t)impl + 0xc0u, 8);
+    js428_words(f, "sem", (uintptr_t)impl + 64u, 12);
+    js428_words(f, "qnode", (uintptr_t)q0, 16);
+    js428_words(f, "job", (uintptr_t)nx_js428_push[1], 16);
+    js428_words(f, "sjob", (uintptr_t)nx_js428_sched[1], 16);
     js428_words(f, "js2", (uintptr_t)js2, 8);
   }
   fflush(f);
@@ -1650,8 +1663,8 @@ static void *nx_jobsnoop_thread(void *arg) {
        * thread sleeps where and whether its wakeup was lost. */
       diag426_dump(sf);
       { extern void futex_dump_slots(FILE *f); futex_dump_slots(sf); }
-      /* #428: which job is still pending in the frozen queue. */
-      js428_dump(sf, qptr, count, impl, js2);
+      /* #428/#429: which job is still pending in the frozen queue. */
+      js428_dump(sf, qptr, count, impl, js2, q0);
     }
     sleep(5);
   }

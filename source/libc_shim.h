@@ -160,6 +160,13 @@ void apk314_mark(int fd);
 void apk314_clear(int fd);
 int  apk314_begin(const char *op, int fd, long long a, long long n);
 void apk314_done(int loud, const char *op, int fd, long long r);
+/* #429: exclusive access to a descriptor's own file position. Every fallback
+ * that cannot use the read cache (files > 8 MB, e.g. base.apk) does
+ * save/seek/read/restore on the descriptor, and fsdev short-reads force that to
+ * be a LOOP -- two threads looping on one descriptor append each other's bytes.
+ * Hold this across the whole sequence. */
+void plainpos_enter(void);
+void plainpos_leave(void);
 /* #314: log then terminate -- Unity ends the process silently on fatal init
  * errors, and that is indistinguishable from a wedge in the log. */
 void exit_logged(int code);

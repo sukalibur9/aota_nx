@@ -4532,6 +4532,30 @@ static uint8_t *rc_data;
  * a lost block there is "The resource Internal-ErrorShader.shader could not be
  * loaded from the resource file!". */
 static fx_lock_t rc_lock;
+/* Build #429: one lock for every fallback that has to use the DESCRIPTOR's own
+ * file position (lseek+read) on a file too big to cache, e.g. base.apk (fd 13,
+ * 636 MB). #428's debug.log shows two loader threads (tid 4784571 and 4981174)
+ * reading fd=13 at the same time, and both paths loop `read()` on the SHARED
+ * position: fsdev short-reads, so a 709250-byte read is many iterations, and
+ * another thread's lseek (= its own pread) lands between them. The bytes then
+ * come from the wrong offset -- exactly "Read 32 bytes but expected 528" plus
+ * every "referenced script ... missing". b361 never hit it because base.apk was
+ * still cached and served positionally under rc_lock. The engine's own
+ * lseek+read pairs cannot be serialised from here, but every sequence WE run
+ * can, so two of our readers can no longer steal each other's position. */
+static fx_lock_t plainpos_lock;
+static volatile unsigned plainpos_contend;
+/* #429: count the times two threads wanted the position at once -- that is the
+ * exact condition that corrupted the asset bytes, so the log must say it. */
+void plainpos_enter(void) {
+  if (!fx_trylock(&plainpos_lock)) {
+    unsigned c = __atomic_add_fetch(&plainpos_contend, 1, __ATOMIC_RELAXED);
+    if ((c & 31u) == 1u)
+      debugPrintf("[pp429] plain-position contention %u: two readers on one fd\n", c);
+    fx_lock(&plainpos_lock);
+  }
+}
+void plainpos_leave(void) { fx_unlock(&plainpos_lock); }
 static int      rc_state;               /* 0=untried 1=ready -1=disabled */
 static uint8_t  rc_cacheable[RC_MAXFD];
 static unsigned long rc_hits, rc_fills;
@@ -4665,12 +4689,15 @@ long read_fake(int fd, void *buf, size_t count) {
     snprintf(rop, sizeof rop, "read fd=%d", fd);
     diag_fs_enter(rop, "plain read");
   }
+  /* #429: hold the position for the WHOLE loop, not per read(). */
+  plainpos_enter();
   while (total < count) {
     long r = read(fd, (char *)buf + total, count - total);
-    if (r < 0) { if (total) break; diag_fs_leave(); return -1; }
+    if (r < 0) { if (total) break; plainpos_leave(); diag_fs_leave(); return -1; }
     if (r == 0) break; /* EOF */
     total += (size_t)r;
   }
+  plainpos_leave();
   diag_fs_leave();
   if (tr) apk314_done(tr, "read*", fd, (long long)total);
   apk395_bytes(fd, -1, (long long)count, buf, (long)total);                /* #395 */

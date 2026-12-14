@@ -604,9 +604,14 @@ static long pread_impl(int fd, void *buf, size_t n, long off) {
   int tr = apk314_is(fd) ? apk314_begin("pread", fd, (long long)off, (long long)n) : 0;
   { long got = rc_pread_pub(fd, buf, n, (unsigned long long)off);
     if (got >= 0) { if (tr) apk314_done(tr, "pread", fd, got); return got; } }
+  /* #429: the whole save/seek/read/restore sequence must be exclusive, or a
+   * second reader on the same descriptor (base.apk is read by two loader
+   * threads at once) seeks between our iterations and we append bytes from the
+   * wrong offset. See plainpos_lock in libc_shim.c. */
+  plainpos_enter();
   long cur = lseek(fd, 0, SEEK_CUR);
-  if (cur < 0) { if (tr) apk314_done(tr, "pread", fd, -1); return -1; }
-  if (lseek(fd, off, SEEK_SET) < 0) { if (tr) apk314_done(tr, "pread", fd, -1); return -1; }
+  if (cur < 0) { plainpos_leave(); if (tr) apk314_done(tr, "pread", fd, -1); return -1; }
+  if (lseek(fd, off, SEEK_SET) < 0) { plainpos_leave(); if (tr) apk314_done(tr, "pread", fd, -1); return -1; }
   size_t total = 0;
   /* #380: name this request for the watchdog. Run #379 could only say "inside
    * fs stat '/switch/aota'" for the WAITER; the holder of the fsdev lock was
@@ -624,6 +629,7 @@ static long pread_impl(int fd, void *buf, size_t n, long off) {
   }
   diag_fs_leave();
   lseek(fd, cur, SEEK_SET);
+  plainpos_leave();
   if (tr) apk314_done(tr, "pread", fd, (long long)total);
   watch_dump("pread", fd, (long)off, (long)n, buf, (long)total);
   return (long)total;
