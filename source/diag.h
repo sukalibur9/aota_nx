@@ -115,6 +115,8 @@ void diag426_dump(FILE *f);
  * dumps every thread's context and stack without ever pausing one (#304), and
  * then faults on purpose so Atmosphere's creport lists all threads. */
 void diag432_dump_all(FILE *f);
+/* #434: live pc of the Unity Main Thread (pause only while no thread is in fs). */
+void diag434_live_pc(FILE *f);
 void diag432_fault(unsigned long why);
 
 /* Build #329: set by the wedge catcher just before it faults on purpose, so the

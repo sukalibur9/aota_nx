@@ -658,6 +658,95 @@ void diag432_dump_all(FILE *f) {
   fflush(f);
 }
 
+/* ------------------------------------------------------------------ #434
+ * A LIVE pc for the Unity Main Thread -- the one thing no log has ever had.
+ *
+ * Test #432 and #433 faulted with the #432 detector and both creports report
+ * the SAME pc (libunity+0xe344c4), the same FP/LR and the same X0..X28 for the
+ * Unity Main Thread, even though the two builds differ in the futex poll. Two
+ * independent runs cannot land on the same instruction with the same heap
+ * pointer, so a creport's thread report for a thread that is still RUNNING is a
+ * stale kernel-saved context, not a live sample (only the crashed thread is
+ * live). Every "main thread is inside libunity+0xe344c4" reading since #432 is
+ * therefore unproven.
+ *
+ * #374 forbids pausing the main thread because a pause taken inside an fs IPC
+ * request wedges fsdev (#304), and #373 did pause inside fs. The judgement it
+ * used (`in_fs`/`fs_depth`, filled by the fs shim) is good when it is asked for
+ * the WHOLE registry: if no thread at all is inside an fs request at that
+ * instant, a pause cannot interrupt one. So: check every thread, pause the main
+ * thread only then, copy pc/lr/sp/fp/x0/x1/x19/x20 into locals, RESUME, and log
+ * afterwards (never I/O inside the paused window, #303). Three samples 150 ms
+ * apart settle "moving" vs "stuck": a live loop advances the pc, a converged
+ * wall repeats it. */
+static int d434_fs_busy(void) {
+  for (int i = 0; i < DIAG_MAX_THREADS; i++) {
+    if (!g_threads[i].in_use) continue;
+    if (g_threads[i].in_fs || g_threads[i].fs_depth > 0) return i + 1;
+  }
+  return 0;
+}
+
+void diag434_live_pc(FILE *f) {
+  if (!f) return;
+  int idx = -1;
+  for (int i = 0; i < DIAG_MAX_THREADS; i++) {
+    if (!g_threads[i].in_use || !g_threads[i].handle) continue;
+    if (!strstr(g_threads[i].name, "Main")) continue;
+    idx = i;
+    break;
+  }
+  if (idx < 0) { fprintf(f, "[d434] no Main thread in the registry\n"); return; }
+  DiagThread *t = &g_threads[idx];
+  fprintf(f, "[d434] ---- live pc of %s: pause/read/resume x3 ----\n",
+          t->name[0] ? t->name : "?");
+  for (int s = 0; s < 3; s++) {
+    int busy = d434_fs_busy();
+    if (busy) {
+      fprintf(f, "[d434] sample %d SKIPPED: '%s' is inside an fs request "
+                 "(in_fs=%d depth=%d) -- a pause there wedges fsdev (#304)\n",
+              s, g_threads[busy - 1].name, g_threads[busy - 1].in_fs,
+              g_threads[busy - 1].fs_depth);
+      return;
+    }
+    uint64_t pc = 0, lr = 0, sp = 0, fp = 0;
+    uint64_t g0 = 0, g1 = 0, g19 = 0, g20 = 0;
+    ThreadContext c;
+    Result pr = svcSetThreadActivity(t->handle, ThreadActivity_Paused);
+    Result gr = R_SUCCEEDED(pr) ? svcGetThreadContext3(&c, t->handle) : pr;
+    if (R_SUCCEEDED(gr)) {
+      pc = c.pc.x; lr = c.lr; sp = c.sp; fp = c.fp;
+      g0 = c.cpu_gprs[0].x; g1 = c.cpu_gprs[1].x;
+      g19 = c.cpu_gprs[19].x; g20 = c.cpu_gprs[20].x;
+    }
+    if (R_SUCCEEDED(pr)) svcSetThreadActivity(t->handle, ThreadActivity_Runnable);
+    if (R_FAILED(gr)) {
+      fprintf(f, "[d434] sample %d pause/read failed pause=0x%x read=0x%x\n",
+              s, pr, gr);
+      return;
+    }
+    { char a[48], b[48];
+      resolve_addr(a, sizeof a, pc);
+      resolve_addr(b, sizeof b, lr);
+      fprintf(f, "[d434] #%d pc=%s lr=%s sp=%llx fp=%llx x0=%llx x1=%llx "
+                 "x19=%llx x20=%llx\n",
+              s, a, b, (unsigned long long)sp, (unsigned long long)fp,
+              (unsigned long long)g0, (unsigned long long)g1,
+              (unsigned long long)g19, (unsigned long long)g20); }
+    /* First 8 stack words: the caller's saved registers / live locals. */
+    { int shown = 0;
+      for (uint64_t a = sp & ~7ull; shown < 8; a += 8, shown++) {
+        { MemoryInfo mi; u32 pi;
+          if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R)) break; }
+        fprintf(f, "[d434] #%d   stk+0x%02llx = %016llx\n", s,
+                (unsigned long long)(a - (sp & ~7ull)),
+                (unsigned long long)(((const uint64_t *)(uintptr_t)a)[0]));
+      } }
+    if (s < 2) svcSleepThread(150ull * 1000ull * 1000ull);
+  }
+  fflush(f);
+}
+
 /* Fault ON PURPOSE from the snoop thread, after its dump is flushed. No fs
  * write happens here (g_wedge_break makes the exception handler re-raise at
  * once, #329): creport is the only thing that survives a dead fs path. */

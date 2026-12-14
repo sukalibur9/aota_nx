@@ -1689,6 +1689,10 @@ static void *nx_jobsnoop_thread(void *arg) {
                   (unsigned long long)nx_push_count,
                   (unsigned long long)nx_complete_count, heap_used, heap_free,
                   log_ring_queued(), log_flush_seq());
+          /* #434: a creport's context for a thread that is still running is
+           * stale (two builds gave the same pc/registers), so read the main
+           * thread live -- paused only while no thread is inside fs. */
+          { extern void diag434_live_pc(FILE *); diag434_live_pc(sf); }
           { extern void diag432_dump_all(FILE *); diag432_dump_all(sf); }
           fflush(sf);
         }
