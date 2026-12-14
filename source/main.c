@@ -1680,7 +1680,12 @@ static void *nx_jobsnoop_thread(void *arg) {
       int fr = diag_frame_now();
       if (fr == last_frame432) framelo432++; else { framelo432 = 0; last_frame432 = fr; }
       if (s == sig432) same432++; else { same432 = 0; sig432 = s; }
-      if (!fired432 && fr <= 1 && (same432 >= 3 || framelo432 >= 8)) {
+      /* #435: #434 never reached this point: it needs 8 snoop cycles (5 s
+       * each = 40 s) with a frozen frame, and the whole process stopped being
+       * scheduled inside cycle 8 -- the dump missed the wall by one cycle.
+       * 3 cycles (15 s) of a frame that will not move past 1 is already far
+       * beyond any legitimate load, so fire there. */
+      if (!fired432 && fr <= 1 && (same432 >= 2 || framelo432 >= 3)) {
         fired432 = 1;
         if (sf) {
           fprintf(sf, "[d432] FROZEN: frame=%d same_sig=%d frame_still=%d "

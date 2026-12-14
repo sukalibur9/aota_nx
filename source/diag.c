@@ -701,7 +701,15 @@ void diag434_live_pc(FILE *f) {
   fprintf(f, "[d434] ---- live pc of %s: pause/read/resume x3 ----\n",
           t->name[0] ? t->name : "?");
   for (int s = 0; s < 3; s++) {
-    int busy = d434_fs_busy();
+    /* #435: the fs check used to abort the whole dump on the first busy
+     * sample. The log flusher writes every 1 s, so a 25 ms wait almost always
+     * clears it; give it 40 tries (1 s) before giving up. */
+    int busy = 0;
+    for (int tries = 0; tries < 40; tries++) {
+      busy = d434_fs_busy();
+      if (!busy) break;
+      svcSleepThread(25000000ull);
+    }
     if (busy) {
       fprintf(f, "[d434] sample %d SKIPPED: '%s' is inside an fs request "
                  "(in_fs=%d depth=%d) -- a pause there wedges fsdev (#304)\n",
@@ -711,6 +719,7 @@ void diag434_live_pc(FILE *f) {
     }
     uint64_t pc = 0, lr = 0, sp = 0, fp = 0;
     uint64_t g0 = 0, g1 = 0, g19 = 0, g20 = 0;
+    uint64_t fchain[12]; int fcn = 0;
     ThreadContext c;
     Result pr = svcSetThreadActivity(t->handle, ThreadActivity_Paused);
     Result gr = R_SUCCEEDED(pr) ? svcGetThreadContext3(&c, t->handle) : pr;
@@ -718,12 +727,32 @@ void diag434_live_pc(FILE *f) {
       pc = c.pc.x; lr = c.lr; sp = c.sp; fp = c.fp;
       g0 = c.cpu_gprs[0].x; g1 = c.cpu_gprs[1].x;
       g19 = c.cpu_gprs[19].x; g20 = c.cpu_gprs[20].x;
+      /* #435: the stack SCAN can only show return addresses that are still
+       * parked on the stack, and a thread spinning inside one function for
+       * seconds leaves the same 64 words every time. The live x29 chain names
+       * the exact caller of the pc, so walk it now (memory reads only, no I/O
+       * while paused, #303) and print it after the resume. */
+      uint64_t fpv = fp;
+      while (fcn < 12 && fpv && (fpv & 7u) == 0) {
+        MemoryInfo mi; u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)(fpv + 8))) || !(mi.perm & Perm_R)) break;
+        uint64_t prev = ((const uint64_t *)(uintptr_t)fpv)[0];
+        uint64_t ret  = ((const uint64_t *)(uintptr_t)fpv)[1];
+        fchain[fcn++] = ret;
+        if (prev <= fpv) break;
+        fpv = prev;
+      }
     }
     if (R_SUCCEEDED(pr)) svcSetThreadActivity(t->handle, ThreadActivity_Runnable);
     if (R_FAILED(gr)) {
       fprintf(f, "[d434] sample %d pause/read failed pause=0x%x read=0x%x\n",
               s, pr, gr);
       return;
+    }
+    for (int i = 0; i < fcn; i++) {
+      char r[48];
+      resolve_addr(r, sizeof r, fchain[i]);
+      fprintf(f, "[d434] #%d   fpchain %d lr=%s\n", s, i, r);
     }
     { char a[48], b[48];
       resolve_addr(a, sizeof a, pc);
@@ -743,6 +772,44 @@ void diag434_live_pc(FILE *f) {
                 (unsigned long long)(((const uint64_t *)(uintptr_t)a)[0]));
       } }
     if (s < 2) svcSleepThread(150ull * 1000ull * 1000ull);
+  }
+  /* #435: one single-shot sample for the managed loader thread, with its fp
+   * chain. It runs the same managed code path as the main thread, so the pair
+   * tells whether the wall is one thread or the whole engine. */
+  for (int i = 0; i < DIAG_MAX_THREADS; i++) {
+    if (!g_threads[i].in_use || !g_threads[i].handle) continue;
+    if (!strstr(g_threads[i].name, "Preload")) continue;
+    if (d434_fs_busy()) { fprintf(f, "[d434] loader sample SKIPPED (fs busy)\n"); break; }
+    uint64_t pc = 0, lr = 0, sp = 0, fp = 0;
+    uint64_t fchain[8]; int fcn = 0;
+    ThreadContext c;
+    Result pr = svcSetThreadActivity(g_threads[i].handle, ThreadActivity_Paused);
+    Result gr = R_SUCCEEDED(pr) ? svcGetThreadContext3(&c, g_threads[i].handle) : pr;
+    if (R_SUCCEEDED(gr)) {
+      pc = c.pc.x; lr = c.lr; sp = c.sp; fp = c.fp;
+      uint64_t fpv = fp;
+      while (fcn < 8 && fpv && (fpv & 7u) == 0) {
+        MemoryInfo mi; u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)(fpv + 8))) || !(mi.perm & Perm_R)) break;
+        uint64_t prev = ((const uint64_t *)(uintptr_t)fpv)[0];
+        fchain[fcn++] = ((const uint64_t *)(uintptr_t)fpv)[1];
+        if (prev <= fpv) break;
+        fpv = prev;
+      }
+    }
+    if (R_SUCCEEDED(pr)) svcSetThreadActivity(g_threads[i].handle, ThreadActivity_Runnable);
+    if (R_FAILED(gr)) { fprintf(f, "[d434] loader %s no ctx rc=0x%x\n", g_threads[i].name, gr); break; }
+    { char a[48], b[48];
+      resolve_addr(a, sizeof a, pc);
+      resolve_addr(b, sizeof b, lr);
+      fprintf(f, "[d434] loader %s pc=%s lr=%s sp=%llx fp=%llx\n",
+              g_threads[i].name, a, b, (unsigned long long)sp, (unsigned long long)fp); }
+    for (int k = 0; k < fcn; k++) {
+      char r[48];
+      resolve_addr(r, sizeof r, fchain[k]);
+      fprintf(f, "[d434] loader   fpchain %d lr=%s\n", k, r);
+    }
+    break;
   }
   fflush(f);
 }
