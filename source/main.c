@@ -1651,15 +1651,24 @@ static void *nx_jobsnoop_thread(void *arg) {
      * ANDs the big.LITTLE masks, so a stray 0x4 turns a 3-core report into
      * "1 big (mask: 0x4)". Logging it here says when the engine writes it. */
     uint32_t cpumask = *(volatile uint32_t *)(ub + 0x16fc950u);
+    /* #431: this thread is the only channel that survived the #430 freeze, so
+     * it now carries the RAM state of every other witness: their lifebeats and
+     * the stage each one stopped at, plus where the debug.log flusher sits.
+     * "lb= climbing, st= stuck at 11" means that witness is alive but blocked
+     * inside one fs write; "lb= frozen" means the thread itself is gone. */
+    char lb431[128]; lb431[0] = 0;
+    { extern void diag431_beacons(char *, size_t); diag431_beacons(lb431, sizeof lb431); }
+    unsigned fl431st = 0; long fl431last = 0;
+    { extern void log431_flusher(unsigned *, long *); log431_flusher(&fl431st, &fl431last); }
     if (sf) {
-      fprintf(sf, "[snoop] qptr=%p flag=%u count=%d js2=%p q0=%llx pools=%p/%p/%p impl=%p stop=%d s128=%llx s192=%llx push=%llu sched=%llu compl=%llu wunlock=%u start251=%u w183=%u lspin=%u lmtx=%p ltid=%u l274id=%u l274tp=%u u277tp=%u n280=%u lrsmp=%s pcs=%s audst=%d audq=%u heap=%u/%u marena=%u/%u/%u cpumask=%x\n",
+      fprintf(sf, "[snoop] qptr=%p flag=%u count=%d js2=%p q0=%llx pools=%p/%p/%p impl=%p stop=%d s128=%llx s192=%llx push=%llu sched=%llu compl=%llu wunlock=%u start251=%u w183=%u lspin=%u lmtx=%p ltid=%u l274id=%u l274tp=%u u277tp=%u n280=%u lrsmp=%s pcs=%s audst=%d audq=%u heap=%u/%u marena=%u/%u/%u cpumask=%x %s fl=%u,%ld\n",
               qptr, flag, (int)count, js2,
               (unsigned long long)q0, pool0, pool1, pool2, impl, stop,
               (unsigned long long)s128, (unsigned long long)s192,
               (unsigned long long)nx_push_count,
               (unsigned long long)nx_sched_count,
               (unsigned long long)nx_complete_count,
-              waiter188_unlock_n, start251_n, worker183_n, waiter220_n, (void *)waiter220_last_mtx, waiter220_last_tid, lock274_fires_id, lock274_fires_tp, unlock277_fires_tp, lock280_null_n, lrsmp, pcs, audst, (unsigned)audq, heap_used, heap_free, marena_used, marena_free, marena_spill, (unsigned)cpumask);
+              waiter188_unlock_n, start251_n, worker183_n, waiter220_n, (void *)waiter220_last_mtx, waiter220_last_tid, lock274_fires_id, lock274_fires_tp, unlock277_fires_tp, lock280_null_n, lrsmp, pcs, audst, (unsigned)audq, heap_used, heap_free, marena_used, marena_free, marena_spill, (unsigned)cpumask, lb431, fl431st, fl431last);
       fflush(sf);
       /* #310: failed svcArbitrateLock records (bss, written by the lock
        * tramp without any I/O) are printed here, on this thread, which has

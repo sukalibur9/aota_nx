@@ -28,6 +28,24 @@ extern void xd_stage_raw(const char *tag);
  * loops below, read only by the stall catcher). */
 volatile u64 g_lb_catcher, g_lb_sentinel, g_lb_alive2, g_lb_wd;
 
+/* #431: one RAM stage word per witness thread, so the snoop thread -- the only
+ * channel that survived the #430 freeze (debug.log stopped mid-line, wd290
+ * after dump #3, sentinel after n=25, alive.log empty) -- can say WHERE each
+ * of them stopped instead of only that its file went quiet. Values: 10 = just
+ * woke from its sleep, 11 = entered a write/scan, 12 = returned from it,
+ * 13 = about to fault (catcher), 20/21 = inside a raw fs write and returned. */
+volatile unsigned g_st431_cat, g_st431_sent, g_st431_alive, g_st431_wd;
+
+void diag431_beacons(char *b, size_t n) {
+  if (!b || !n) return;
+  snprintf(b, n, "lb=%llu/%llu/%llu/%llu st=%u,%u,%u,%u",
+           (unsigned long long)g_lb_catcher,
+           (unsigned long long)g_lb_sentinel,
+           (unsigned long long)g_lb_alive2,
+           (unsigned long long)g_lb_wd,
+           g_st431_cat, g_st431_sent, g_st431_alive, g_st431_wd);
+}
+
 /* ------------------------------------------------------------------ tunables */
 #define DIAG_MAX_THREADS   96
 #define DIAG_POLL_NS       (1000ull * 1000ull * 1000ull)   /* watchdog tick: 1s */
@@ -440,7 +458,9 @@ static void wd290_log(const char *fmt, ...) {
    * discipline as wake.log, so nothing is lost -- only the duplicate is. */
   wd290_open();
   if (wd290_fd < 0) return;
+  g_st431_wd = 20;               /* #431: inside the raw fs write */
   ssize_t w = write(wd290_fd, buf, (size_t)n);
+  g_st431_wd = 21;               /* #431: it returned */
   (void)w;
 }
 static void wd290_write_raw(const char *buf, size_t len) {
@@ -801,6 +821,7 @@ static void watchdog_main(void *unused) {
      * scheduler (and this thread) is alive. */
     loops++;
     g_lb_wd++;
+    g_st431_wd = 10;             /* #431: the poll sleep returned */
     /* #332: the poll sleep returned -> this thread is scheduled. Raw channel:
      * test #331's wd290.log stopped after its boot line, which could equally
      * mean "thread never ran again" or "fsdev write was never committed". */
@@ -1071,6 +1092,7 @@ static void wedge330_main(void *unused) {
   for (;;) {
     svcSleepThread(250ull * 1000ull * 1000ull);
     g_lb_catcher++;
+    g_st431_cat = 10;            /* #431: the poll sleep returned */
     int fr = g_frame;
     /* #374: frame 1, not frame 0, is where the black screen lives (#370-#373 all
      * stop with frame=1 and nativeRender frame=1 never returning). Disarming on
@@ -1148,8 +1170,9 @@ static void wedge330_main(void *unused) {
      * creport registers (x11..x15). */
     if (!trigger && tick_to_ns(frame_idle) >= 5000000000ull &&
         (g_lb_catcher % 8u) == 0u)
-      stk402_scan();
+      { g_st431_cat = 11; stk402_scan(); g_st431_cat = 12; }
     if (trigger) {
+      g_st431_cat = 13;          /* #431: faulting now */
       int sn = stk402_scan();
       for (int k = 0; k < 4; k++)
         g_wedge402[k] = (sn - 1 - k >= 0) ? g_stk402[sn - 1 - k].v : 0;
@@ -1203,6 +1226,7 @@ static void sentinel_main(void *unused) {
   for (int n = 1; n <= 2400; n++) {
     svcSleepThread(250ull * 1000ull * 1000ull);
     g_lb_sentinel++;
+    g_st431_sent = 10;           /* #431: the sleep returned */
     char buf[160];
     uint64_t mpc = 0, mlr = 0, ppc = 0, plr = 0;
     int mok = d373_pc("Main", &mpc, &mlr);
@@ -1215,7 +1239,12 @@ static void sentinel_main(void *unused) {
                        (unsigned long long)mpc, (unsigned long long)mlr,
                        pok ? "" : "busy,",
                        (unsigned long long)ppc, (unsigned long long)plr);
-    if (len > 0) { ssize_t w = write(fd, buf, (size_t)len); (void)w; }
+    if (len > 0) {
+      g_st431_sent = 11;         /* #431: inside the sentinel write */
+      ssize_t w = write(fd, buf, (size_t)len);
+      g_st431_sent = 12;         /* #431: it returned */
+      (void)w;
+    }
   }
   close(fd);
 }
@@ -1257,6 +1286,7 @@ static void alive2_main(void *unused) {
   for (int n = 1; n <= 2400; n++) {
     svcSleepThread(250ull * 1000ull * 1000ull);
     g_lb_alive2++;
+    g_st431_alive = 10;          /* #431: the sleep returned */
     uint64_t mtid = 0, mwait = 0;
     int mkind = -1;
     for (int i = 0; i < DIAG_MAX_THREADS; i++) {
@@ -1278,7 +1308,9 @@ static void alive2_main(void *unused) {
                        (unsigned long long)mwait,
                        (unsigned long long)c317, (unsigned long long)a317);
     if (len <= 0) continue;
+    g_st431_alive = 11;          /* #431: inside fsFileWrite */
     Result wr = fsFileWrite(&f, off, buf, (size_t)len, FsWriteOption_Flush);
+    g_st431_alive = 12;          /* #431: it returned */
     if (R_FAILED(wr)) {
       if (n == 1) debugPrintf("[a318] alive.log write FAILED rc=0x%x\n", wr);
       return;

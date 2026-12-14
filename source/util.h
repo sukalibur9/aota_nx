@@ -50,6 +50,10 @@ unsigned long log_flush_seq(void);
 unsigned long log_ring_queued(void);
 unsigned long log_dropped_lines(void);
 
+/* #431: flusher stage + last write() return, read by the snoop thread (the one
+ * channel that survives a wedged debug.log). */
+void log431_flusher(unsigned *stage, long *last_write);
+
 /* Point TPIDR_EL0 at a zeroed per-thread block so the engine's stack-protector
  * prologues (which read the canary from TPIDR_EL0+0x28) have a valid, stable
  * bionic TLS. `buf` must outlive the thread. libnx keeps its own thread state in

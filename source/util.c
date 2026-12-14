@@ -115,6 +115,13 @@ static u32  g_ring_head;          /* bytes ever queued (mod LOGRING_SIZE) */
 static u32  g_ring_tail;          /* bytes ever written out */
 static u32  g_log_dropped;        /* lines lost: ring full or lock stuck */
 static volatile unsigned long g_log_flush_seq;  /* completed SD writes (#329) */
+/* #431: where the flusher is right now, in RAM only. Test #430's debug.log
+ * ends in the MIDDLE of a line while snoop.log kept writing for 10 minutes,
+ * so the flusher (the only thread that writes debug.log) stopped while the
+ * fs itself was fine. stage: 1 = inside write(), 2 = write() returned,
+ * 3 = inside fsync(), 4 = fsync() returned. last = the last return value. */
+static volatile unsigned g_log_stage;
+static volatile long     g_log_last_write;
 static Thread g_log_thr;
 static int    g_log_thr_ok;
 
@@ -164,7 +171,10 @@ static void log_drain_once(void) {
     {
       int fd = log_fd_open();
       if (fd < 0) return;
+      g_log_stage = 1;                      /* #431 */
       wrote = write(fd, chunk, (size_t)n);
+      g_log_last_write = (long)wrote;
+      g_log_stage = 2;                      /* #431 */
     }
     if (wrote <= 0) return;      /* keep the bytes; try again next tick */
     g_log_flush_seq++;           /* #329: one completed write == fs is alive */
@@ -188,7 +198,12 @@ static void log_flusher_main(void *arg) {
     if (++ticks >= 20) {         /* 20 * 50 ms = 1 s */
       ticks = 0;
       int fd = log_fd_open();
-      if (fd >= 0) { (void)fsync(fd); g_log_flush_seq++; }
+      if (fd >= 0) {
+        g_log_stage = 3;                    /* #431 */
+        (void)fsync(fd);
+        g_log_stage = 4;                    /* #431 */
+        g_log_flush_seq++;
+      }
     }
     /* 50 ms: short enough that a crash loses almost nothing, long enough that
      * the SD sees a handful of writes per second instead of one per line. */
@@ -226,6 +241,18 @@ unsigned long log_ring_queued(void) {
   return 0;
 #endif
 }
+/* #431: the snoop line prints this so "the flusher is stuck" can be told from
+ * "the flusher never ran": stage keeps changing while it runs. */
+void log431_flusher(unsigned *stage, long *last_write) {
+#if DEBUG_LOG
+  if (stage) *stage = g_log_stage;
+  if (last_write) *last_write = g_log_last_write;
+#else
+  if (stage) *stage = 0;
+  if (last_write) *last_write = 0;
+#endif
+}
+
 unsigned long log_dropped_lines(void) {
 #if DEBUG_LOG
   return (unsigned long)g_log_dropped;
