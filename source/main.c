@@ -1698,15 +1698,21 @@ static void *nx_jobsnoop_thread(void *arg) {
     }
     unsigned fl431st = 0; long fl431last = 0;
     { extern void log431_flusher(unsigned *, long *); log431_flusher(&fl431st, &fl431last); }
+    /* #433: how much CPU the futex poll loop burns. poll= climbing fast with
+     * slow= still 0 means every waiter still yield-spins (starvation); slow=
+     * climbing means proven-idle waits now sleep 1 ms instead. */
+    extern unsigned long fx433_poll_iterations(void);
+    extern unsigned long fx433_slow_iterations(void);
     if (sf) {
-      fprintf(sf, "[snoop] qptr=%p flag=%u count=%d js2=%p q0=%llx pools=%p/%p/%p impl=%p stop=%d s128=%llx s192=%llx push=%llu sched=%llu compl=%llu wunlock=%u start251=%u w183=%u lspin=%u lmtx=%p ltid=%u l274id=%u l274tp=%u u277tp=%u n280=%u lrsmp=%s pcs=%s audst=%d audq=%u heap=%u/%u marena=%u/%u/%u cpumask=%x %s fl=%u,%ld\n",
+      fprintf(sf, "[snoop] qptr=%p flag=%u count=%d js2=%p q0=%llx pools=%p/%p/%p impl=%p stop=%d s128=%llx s192=%llx push=%llu sched=%llu compl=%llu wunlock=%u start251=%u w183=%u lspin=%u lmtx=%p ltid=%u l274id=%u l274tp=%u u277tp=%u n280=%u lrsmp=%s pcs=%s audst=%d audq=%u heap=%u/%u marena=%u/%u/%u cpumask=%x %s fl=%u,%ld poll=%lu slow=%lu\n",
               qptr, flag, (int)count, js2,
               (unsigned long long)q0, pool0, pool1, pool2, impl, stop,
               (unsigned long long)s128, (unsigned long long)s192,
               (unsigned long long)nx_push_count,
               (unsigned long long)nx_sched_count,
               (unsigned long long)nx_complete_count,
-              waiter188_unlock_n, start251_n, worker183_n, waiter220_n, (void *)waiter220_last_mtx, waiter220_last_tid, lock274_fires_id, lock274_fires_tp, unlock277_fires_tp, lock280_null_n, lrsmp, pcs, audst, (unsigned)audq, heap_used, heap_free, marena_used, marena_free, marena_spill, (unsigned)cpumask, lb431, fl431st, fl431last);
+              waiter188_unlock_n, start251_n, worker183_n, waiter220_n, (void *)waiter220_last_mtx, waiter220_last_tid, lock274_fires_id, lock274_fires_tp, unlock277_fires_tp, lock280_null_n, lrsmp, pcs, audst, (unsigned)audq, heap_used, heap_free, marena_used, marena_free, marena_spill,               (unsigned)cpumask, lb431, fl431st, fl431last,
+              fx433_poll_iterations(), fx433_slow_iterations());
       fflush(sf);
       /* #310: failed svcArbitrateLock records (bss, written by the lock
        * tramp without any I/O) are printed here, on this thread, which has

@@ -661,6 +661,41 @@ static void futex266_wake_log(volatile int32_t *uaddr, int32_t val, int infinite
   (void)w;
 }
 
+/* #433: measure and throttle the futex poll spin.
+ *
+ * Test #432's crash report (the #432 detector faulted, so Atmosphere dumped
+ * every thread) shows the wall is NOT a lost fs reply: 28 of 38 threads sit
+ * exactly at `svcSleepThread` inside this poll loop (LR = the instruction
+ * after the yield), while the Unity Main Thread is executing libunity
+ * (libunity+0xe354c4, record copy under the mutex at +0x50) on top of a deep
+ * il2cpp chain whose 64-frame stack signature is BYTE-IDENTICAL in all 9
+ * snoop samples (40+ s). Nothing is blocked; the main thread is simply being
+ * starved. Each parked waiter spends its whole 10 ms window (#287 cap) in a
+ * tight yield loop, and [fx426] showed 26 such waiters with `wakes=0` and
+ * `fakewake` > 200: 26 threads burning ~100% CPU on 3 cores, so the one
+ * thread that must finish frame 1 gets ~1/9 of a core.
+ *
+ * So: keep the first polls as fast yields (a real wake must stay
+ * microsecond-fast), but once the SAME address has fake-woken 32 times in a
+ * row (>= 320 ms with no value change and no pulse) that wait is idle, not
+ * latency-critical: sleep 1 ms per poll instead of yielding. `fakewake`
+ * resets on every real wake (#288), so the escalation clears itself as soon
+ * as anything actually produces. The wall-clock budget of the wait is
+ * unchanged, so a missed wake still recovers exactly as before. */
+#define FX433_SLOW_AFTER 32u
+static volatile unsigned long g_fx433_poll;   /* poll iterations, all waiters */
+static volatile unsigned long g_fx433_slow;   /* iterations that slept 1 ms  */
+unsigned long fx433_poll_iterations(void) { return g_fx433_poll; }
+unsigned long fx433_slow_iterations(void) { return g_fx433_slow; }
+static void fx433_poll_delay(unsigned assists, volatile int32_t *uaddr) {
+  g_fx433_poll++;
+  if (assists < FX433_SLOW_AFTER) { svcSleepThread(0); return; }
+  if (g_fx433_slow++ < 8)
+    debugPrintf("[fx433] slow poll ua=%p tid=%d stuck=%u fake-wakes -> 1ms sleep\n",
+                (void *)uaddr, gettid_fake(), assists);
+  svcSleepThread(1000000ULL);
+}
+
 static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct timespec *to) {
   const int cmd = op & FUTEX_CMD_MASK;
   if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
@@ -841,7 +876,9 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
         } }
       while (!done && armTicksToNs(armGetSystemTick() - t0) < eff_ns) {
         fx_unlock(&s->m);
-        svcSleepThread(0);  /* yield: no timer wakeup to lose */
+        /* #433: yield while this wait is fresh, sleep 1 ms once it is proven
+         * idle (see fx433_poll_delay). Same 10 ms budget, same recovery. */
+        fx433_poll_delay(s->fakewake, uaddr);
         fx_lock(&s->m);
         if (*uaddr != val) {
           done = 1;  /* standard wake: value changed */
@@ -955,7 +992,8 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
         } }
       while (!done && armTicksToNs(armGetSystemTick() - t0i) < 10000000ULL) {  /* #287: 100ms -> 10ms, same experiment as the timed path */
         fx_unlock(&s->m);
-        svcSleepThread(0);  /* yield: no timer wakeup to lose */
+        /* #433: same throttle as the timed path (see fx433_poll_delay). */
+        fx433_poll_delay(s->fakewake, uaddr);
         fx_lock(&s->m);
         if (*uaddr != val) {
           done = 1;
