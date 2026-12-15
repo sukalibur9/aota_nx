@@ -4654,6 +4654,136 @@ static void nx_msg364_install(uintptr_t ub) {
  * shows whether the run survives without that fallback -- and if it does not,
  * which site it reaches next.
  * ------------------------------------------------------------------------- */
+/* ---------------------------------------------------------------------------
+ * Build #438: why do #433/#435/#437 lose the builtin resources (20x
+ * "Internal-ErrorShader.shader could not be loaded", 0x "Soft.psd"... src
+ * no mscorlib-resources open) while #432/#434 do not?
+ *
+ * The #437 log shows the two runs execute the SAME calls up to that point
+ * (diff of the debug stream: same base.apk offsets, same first bytes, same
+ * brodcast, same apk reads) and then 0xe2f908 (the resource loader called by
+ * GetOrCreateInternalErrorShader 0x11f2ecc) returns NULL right after
+ * "Plugins: Couldn't open libswappywrapper".  Its first check is
+ *
+ *   e2f920  ldrb w8, [x0, #84]     ; x0 = [global 0x1796640] (resource mgr)
+ *   e2f924  cbz  w8, 0xe2fa10      ; flag 0 -> return NULL at once
+ *   e2f928  ldp  x8, x9, [x2]      ; resource name descriptor {ptr,len}
+ *   e2f92c  mov  x19, x2
+ *
+ * In good runs the flag is 1 when the render loop asks; in bad runs the
+ * resource loader thread (tid 33279 in #437) has not finished registering
+ * the builtin resource file yet, the caller caches the NULL
+ * (0x11f2f08 str x0,[x19,#1544]) and every material/scene falls back to the
+ * missing-shader error.  So this build waits (bounded, 1 ms sleeps, max
+ * 400 ms on the first zero, 20 ms afterwards) for [mgr+84] to turn 1 before
+ * taking the stock zero path.  If it turns 1 the stock load runs and the
+ * error cascade should disappear; if it never turns 1 the log says so and
+ * the old path is taken unchanged.
+ * Verify-first: the four words at 0xe2f920 are compared before patching.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_rmw_cont;    /* -> libunity+0xe2f930 */
+volatile uint64_t nx_rmw_zero;    /* -> libunity+0xe2fa10 (return NULL) */
+__attribute__((used, noinline)) static void nx_rmw438_wait(uint64_t mgr, uint64_t lr) {
+  static unsigned calls, turns, timed_out;
+  unsigned n = ++calls;
+  if (!mgr) {
+    if (n <= 24u)
+      debugPrintf("[rmw438] #%u mgr=NULL lr=%p\n", n, (void *)(uintptr_t)lr);
+    return;
+  }
+  unsigned char b = *(volatile unsigned char *)(uintptr_t)(mgr + 84u);
+  if (n <= 24u)
+    debugPrintf("[rmw438] #%u mgr=%p flag=%u lr=%p\n", n, (void *)(uintptr_t)mgr, b,
+                (void *)(uintptr_t)lr);
+  if (b) return;
+  unsigned limit = timed_out ? 20u : 400u;
+  for (unsigned i = 0; i < limit; i++) {
+    svcSleepThread(1000000ULL);
+    b = *(volatile unsigned char *)(uintptr_t)(mgr + 84u);
+    if (b) {
+      turns++;
+      debugPrintf("[rmw438] mgr=%p flag 0->1 after %u ms (#%u lr=%p turns=%u)\n",
+                  (void *)(uintptr_t)mgr, i + 1u, n, (void *)(uintptr_t)lr, turns);
+      return;
+    }
+  }
+  timed_out = 1;
+  if (n <= 32u || (n & 63u) == 0u)
+    debugPrintf("[rmw438] STILL 0 after %u ms (#%u lr=%p) -> old path\n",
+                limit, n, (void *)(uintptr_t)lr);
+}
+__attribute__((naked)) static void nx_tramp_rmw438(void) {
+  __asm__ volatile(
+    "sub sp, sp, #160\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "stp x10, x11, [sp, #80]\n"
+    "stp x12, x13, [sp, #96]\n"
+    "stp x14, x15, [sp, #112]\n"
+    "stp x16, x17, [sp, #128]\n"
+    "str x18, [sp, #144]\n"
+    "str x30, [sp, #152]\n"
+    "ldr x1, [sp, #152]\n"
+    "bl nx_rmw438_wait\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x10, x11, [sp, #80]\n"
+    "ldp x12, x13, [sp, #96]\n"
+    "ldp x14, x15, [sp, #112]\n"
+    "ldp x16, x17, [sp, #128]\n"
+    "ldr x18, [sp, #144]\n"
+    "ldr x30, [sp, #152]\n"
+    "add sp, sp, #160\n"
+    "cbz x0, 2f\n"
+    "ldrb w8, [x0, #84]\n"              /* displaced 0xe2f920 */
+    "cbnz w8, 1f\n"
+    "2:\n"
+    "adrp x16, nx_rmw_zero\n"
+    "ldr x16, [x16, :lo12:nx_rmw_zero]\n"
+    "br x16\n"                           /* -> 0xe2fa10 (return NULL) */
+    "1:\n"
+    "ldp x8, x9, [x2]\n"                 /* displaced 0xe2f928 */
+    "mov x19, x2\n"                      /* displaced 0xe2f92c */
+    "adrp x16, nx_rmw_cont\n"
+    "ldr x16, [x16, :lo12:nx_rmw_cont]\n"
+    "br x16\n"                           /* -> 0xe2f930 */
+  );
+}
+#define NX_RMW438_VA 0xe2f920u
+static void nx_rmw438_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x39415008u, 0x34000768u, 0xa9402448u, 0xaa0203f3u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_RMW438_VA + 4u * (uint32_t)i);
+  if (cur[0] == 0x58000050u && cur[1] == 0xd61f0200u) {
+    debugPrintf("[rmw438] hook @%p already applied -- ok\n", (void *)(ub + NX_RMW438_VA));
+    return;
+  }
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[rmw438] SKIP: site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_rmw_cont = ub + 0xe2f930u;
+  nx_rmw_zero = ub + 0xe2fa10u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_rmw438,
+    (uint32_t)((uintptr_t)nx_tramp_rmw438 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_RMW438_VA), patch, sizeof patch);
+  debugPrintf("[rmw438] hooked resource-loader flag check @ %p -> tramp %p cont %p zero %p\n",
+              (void *)(ub + NX_RMW438_VA), (void *)nx_tramp_rmw438,
+              (void *)nx_rmw_cont, (void *)nx_rmw_zero);
+}
+
 #define NX_ERRS322_VA 0xe72ffcu
 
 static void nx_errs322_install(uintptr_t ub) {
@@ -5066,6 +5196,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_sz416_install(ub);      /* #416: NULL vector base before the memset */
   nx_ss427_install(ub);      /* #427: string assign from a garbage length */
   nx_ced437_install(ub);     /* #437: NULL head in the file-queue worker */
+  nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
