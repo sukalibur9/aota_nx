@@ -1685,7 +1685,13 @@ static void *nx_jobsnoop_thread(void *arg) {
        * scheduled inside cycle 8 -- the dump missed the wall by one cycle.
        * 3 cycles (15 s) of a frame that will not move past 1 is already far
        * beyond any legitimate load, so fire there. */
-      if (!fired432 && fr <= 1 && (same432 >= 2 || framelo432 >= 3)) {
+      /* #436: #434 stopped at snoop cycle 8 and #435 at cycle 4, so a detector
+       * that needs framelo432 >= 3 (cycle 5, because the 0->1 frame change
+       * resets the counter once) is still one cycle too late. Frame 1 that
+       * lives through TWO snoop samples (~10 s) is already the wall: none of
+       * #429..#435 ever returned from frame 1. Fire at framelo432 >= 1 (or
+       * same432 >= 1) so the dump runs inside cycle 3. */
+      if (!fired432 && fr <= 1 && (same432 >= 1 || framelo432 >= 1)) {
         fired432 = 1;
         if (sf) {
           fprintf(sf, "[d432] FROZEN: frame=%d same_sig=%d frame_still=%d "
