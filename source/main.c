@@ -4784,6 +4784,125 @@ static void nx_rmw438_install(uintptr_t ub) {
               (void *)nx_rmw_cont, (void *)nx_rmw_zero);
 }
 
+/* ---------------------------------------------------------------------------
+ * Build #439: #438 showed the resource-manager ready flag is ALREADY 1 when
+ * the loader fails (`[rmw438] #1..4 flag=1`) and the Internal-ErrorShader /
+ * Soft.psd errors persist.  So the failure in 0xe2f908 is one of the checks
+ * after the flag: e2f944 bl 0x84dcb8 -> res in x0; e2f950 w8=[res+16];
+ * e2f954 ldp w9,w10,[x20+48]; e2f958 w8>>=21; e2f95c w8-=w9;
+ * e2f960 cmp w8,w10; e2f964 b.cc e2fa14 (success).  Fall-through hits the
+ * error path at 0xe2f968, the branch target of the flag-zero check too.
+ * Hook 0xe2f968 (4 words adrp/add/add/mov) to log res, raw>>21, lo/hi,
+ * x20, the descriptor on the caller stack and the name string, then replay
+ * the 4 stock instructions and continue at 0xe2f978.
+ * Verify-first: the four words at 0xe2f968 are compared before patching.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_rmw439_str;   /* -> libunity+0x17923c (error fmt arg) */
+volatile uint64_t nx_rmw439_cont;  /* -> libunity+0xe2f978 */
+__attribute__((used, noinline)) static void nx_rmw439_fail(uint64_t res, uint64_t descp,
+                                                          uint64_t x20, uint64_t sp0) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 32u && (k & 63u)) return;
+  uint64_t dptr = 0, dlen = 0, sptr = 0, slen = 0, w9 = 0, w10 = 0, w8raw = 0;
+  if (descp && nx365_readable(descp, 16)) {
+    dptr = *(volatile uint64_t *)(uintptr_t)descp;
+    dlen = *(volatile uint64_t *)(uintptr_t)(descp + 8);
+  }
+  if (nx365_readable(sp0 + 24, 16)) {
+    sptr = *(volatile uint64_t *)(uintptr_t)(sp0 + 24);
+    slen = *(volatile uint64_t *)(uintptr_t)(sp0 + 32);
+  }
+  if (res && nx365_readable(res + 16, 4))
+    w8raw = *(volatile uint32_t *)(uintptr_t)(res + 16);
+  if (x20 && nx365_readable(x20 + 48, 8)) {
+    w9 = *(volatile uint32_t *)(uintptr_t)(x20 + 48);
+    w10 = *(volatile uint32_t *)(uintptr_t)(x20 + 52);
+  }
+  uint64_t np = dptr ? dptr : sptr, nl = dptr ? dlen : slen;
+  char nm[33]; int i = 0;
+  if (np && nl && nx365_readable(np, nl < 64 ? nl : 64)) {
+    unsigned lim = nl < 32 ? (unsigned)nl : 32u;
+    for (; i < (int)lim; i++) {
+      char c = ((const char *)(uintptr_t)np)[i];
+      nm[i] = (c >= 32 && c < 127) ? c : '.';
+    }
+  }
+  nm[i] = 0;
+  unsigned r21 = (unsigned)(w8raw >> 21);
+  int inr = (res && w10 && (uint32_t)(r21 - (uint32_t)w9) < (uint32_t)w10);
+  debugPrintf("[rmw439] fail #%u res=%p w8=%u>>21=%u lo=%u hi=%u inrange=%d name=\"%s\" len=%llu x20=%p descp=%p stackdesc=%llx,%llx\n",
+              k, (void *)(uintptr_t)res, (unsigned)w8raw, r21, (unsigned)w9, (unsigned)w10, inr,
+              nm, (unsigned long long)nl, (void *)(uintptr_t)x20, (void *)(uintptr_t)descp,
+              (unsigned long long)sptr, (unsigned long long)slen);
+}
+__attribute__((naked)) static void nx_tramp_rmw439(void) {
+  __asm__ volatile(
+    "sub sp, sp, #160\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "stp x10, x11, [sp, #80]\n"
+    "stp x12, x13, [sp, #96]\n"
+    "stp x14, x15, [sp, #112]\n"
+    "stp x16, x17, [sp, #128]\n"
+    "str x18, [sp, #144]\n"
+    "str x30, [sp, #152]\n"
+    "mov x1, x19\n"
+    "mov x2, x20\n"
+    "add x3, sp, #160\n"
+    "bl nx_rmw439_fail\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x10, x11, [sp, #80]\n"
+    "ldp x12, x13, [sp, #96]\n"
+    "ldp x14, x15, [sp, #112]\n"
+    "ldp x16, x17, [sp, #128]\n"
+    "ldr x18, [sp, #144]\n"
+    "ldr x30, [sp, #152]\n"
+    "add sp, sp, #160\n"
+    "adrp x16, nx_rmw439_str\n"
+    "ldr x0, [x16, :lo12:nx_rmw439_str]\n"
+    "add x8, sp, #0x28\n"                  /* displaced 0xe2f970 */
+    "mov x1, x19\n"                        /* displaced 0xe2f974 */
+    "adrp x16, nx_rmw439_cont\n"
+    "ldr x16, [x16, :lo12:nx_rmw439_cont]\n"
+    "br x16\n"                             /* -> 0xe2f978 */
+  );
+}
+#define NX_RMW439_VA 0xe2f968u
+static void nx_rmw439_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xd0ff9a40u, 0x9108f000u, 0x9100a3e8u, 0xaa1303e1u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_RMW439_VA + 4u * (uint32_t)i);
+  if (cur[0] == 0x58000050u && cur[1] == 0xd61f0200u) {
+    debugPrintf("[rmw439] hook @%p already applied -- ok\n", (void *)(ub + NX_RMW439_VA));
+    return;
+  }
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[rmw439] SKIP: site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_rmw439_str  = ub + 0x17923cu;
+  nx_rmw439_cont = ub + 0xe2f978u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_rmw439,
+    (uint32_t)((uintptr_t)nx_tramp_rmw439 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_RMW439_VA), patch, sizeof patch);
+  debugPrintf("[rmw439] hooked resource-loader fail path @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_RMW439_VA), (void *)nx_tramp_rmw439, (void *)nx_rmw439_cont);
+}
+
 #define NX_ERRS322_VA 0xe72ffcu
 
 static void nx_errs322_install(uintptr_t ub) {
@@ -5197,6 +5316,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_ss427_install(ub);      /* #427: string assign from a garbage length */
   nx_ced437_install(ub);     /* #437: NULL head in the file-queue worker */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
+  nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
@@ -6153,6 +6273,7 @@ int main(int argc, char *argv[]) {
     debugPrintf("[boot] mem layout: newlib=%u MB, mmap arena=%u MB @ %p\n",
                 (unsigned)((fake_heap_end - fake_heap_start) / (1024 * 1024)),
                 (unsigned)(g_mmap_arena_size / (1024 * 1024)), g_mmap_arena_base);
+    debugPrintf("[heap] fake range %p..%p\n", (void *)fake_heap_start, (void *)fake_heap_end);
     /* THE line that says whether GFX_RESERVE_MB took effect. `free` must rise
      * from ~3 MB to roughly GFX_RESERVE_MB. Readable on a 720p boot, so the
      * reserve can be verified without going near the 1080p path. */
