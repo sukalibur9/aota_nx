@@ -4818,6 +4818,123 @@ static void nx_gpu326_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #437: NULL head entry in the OpenFile/file-queue worker (0xcedbd0).
+ *
+ * runs/b436log (xdraw.log):
+ *   [xd] faulting thread tid=1085
+ *   [xd] desc=0x101 pc=sdmc:/switch/aota/libunity.so+0xcedbd0 far=0x59 esr=92000005
+ *   [xd] lr=sdmc:/switch/aota/libunity.so+0xcedba4 sp=...
+ *   [xd] x20 0  x21 0x3c98005510  x22/x25 0x53c915ceb0
+ *   [xd] SP+0a0: data=0x540c013320 0x4a902b003e count=0x2f cap2=0x80
+ *
+ * 0xcedb78 is called in a loop by 0xced994 (the thread thunk 0xced61c sits
+ * behind the generic thread runner 0x1239610). It first calls 0xceda24, which
+ * takes the object's pending list (object 0x3c98005510), splits it into the
+ * two vectors on the caller's stack (x1/x2 of 0xcedb78) and appends each
+ * element pointer; then 0xcedb78 picks the first non-empty vector (x25) and
+ * processes its head element (x20). At 0xcedbcc it reads `[x20+0x59]`; here
+ * x20 was 0, so the byte access faulted at far=0x59. The vector header says
+ * count=47, capacity=64 and data=0x540c013320, and that data block reads back
+ * all zeros -- the 47 elements were lost after the realloc grow, or the head
+ * slot came back zero.
+ *
+ * The stock loop removes an element by memmove'ing the tail over the head and
+ * decrementing count (see 0xcedc50). Do the same for a NULL head and return 1
+ * so 0xced994 loops back for the rest of the list, instead of faulting.
+ * A non-NULL head replays the four displaced words unchanged.
+ * Verify-first: the four words at 0xcedbc4 are compared before patching.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ced437_cont;   /* -> libunity+0xcedbd4 (cbz w8, ...) */
+volatile uint64_t nx_ced437_epi;    /* -> libunity+0xcee014 (mov w0,w19; epilogue) */
+__attribute__((used)) static uint64_t nx_ced437_hits;
+__attribute__((used, noinline)) static void nx_ced437_null(uint64_t vec) {
+  uint64_t n = ++nx_ced437_hits;
+  uint64_t *v = (uint64_t *)(uintptr_t)vec;
+  uint64_t cnt = v[2], dat = v[0];
+  uint64_t *d = (uint64_t *)(uintptr_t)dat;
+  uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+  if (d && cnt > 0) {
+    q0 = d[0];
+    q1 = cnt > 1 ? d[1] : 0;
+    q2 = cnt > 2 ? d[2] : 0;
+    q3 = cnt > 3 ? d[3] : 0;
+  }
+  if (n <= 8)
+    debugPrintf("[ced437] NULL head #%llu vec=0x%llx data=0x%llx count=%llu cap2=0x%llx headq=0x%llx,0x%llx,0x%llx,0x%llx -> dropped\n",
+                (unsigned long long)n, (unsigned long long)vec,
+                (unsigned long long)dat, (unsigned long long)cnt,
+                (unsigned long long)v[3], (unsigned long long)q0,
+                (unsigned long long)q1, (unsigned long long)q2,
+                (unsigned long long)q3);
+  if (d && cnt > 0) {
+    for (uint64_t i = 1; i < cnt; i++) d[i - 1] = d[i];
+    v[2] = cnt - 1;
+  }
+}
+__attribute__((naked)) static void nx_tramp_ced437(void) {
+  __asm__ volatile(
+    "ldr x8, [x25]\n"                   /* displaced stock 0xcedbc4 */
+    "cbz x8, 3f\n"                      /* data pointer NULL -> stop list */
+    "ldr x20, [x8]\n"                   /* displaced stock 0xcedbc8 */
+    "cbnz x20, 1f\n"
+    "stp x0, x1, [sp, #-96]!\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "str x30, [sp, #80]\n"
+    "mov x0, x25\n"
+    "adrp x16, nx_ced437_null\n"
+    "add x16, x16, :lo12:nx_ced437_null\n"
+    "blr x16\n"
+    "ldr x30, [sp, #80]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #96\n"
+    "adrp x16, nx_ced437_epi\n"
+    "ldr x16, [x16, :lo12:nx_ced437_epi]\n"
+    "br x16\n"                          /* return 1: w19 is already 1 */
+    "1:\n"
+    "add x8, x20, #0x59\n"              /* displaced stock 0xcedbcc */
+    "ldarb w8, [x8]\n"                  /* displaced stock 0xcedbd0 */
+    "adrp x16, nx_ced437_cont\n"
+    "ldr x16, [x16, :lo12:nx_ced437_cont]\n"
+    "br x16\n"                          /* -> 0xcedbd4 (cbz w8, ...) */
+    "3:\n"
+    "mov w19, #0\n"                      /* empty/invalid vector -> return 0 */
+    "adrp x16, nx_ced437_epi\n"
+    "ldr x16, [x16, :lo12:nx_ced437_epi]\n"
+    "br x16\n"
+  );
+}
+#define NX_CED437_VA 0xcedbc4u
+static void nx_ced437_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9400328u, 0xf9400114u, 0x91016688u, 0x08dffd08u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_CED437_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[ced437] SKIP: file-queue head site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ced437_cont = ub + 0xcedbd4u;
+  nx_ced437_epi  = ub + 0xcee014u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_ced437,
+    (uint32_t)((uintptr_t)nx_tramp_ced437 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_CED437_VA), patch, sizeof patch);
+  debugPrintf("[ced437] hooked file-queue head @ %p -> tramp %p cont %p epi %p\n",
+              (void *)(ub + NX_CED437_VA), (void *)nx_tramp_ced437,
+              (void *)nx_ced437_cont, (void *)nx_ced437_epi);
+}
+
+/* ---------------------------------------------------------------------------
  * In-memory libunity patch (ported from VLN's nx_patch_unity_regions): the SD
  * card now ships the STOCK libunity.so and the boot patches it after load,
  * instead of distributing a pre-modified binary. 23 instruction words, from a
@@ -4948,6 +5065,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_b415_install(ub);       /* #415: Allocate() returned NULL in the builder */
   nx_sz416_install(ub);      /* #416: NULL vector base before the memset */
   nx_ss427_install(ub);      /* #427: string assign from a garbage length */
+  nx_ced437_install(ub);     /* #437: NULL head in the file-queue worker */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
