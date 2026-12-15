@@ -4799,6 +4799,7 @@ static void nx_rmw438_install(uintptr_t ub) {
  * ------------------------------------------------------------------------- */
 volatile uint64_t nx_rmw439_str;   /* -> libunity+0x17923c (error fmt arg) */
 volatile uint64_t nx_rmw439_cont;  /* -> libunity+0xe2f978 */
+volatile uint64_t nx_rmw439_ub;    /* libunity runtime base (for #440 map dump) */
 __attribute__((used, noinline)) static void nx_rmw439_fail(uint64_t res, uint64_t descp,
                                                           uint64_t x20, uint64_t sp0) {
   static unsigned n;
@@ -4835,6 +4836,45 @@ __attribute__((used, noinline)) static void nx_rmw439_fail(uint64_t res, uint64_
               k, (void *)(uintptr_t)res, (unsigned)w8raw, r21, (unsigned)w9, (unsigned)w10, inr,
               nm, (unsigned long long)nl, (void *)(uintptr_t)x20, (void *)(uintptr_t)descp,
               (unsigned long long)sptr, (unsigned long long)slen);
+  /* Build #440: is the miss at the first lookup (mgr map, key==0) or at the
+   * global map (key!=0)?  key = *(sp0+0x50) is the value 0xe2fa38 returned;
+   * 0x84dcb8 returns 0 at once when that value is 0.  mcnt/gentry dump both
+   * maps' sizes so the next build knows whether they were never filled or
+   * just do not contain this key.  Layout from the disasm: mgr map
+   * {base=[mgr], count=[mgr+16], entry=0x28}; global map controller at
+   * [ub+0x16e7970] -> {buckets=[g], mask=[g+8]} (see 0x84dcb8 / 0x5930f4).
+   * Verify-first: every read goes through nx365_readable. */
+  uint64_t key = 0, mgr = 0, mbase = 0, mcnt = 0, gm = 0, gbase = 0, gmask = 0, gcnt = 0;
+  uint64_t ub = nx_rmw439_ub;
+  if (nx365_readable(sp0 + 0x50, 8))
+    key = *(volatile uint64_t *)(uintptr_t)(sp0 + 0x50);
+  if (ub && nx365_readable(ub + 0x1796640, 8)) {
+    mgr = *(volatile uint64_t *)(uintptr_t)(ub + 0x1796640);
+    if (mgr && nx365_readable(mgr, 24)) {
+      mbase = *(volatile uint64_t *)(uintptr_t)mgr;
+      mcnt = *(volatile uint64_t *)(uintptr_t)(mgr + 16);
+    }
+  }
+  if (ub && nx365_readable(ub + 0x16e7970, 8)) {
+    gm = *(volatile uint64_t *)(uintptr_t)(ub + 0x16e7970);
+    if (gm && nx365_readable(gm, 24)) {
+      gbase = *(volatile uint64_t *)(uintptr_t)gm;
+      gmask = *(volatile uint64_t *)(uintptr_t)(gm + 8);
+      gcnt = *(volatile uint64_t *)(uintptr_t)(gm + 16);
+    }
+  }
+  debugPrintf("[rmw440] #%u key=%llx x1=%p mgr=%p mbase=%p mcnt=%llu gm=%p gbase=%p gmask=%llx gcnt=%llu\n",
+              k, (unsigned long long)key, (void *)(uintptr_t)x20, (void *)(uintptr_t)mgr,
+              (void *)(uintptr_t)mbase, (unsigned long long)mcnt, (void *)(uintptr_t)gm,
+              (void *)(uintptr_t)gbase, (unsigned long long)gmask, (unsigned long long)gcnt);
+  if (mbase && mcnt && nx365_readable(mbase, 80)) {
+    const volatile uint64_t *e = (const volatile uint64_t *)(uintptr_t)mbase;
+    debugPrintf("[rmw440] entry0 %llx %llx %llx %llx %llx | entry1 %llx %llx %llx %llx %llx\n",
+                (unsigned long long)e[0], (unsigned long long)e[1], (unsigned long long)e[2],
+                (unsigned long long)e[3], (unsigned long long)e[4], (unsigned long long)e[5],
+                (unsigned long long)e[6], (unsigned long long)e[7], (unsigned long long)e[8],
+                (unsigned long long)e[9]);
+  }
 }
 __attribute__((naked)) static void nx_tramp_rmw439(void) {
   __asm__ volatile(
@@ -4892,6 +4932,7 @@ static void nx_rmw439_install(uintptr_t ub) {
   }
   nx_rmw439_str  = ub + 0x17923cu;
   nx_rmw439_cont = ub + 0xe2f978u;
+  nx_rmw439_ub   = ub;
   uint32_t patch[4] = {
     0x58000050u,  /* ldr x16, [pc, #8] */
     0xd61f0200u,  /* br x16 */
