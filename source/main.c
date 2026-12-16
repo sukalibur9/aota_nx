@@ -4875,6 +4875,46 @@ __attribute__((used, noinline)) static void nx_rmw439_fail(uint64_t res, uint64_
                 (unsigned long long)e[6], (unsigned long long)e[7], (unsigned long long)e[8],
                 (unsigned long long)e[9]);
   }
+  /* Build #441: key==0 in every #440 fail.  Dump the whole mgr map (entries of
+   * 40 bytes: {char *name, u64 objptr, u64 f16, u64 value24, u64 f32}; lower
+   * bound is by strcmp(name) then [objptr+40] vs [x1+40]) so the next log
+   * shows whether the failing name is missing, stored with value 0, or the
+   * array order is broken (entry0 was all zero in #440).  Also dump x1's
+   * fields and the target string.  Only for the first 2 failures. */
+  if (k <= 2u && mbase && mcnt && mcnt <= 64u && nx365_readable(mbase, (uint64_t)mcnt * 40u)) {
+    debugPrintf("[rmw441] #%u target=\"%s\" x1=%p x1q=%llx %llx %llx %llx %llx %llx %llx %llx\n",
+                k, nm, (void *)(uintptr_t)x20,
+                (unsigned long long)((x20 && nx365_readable(x20, 8)) ? *(volatile uint64_t *)(uintptr_t)x20 : 0),
+                (unsigned long long)((x20 && nx365_readable(x20 + 8, 8)) ? *(volatile uint64_t *)(uintptr_t)(x20 + 8) : 0),
+                (unsigned long long)((x20 && nx365_readable(x20 + 16, 8)) ? *(volatile uint64_t *)(uintptr_t)(x20 + 16) : 0),
+                (unsigned long long)((x20 && nx365_readable(x20 + 24, 8)) ? *(volatile uint64_t *)(uintptr_t)(x20 + 24) : 0),
+                (unsigned long long)((x20 && nx365_readable(x20 + 32, 8)) ? *(volatile uint64_t *)(uintptr_t)(x20 + 32) : 0),
+                (unsigned long long)((x20 && nx365_readable(x20 + 40, 8)) ? *(volatile uint64_t *)(uintptr_t)(x20 + 40) : 0),
+                (unsigned long long)((x20 && nx365_readable(x20 + 48, 8)) ? *(volatile uint64_t *)(uintptr_t)(x20 + 48) : 0),
+                (unsigned long long)((x20 && nx365_readable(x20 + 56, 8)) ? *(volatile uint64_t *)(uintptr_t)(x20 + 56) : 0));
+    for (unsigned i = 0; i < (unsigned)mcnt; i++) {
+      const volatile uint64_t *en = (const volatile uint64_t *)(uintptr_t)(mbase + (uint64_t)i * 40u);
+      uint64_t nm0 = en[0], ob = en[1], v16 = en[2], v24 = en[3], v32 = en[4];
+      char enm[33]; int j = 0;
+      if (nm0 && nx365_readable(nm0, 1)) {
+        unsigned lim = 0;
+        while (lim < 32u && nx365_readable(nm0 + lim, 1)) {
+          char c = ((const char *)(uintptr_t)nm0)[lim];
+          if (!c) break;
+          enm[j++] = (c >= 32 && c < 127) ? c : '.';
+          lim++;
+        }
+      }
+      enm[j] = 0;
+      uint64_t o40 = 0;
+      if (ob && nx365_readable(ob + 40, 4))
+        o40 = *(volatile uint32_t *)(uintptr_t)(ob + 40);
+      debugPrintf("[rmw441] e%02u name=\"%s\" nm=%llx obj=%llx obj40=%llx f16=%llx val24=%llx f32=%llx\n",
+                  i, enm, (unsigned long long)nm0, (unsigned long long)ob,
+                  (unsigned long long)o40, (unsigned long long)v16,
+                  (unsigned long long)v24, (unsigned long long)v32);
+    }
+  }
 }
 __attribute__((naked)) static void nx_tramp_rmw439(void) {
   __asm__ volatile(
