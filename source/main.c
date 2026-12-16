@@ -5003,7 +5003,7 @@ static void nx_rmw442_dump(const char *tag, uint64_t mgr, uint64_t base, uint64_
   static const unsigned idx[] = {0u,1u,2u,3u,31u,32u,33u,63u,64u,65u,95u};
   uint64_t cap = 0;
   if (mgr && nx365_readable(mgr + 24, 8)) cap = *(volatile uint64_t *)(uintptr_t)(mgr + 24);
-  debugPrintf("[rmw442] %s mgr=%p base=%p cnt=%llu cap=%llu\n", tag, (void *)(uintptr_t)mgr,
+  debugPrintf("[rmw443] %s mgr=%p base=%p cnt=%llu cap=%llu\n", tag, (void *)(uintptr_t)mgr,
               (void *)(uintptr_t)base, (unsigned long long)cnt, (unsigned long long)cap);
   if (!base) return;
   for (unsigned k = 0; k < sizeof idx / sizeof idx[0]; k++) {
@@ -5011,7 +5011,7 @@ static void nx_rmw442_dump(const char *tag, uint64_t mgr, uint64_t base, uint64_
     if ((uint64_t)i >= cnt) break;
     uint64_t ea = base + (uint64_t)i * 40u;
     if (!nx365_readable(ea, 40)) {
-      debugPrintf("[rmw442] e%02u unreadable @%p\n", i, (void *)(uintptr_t)ea);
+      debugPrintf("[rmw443] e%02u unreadable @%p\n", i, (void *)(uintptr_t)ea);
       continue;
     }
     const volatile uint64_t *e = (const volatile uint64_t *)(uintptr_t)ea;
@@ -5025,7 +5025,7 @@ static void nx_rmw442_dump(const char *tag, uint64_t mgr, uint64_t base, uint64_
       }
     }
     s[j] = 0;
-    debugPrintf("[rmw442] e%02u name=\"%s\" nm=%llx obj=%llx v16=%llx v24=%llx v32=%llx\n",
+    debugPrintf("[rmw443] e%02u name=\"%s\" nm=%llx obj=%llx v16=%llx v24=%llx v32=%llx\n",
                 i, s, (unsigned long long)nm, (unsigned long long)ob,
                 (unsigned long long)v16, (unsigned long long)v24, (unsigned long long)v32);
   }
@@ -5100,17 +5100,21 @@ __attribute__((naked)) static void nx_tramp_rmw442_grow(void) {
 }
 #define NX_RMW442_SORT_VA 0xe2f760u
 #define NX_RMW442_GROW_VA 0xe39bb0u
+/* #443: 0xe39b60 is `b e39bb8`, the second exit of the grow routine. It lands
+ * inside the 4-word patch at 0xe39bb0 (on the literal word), which crashed #442.
+ * Redirect it to 0xe39bb0 so both exits go through the hook. */
+#define NX_RMW443_GROWB_VA 0xe39b60u
 static void nx_rmw442_install_one(uintptr_t ub, uint32_t va, const uint32_t exp[4],
                                   void *tramp, const char *what) {
   uint32_t cur[4];
   for (int i = 0; i < 4; i++)
     cur[i] = *(volatile uint32_t *)(ub + va + 4u * (uint32_t)i);
   if (cur[0] == 0x58000050u && cur[1] == 0xd61f0200u) {
-    debugPrintf("[rmw442] hook %s @%p already applied -- ok\n", what, (void *)(ub + va));
+    debugPrintf("[rmw443] hook %s @%p already applied -- ok\n", what, (void *)(ub + va));
     return;
   }
   if (memcmp(cur, exp, sizeof cur) != 0) {
-    debugPrintf("[rmw442] SKIP %s: site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+    debugPrintf("[rmw443] SKIP %s: site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
                 what, cur[0], cur[1], cur[2], cur[3]);
     return;
   }
@@ -5121,7 +5125,7 @@ static void nx_rmw442_install_one(uintptr_t ub, uint32_t va, const uint32_t exp[
     (uint32_t)((uintptr_t)tramp >> 32),
   };
   so_patch_code((void *)(ub + va), patch, sizeof patch);
-  debugPrintf("[rmw442] hooked %s @%p -> tramp %p\n", what, (void *)(ub + va), tramp);
+  debugPrintf("[rmw443] hooked %s @%p -> tramp %p\n", what, (void *)(ub + va), tramp);
 }
 static void nx_rmw442_install(uintptr_t ub) {
   static const uint32_t exp_sort[4] = { 0x52800508u, 0xf10202dfu, 0x9b0856d4u, 0x540001edu };
@@ -5132,6 +5136,21 @@ static void nx_rmw442_install(uintptr_t ub) {
   nx_rmw442_bcont = ub + 0xe39bc0u;
   nx_rmw442_install_one(ub, NX_RMW442_SORT_VA, exp_sort, (void *)nx_tramp_rmw442_sort, "pre-sort");
   nx_rmw442_install_one(ub, NX_RMW442_GROW_VA, exp_grow, (void *)nx_tramp_rmw442_grow, "post-grow");
+  {
+    uint32_t cur = *(volatile uint32_t *)(ub + NX_RMW443_GROWB_VA);
+    if (cur == 0x14000016u) {          /* b e39bb8 */
+      uint32_t nb = 0x14000014u;       /* b e39bb0 */
+      if (so_patch_code((void *)(ub + NX_RMW443_GROWB_VA), &nb, sizeof nb) == 0)
+        debugPrintf("[rmw443] grow alt branch @%p redirected to hook\n",
+                    (void *)(ub + NX_RMW443_GROWB_VA));
+      else
+        debugPrintf("[rmw443] grow alt branch patch FAILED\n");
+    } else if (cur == 0x14000014u) {
+      debugPrintf("[rmw443] grow alt branch already redirected\n");
+    } else {
+      debugPrintf("[rmw443] SKIP grow alt branch: have 0x%08x\n", cur);
+    }
+  }
 }
 
 #define NX_ERRS322_VA 0xe72ffcu
