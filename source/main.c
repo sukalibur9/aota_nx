@@ -4984,6 +4984,156 @@ static void nx_rmw439_install(uintptr_t ub) {
               (void *)(ub + NX_RMW439_VA), (void *)nx_tramp_rmw439, (void *)nx_rmw439_cont);
 }
 
+/* ---------------------------------------------------------------------------
+ * Build #442: #441 proved the mgr map is intact-but-short: 33 entries, sorted,
+ * name "" at e00, and the 32 named entries are exactly registrations #65..#96
+ * (0xe2ec24 registers 96 builtins, then tail-calls the sort/dedupe at 0xe2f728).
+ * The 64 missing ones (Internal-ErrorShader, Soft.psd, ...) are the first 64
+ * registrations.  Two candidates: the 0xe39b04 vector grow (memcpy of the old
+ * 64 entries when append #65 doubles the buffer) loses them, or the
+ * sort/dedupe removes them.  Log the vector right after that grow (0xe39bb0)
+ * and right before the sort body (0xe2f760) to see which side has the zeros.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_rmw442_cont;   /* -> ub+0xe2f770 */
+volatile uint64_t nx_rmw442_low;    /* -> ub+0xe2f7a8 */
+volatile uint64_t nx_rmw442_bcont;  /* -> ub+0xe39bc0 */
+volatile uint64_t nx_rmw442_ub;
+
+static void nx_rmw442_dump(const char *tag, uint64_t mgr, uint64_t base, uint64_t cnt) {
+  static const unsigned idx[] = {0u,1u,2u,3u,31u,32u,33u,63u,64u,65u,95u};
+  uint64_t cap = 0;
+  if (mgr && nx365_readable(mgr + 24, 8)) cap = *(volatile uint64_t *)(uintptr_t)(mgr + 24);
+  debugPrintf("[rmw442] %s mgr=%p base=%p cnt=%llu cap=%llu\n", tag, (void *)(uintptr_t)mgr,
+              (void *)(uintptr_t)base, (unsigned long long)cnt, (unsigned long long)cap);
+  if (!base) return;
+  for (unsigned k = 0; k < sizeof idx / sizeof idx[0]; k++) {
+    unsigned i = idx[k];
+    if ((uint64_t)i >= cnt) break;
+    uint64_t ea = base + (uint64_t)i * 40u;
+    if (!nx365_readable(ea, 40)) {
+      debugPrintf("[rmw442] e%02u unreadable @%p\n", i, (void *)(uintptr_t)ea);
+      continue;
+    }
+    const volatile uint64_t *e = (const volatile uint64_t *)(uintptr_t)ea;
+    uint64_t nm = e[0], ob = e[1], v16 = e[2], v24 = e[3], v32 = e[4];
+    char s[33]; int j = 0;
+    if (nm && nx365_readable(nm, 1)) {
+      for (unsigned l = 0; l < 32u && nx365_readable(nm + l, 1); l++) {
+        char c = ((const char *)(uintptr_t)nm)[l];
+        if (!c) break;
+        s[j++] = (c >= 32 && c < 127) ? c : '.';
+      }
+    }
+    s[j] = 0;
+    debugPrintf("[rmw442] e%02u name=\"%s\" nm=%llx obj=%llx v16=%llx v24=%llx v32=%llx\n",
+                i, s, (unsigned long long)nm, (unsigned long long)ob,
+                (unsigned long long)v16, (unsigned long long)v24, (unsigned long long)v32);
+  }
+}
+__attribute__((used, noinline)) static void nx_rmw442_sort(uint64_t mgr, uint64_t cnt, uint64_t base) {
+  nx_rmw442_dump("pre-sort", mgr, base, cnt);
+}
+__attribute__((used, noinline)) static void nx_rmw442_grow(uint64_t mgr, uint64_t newbase) {
+  uint64_t cnt = 0;
+  if (mgr && nx365_readable(mgr + 16, 8)) cnt = *(volatile uint64_t *)(uintptr_t)(mgr + 16);
+  nx_rmw442_dump("post-grow", mgr, newbase, cnt);
+}
+__attribute__((naked)) static void nx_tramp_rmw442_sort(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "str x8, [sp, #64]\n"
+    "str x30, [sp, #72]\n"
+    "mov x0, x19\n"
+    "mov x1, x22\n"
+    "mov x2, x21\n"
+    "bl nx_rmw442_sort\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldr x8, [sp, #64]\n"
+    "ldr x30, [sp, #72]\n"
+    "add sp, sp, #80\n"
+    "mov w8, #0x28\n"
+    "cmp x22, #0x80\n"
+    "madd x20, x22, x8, x21\n"
+    "adrp x16, nx_rmw442_low\n"
+    "ldr x16, [x16, :lo12:nx_rmw442_low]\n"
+    "adrp x17, nx_rmw442_cont\n"
+    "ldr x17, [x17, :lo12:nx_rmw442_cont]\n"
+    "cmp x22, #0x80\n"
+    "csel x16, x16, x17, ls\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_rmw442_grow(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "str x8, [sp, #64]\n"
+    "str x30, [sp, #72]\n"
+    "mov x0, x19\n"
+    "mov x1, x21\n"
+    "bl nx_rmw442_grow\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldr x8, [sp, #64]\n"
+    "ldr x30, [sp, #72]\n"
+    "add sp, sp, #80\n"
+    "lsl x8, x20, #1\n"
+    "str x8, [x19, #24]\n"
+    "str x21, [x19]\n"
+    "ldp x20, x19, [sp, #16]\n"
+    "adrp x16, nx_rmw442_bcont\n"
+    "ldr x16, [x16, :lo12:nx_rmw442_bcont]\n"
+    "br x16\n"
+  );
+}
+#define NX_RMW442_SORT_VA 0xe2f760u
+#define NX_RMW442_GROW_VA 0xe39bb0u
+static void nx_rmw442_install_one(uintptr_t ub, uint32_t va, const uint32_t exp[4],
+                                  void *tramp, const char *what) {
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + va + 4u * (uint32_t)i);
+  if (cur[0] == 0x58000050u && cur[1] == 0xd61f0200u) {
+    debugPrintf("[rmw442] hook %s @%p already applied -- ok\n", what, (void *)(ub + va));
+    return;
+  }
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[rmw442] SKIP %s: site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                what, cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)tramp,
+    (uint32_t)((uintptr_t)tramp >> 32),
+  };
+  so_patch_code((void *)(ub + va), patch, sizeof patch);
+  debugPrintf("[rmw442] hooked %s @%p -> tramp %p\n", what, (void *)(ub + va), tramp);
+}
+static void nx_rmw442_install(uintptr_t ub) {
+  static const uint32_t exp_sort[4] = { 0x52800508u, 0xf10202dfu, 0x9b0856d4u, 0x540001edu };
+  static const uint32_t exp_grow[4] = { 0xd37ffa88u, 0xf9000e68u, 0xf9000275u, 0xa9414ff4u };
+  nx_rmw442_ub    = ub;
+  nx_rmw442_cont  = ub + 0xe2f770u;
+  nx_rmw442_low   = ub + 0xe2f7a8u;
+  nx_rmw442_bcont = ub + 0xe39bc0u;
+  nx_rmw442_install_one(ub, NX_RMW442_SORT_VA, exp_sort, (void *)nx_tramp_rmw442_sort, "pre-sort");
+  nx_rmw442_install_one(ub, NX_RMW442_GROW_VA, exp_grow, (void *)nx_tramp_rmw442_grow, "post-grow");
+}
+
 #define NX_ERRS322_VA 0xe72ffcu
 
 static void nx_errs322_install(uintptr_t ub) {
@@ -5398,6 +5548,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_ced437_install(ub);     /* #437: NULL head in the file-queue worker */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
+  nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
