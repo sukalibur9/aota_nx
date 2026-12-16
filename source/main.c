@@ -5351,20 +5351,24 @@ __attribute__((used, noinline)) static void nx_ced437_null(uint64_t vec) {
   uint64_t *v = (uint64_t *)(uintptr_t)vec;
   uint64_t cnt = v[2], dat = v[0];
   uint64_t *d = (uint64_t *)(uintptr_t)dat;
-  uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
-  if (d && cnt > 0) {
+  uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0, ql = 0, nz = 0;
+  if (d && cnt > 0 && nx365_readable((uintptr_t)d, (size_t)((cnt > 256 ? 256 : cnt) * 8u))) {
+    uint64_t lim = cnt > 256 ? 256 : cnt;
+    for (uint64_t i = 0; i < lim; i++) if (d[i]) nz++;
     q0 = d[0];
-    q1 = cnt > 1 ? d[1] : 0;
-    q2 = cnt > 2 ? d[2] : 0;
-    q3 = cnt > 3 ? d[3] : 0;
+    q1 = lim > 1 ? d[1] : 0;
+    q2 = lim > 2 ? d[2] : 0;
+    q3 = lim > 3 ? d[3] : 0;
+    ql = d[lim - 1];
   }
-  if (n <= 8)
-    debugPrintf("[ced437] NULL head #%llu vec=0x%llx data=0x%llx count=%llu cap2=0x%llx headq=0x%llx,0x%llx,0x%llx,0x%llx -> dropped\n",
+  if (n <= 12)
+    debugPrintf("[ced437] NULL head #%llu vec=0x%llx data=0x%llx count=%llu cap2=0x%llx nz=%llu headq=0x%llx,0x%llx,0x%llx,0x%llx last=0x%llx -> dropped\n",
                 (unsigned long long)n, (unsigned long long)vec,
                 (unsigned long long)dat, (unsigned long long)cnt,
-                (unsigned long long)v[3], (unsigned long long)q0,
-                (unsigned long long)q1, (unsigned long long)q2,
-                (unsigned long long)q3);
+                (unsigned long long)v[3], (unsigned long long)nz,
+                (unsigned long long)q0, (unsigned long long)q1,
+                (unsigned long long)q2, (unsigned long long)q3,
+                (unsigned long long)ql);
   if (d && cnt > 0) {
     for (uint64_t i = 1; i < cnt; i++) d[i - 1] = d[i];
     v[2] = cnt - 1;
@@ -5409,6 +5413,101 @@ __attribute__((naked)) static void nx_tramp_ced437(void) {
   );
 }
 #define NX_CED437_VA 0xcedbc4u
+/* ---------------------------------------------------------------------------
+ * Build #444: the #443 log shows the file-queue worker finding 47 entries in
+ * its vector and ALL of them zero (nx_ced437_null nz=...). The worker is the
+ * only reader; 0xceda24 (splitter) fills the two stack vectors right before
+ * 0xcedb78 reads the head. Dump both vectors immediately after the splitter
+ * returns so the next log separates "splitter never stored" (all zero right
+ * after the fill) from "stored valid, zeroed before the worker read".
+ * Patch at 0xcedba0 (bl 0xceda24): trampoline replays the splitter call, dumps
+ * vecA (x22) and vecB (x20), then replays the three displaced words
+ * (ldr x9,[x22,#16]; ldr x8,[x20,#16]; orr x9,x9,x8) and resumes at 0xcedbb0.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ced444_split;   /* -> libunity+0xceda24 */
+volatile uint64_t nx_ced444_cont;    /* -> libunity+0xcedbb0 */
+__attribute__((used)) static uint64_t nx_ced444_dumps;
+__attribute__((used, noinline)) static void nx_ced444_dump(uint64_t va, uint64_t vb) {
+  uint64_t n = ++nx_ced444_dumps;
+  if (n > 16) return;
+  uint64_t *a = (uint64_t *)(uintptr_t)va, *b = (uint64_t *)(uintptr_t)vb;
+  if (!a || !b) return;
+  uint64_t ac = a[2], ad = a[0], bc = b[2], bd = b[0];
+  if (ac == 0 && bc == 0) { nx_ced444_dumps--; return; }
+  uint64_t anz = 0, bnz = 0, a0 = 0, al = 0, b0 = 0, bl_ = 0;
+  if (ad && ac > 0 && nx365_readable((uintptr_t)ad, (size_t)((ac > 256 ? 256 : ac) * 8u))) {
+    uint64_t lim = ac > 256 ? 256 : ac;
+    for (uint64_t i = 0; i < lim; i++) if (((uint64_t *)(uintptr_t)ad)[i]) anz++;
+    a0 = ((uint64_t *)(uintptr_t)ad)[0];
+    al = ((uint64_t *)(uintptr_t)ad)[lim - 1];
+  }
+  if (bd && bc > 0 && nx365_readable((uintptr_t)bd, (size_t)((bc > 256 ? 256 : bc) * 8u))) {
+    uint64_t lim = bc > 256 ? 256 : bc;
+    for (uint64_t i = 0; i < lim; i++) if (((uint64_t *)(uintptr_t)bd)[i]) bnz++;
+    b0 = ((uint64_t *)(uintptr_t)bd)[0];
+    bl_ = ((uint64_t *)(uintptr_t)bd)[lim - 1];
+  }
+  debugPrintf("[ced444] post-split #%llu A=%llu/0x%llx@0x%llx nz=%llu q0=0x%llx ql=0x%llx | B=%llu/0x%llx@0x%llx nz=%llu q0=0x%llx ql=0x%llx\n",
+              (unsigned long long)n,
+              (unsigned long long)ac, (unsigned long long)a[3], (unsigned long long)ad,
+              (unsigned long long)anz, (unsigned long long)a0, (unsigned long long)al,
+              (unsigned long long)bc, (unsigned long long)b[3], (unsigned long long)bd,
+              (unsigned long long)bnz, (unsigned long long)b0, (unsigned long long)bl_);
+}
+__attribute__((naked)) static void nx_tramp_ced444(void) {
+  __asm__ volatile(
+    "stp x0, x1, [sp, #-112]!\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "str x30, [sp, #80]\n"
+    "adrp x16, nx_ced444_split\n"
+    "ldr x16, [x16, :lo12:nx_ced444_split]\n"
+    "blr x16\n"                      /* original bl 0xceda24 */
+    "mov x0, x22\n"
+    "mov x1, x20\n"
+    "adrp x16, nx_ced444_dump\n"
+    "add x16, x16, :lo12:nx_ced444_dump\n"
+    "blr x16\n"
+    "ldr x30, [sp, #80]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #112\n"
+    "ldr x9, [x22, #16]\n"           /* displaced stock 0xcedba4 */
+    "ldr x8, [x20, #16]\n"           /* displaced stock 0xcedba8 */
+    "orr x9, x9, x8\n"               /* displaced stock 0xcedbac */
+    "adrp x16, nx_ced444_cont\n"
+    "ldr x16, [x16, :lo12:nx_ced444_cont]\n"
+    "br x16\n"
+  );
+}
+#define NX_CED444_VA 0xcedba0u
+static void nx_ced444_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x97ffffa1u, 0xf9400ac9u, 0xf9400a88u, 0xaa080129u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_CED444_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[ced444] SKIP: splitter site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ced444_split = ub + 0xceda24u;
+  nx_ced444_cont  = ub + 0xcedbb0u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_ced444,
+    (uint32_t)((uintptr_t)nx_tramp_ced444 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_CED444_VA), patch, sizeof patch);
+  debugPrintf("[ced444] hooked queue splitter @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_CED444_VA), (void *)nx_tramp_ced444,
+              (void *)nx_ced444_cont);
+}
 static void nx_ced437_install(uintptr_t ub) {
   static const uint32_t exp[4] = { 0xf9400328u, 0xf9400114u, 0x91016688u, 0x08dffd08u };
   uint32_t cur[4];
@@ -5565,6 +5664,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_sz416_install(ub);      /* #416: NULL vector base before the memset */
   nx_ss427_install(ub);      /* #427: string assign from a garbage length */
   nx_ced437_install(ub);     /* #437: NULL head in the file-queue worker */
+  nx_ced444_install(ub);     /* #444: dump queue vectors right after the splitter */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
