@@ -5000,6 +5000,15 @@ volatile uint64_t nx_rmw442_bcont;  /* -> ub+0xe39bc0 */
 volatile uint64_t nx_rmw442_ub;
 volatile uint64_t nx_rmw445_cont;    /* -> ub+0xe39b14 */
 __attribute__((used)) static uint64_t nx_rmw445_pre_n;   /* #445 */
+/* #447: snapshot of the live entries taken in the pre-grow hook.  #446 proved
+ * that by the time the post-grow hook runs, the realloc path has already
+ * freed the old block and the allocator has overwritten the first entry's
+ * name pointer (entry e00 name became "" -> Internal-ErrorShader lookup
+ * failed -> NULL resource -> crash in libunity+0x11f4548).  Copy the bytes
+ * BEFORE the realloc touches them. */
+#define NX_RMW446_SNAP_BYTES 32768u
+static uint64_t nx_rmw446_snap_mgr, nx_rmw446_snap_base, nx_rmw446_snap_bytes;
+static uint8_t nx_rmw446_snap[NX_RMW446_SNAP_BYTES];
 
 static void nx_rmw442_dump(const char *tag, uint64_t mgr, uint64_t base, uint64_t cnt) {
   static const unsigned idx[] = {0u,1u,2u,3u,31u,32u,33u,63u,64u,65u,95u};
@@ -5066,6 +5075,18 @@ __attribute__((used, noinline)) static void nx_rmw445_pre(uint64_t mgr) {
               (unsigned long long)n, (unsigned long long)mgr,
               (unsigned long long)base, (unsigned long long)cnt,
               (unsigned long long)cap);
+  /* #447: snapshot the entries now, while the old buffer is still intact. */
+  nx_rmw446_snap_bytes = 0;
+  if (base && cnt > 0 && cnt <= NX_RMW446_SNAP_BYTES / 40u) {
+    uint64_t bytes = cnt * 40u;
+    if (nx365_readable(base, bytes)) {
+      const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)base;
+      for (uint64_t i = 0; i < bytes; i++) nx_rmw446_snap[i] = s[i];
+      nx_rmw446_snap_mgr = mgr;
+      nx_rmw446_snap_base = base;
+      nx_rmw446_snap_bytes = bytes;
+    }
+  }
   nx_rmw445_hdr("old", base);
   nx_rmw442_dump("pre-grow", mgr, base, cnt);
 }
@@ -5099,31 +5120,44 @@ __attribute__((used, noinline)) static void nx_rmw442_grow(uint64_t mgr, uint64_
     cnt = *(volatile uint64_t *)(uintptr_t)(mgr + 16);
     oldbase = *(volatile uint64_t *)(uintptr_t)mgr;
   }
-  /* #446: the #445 log shows the realloc path (0x122c048) moving the buffer
-   * to a new address and leaving it zero when old and new sit in the same
-   * block (grow #4: old=0x...2db0 -> new=0x...2e80, same 64K page; #2/#3
-   * crossed blocks and copied fine).  The old block still holds the intact
-   * entries right after realloc, so repair the move before any logging can
-   * allocate over it. */
+  /* #447: restore the pre-grow snapshot over a moved buffer.  The old block
+   * is already freed/clobbered here, so fall back to copying from it only if
+   * no matching snapshot exists. */
   if (oldbase && newbase && oldbase != newbase && cnt > 0 && cnt < 100000u) {
     uint64_t bytes = cnt * 40u;
-    if (nx365_readable(oldbase, bytes) && nx365_readable(newbase, bytes)) {
-      const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)oldbase;
+    if (nx365_readable(newbase, bytes)) {
       volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)newbase;
-      uint64_t diff = bytes;
-      for (uint64_t i = 0; i < bytes; i++) {
-        if (s[i] != d[i]) { diff = i; break; }
-      }
-      if (diff < bytes) {
-        if (newbase < oldbase) {
-          for (uint64_t i = 0; i < bytes; i++) d[i] = s[i];
-        } else {
-          for (uint64_t i = bytes; i-- > 0; ) d[i] = s[i];
+      if (nx_rmw446_snap_bytes == bytes && nx_rmw446_snap_mgr == mgr &&
+          nx_rmw446_snap_base == oldbase) {
+        uint64_t diff = bytes;
+        for (uint64_t i = 0; i < bytes; i++) {
+          if (nx_rmw446_snap[i] != d[i]) { diff = i; break; }
         }
-        debugPrintf("[rmw446] repaired moved grow mgr=0x%llx old=0x%llx new=0x%llx cnt=%llu bytes=%llu firstdiff=%llu\n",
-                    (unsigned long long)mgr, (unsigned long long)oldbase,
-                    (unsigned long long)newbase, (unsigned long long)cnt,
-                    (unsigned long long)bytes, (unsigned long long)diff);
+        if (diff < bytes) {
+          for (uint64_t i = 0; i < bytes; i++) d[i] = nx_rmw446_snap[i];
+          debugPrintf("[rmw447] restored snapshot grow mgr=0x%llx old=0x%llx new=0x%llx cnt=%llu bytes=%llu firstdiff=%llu\n",
+                      (unsigned long long)mgr, (unsigned long long)oldbase,
+                      (unsigned long long)newbase, (unsigned long long)cnt,
+                      (unsigned long long)bytes, (unsigned long long)diff);
+        }
+        nx_rmw446_snap_bytes = 0;
+      } else if (nx365_readable(oldbase, bytes)) {
+        const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)oldbase;
+        uint64_t diff = bytes;
+        for (uint64_t i = 0; i < bytes; i++) {
+          if (s[i] != d[i]) { diff = i; break; }
+        }
+        if (diff < bytes) {
+          if (newbase < oldbase) {
+            for (uint64_t i = 0; i < bytes; i++) d[i] = s[i];
+          } else {
+            for (uint64_t i = bytes; i-- > 0; ) d[i] = s[i];
+          }
+          debugPrintf("[rmw446] repaired moved grow mgr=0x%llx old=0x%llx new=0x%llx cnt=%llu bytes=%llu firstdiff=%llu\n",
+                      (unsigned long long)mgr, (unsigned long long)oldbase,
+                      (unsigned long long)newbase, (unsigned long long)cnt,
+                      (unsigned long long)bytes, (unsigned long long)diff);
+        }
       }
     }
   }
