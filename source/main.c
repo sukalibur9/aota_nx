@@ -4998,6 +4998,8 @@ volatile uint64_t nx_rmw442_cont;   /* -> ub+0xe2f770 */
 volatile uint64_t nx_rmw442_low;    /* -> ub+0xe2f7a8 */
 volatile uint64_t nx_rmw442_bcont;  /* -> ub+0xe39bc0 */
 volatile uint64_t nx_rmw442_ub;
+volatile uint64_t nx_rmw445_cont;    /* -> ub+0xe39b14 */
+__attribute__((used)) static uint64_t nx_rmw445_pre_n;   /* #445 */
 
 static void nx_rmw442_dump(const char *tag, uint64_t mgr, uint64_t base, uint64_t cnt) {
   static const unsigned idx[] = {0u,1u,2u,3u,31u,32u,33u,63u,64u,65u,95u};
@@ -5033,9 +5035,76 @@ static void nx_rmw442_dump(const char *tag, uint64_t mgr, uint64_t base, uint64_
 __attribute__((used, noinline)) static void nx_rmw442_sort(uint64_t mgr, uint64_t cnt, uint64_t base) {
   nx_rmw442_dump("pre-sort", mgr, base, cnt);
 }
+/* #445: the #444 log shows the resource map losing ALL old entries on the
+ * grow from base 0x44055c2db0 (cnt=2, entries valid) to 0x44055c2e80 (cnt=4,
+ * all zero). Dump the old block right before the grow (hook 0xe39b04) and the
+ * old + new blocks right after the realloc/memcpy (hook 0xe39bb0), plus the
+ * 0x40 bytes before each base (engine heap header / size), so the next log
+ * shows whether the old buffer was already zero before the grow or the copy
+ * itself dropped it. */
+static void nx_rmw445_hdr(const char *tag, uint64_t base) {
+  if (!base || !nx365_readable(base - 0x40, 0x40)) return;
+  const volatile uint64_t *h = (const volatile uint64_t *)(uintptr_t)(base - 0x40);
+  debugPrintf("[rmw445] %s hdr@%p-0x40: %llx %llx %llx %llx %llx %llx %llx %llx\n",
+              tag, (void *)(uintptr_t)base,
+              (unsigned long long)h[0], (unsigned long long)h[1],
+              (unsigned long long)h[2], (unsigned long long)h[3],
+              (unsigned long long)h[4], (unsigned long long)h[5],
+              (unsigned long long)h[6], (unsigned long long)h[7]);
+}
+__attribute__((used, noinline)) static void nx_rmw445_pre(uint64_t mgr) {
+  uint64_t n = ++nx_rmw445_pre_n;
+  if (!mgr || !nx365_readable(mgr, 32)) {
+    debugPrintf("[rmw445] pre-grow #%llu mgr=0x%llx unreadable\n",
+                (unsigned long long)n, (unsigned long long)mgr);
+    return;
+  }
+  uint64_t base = *(volatile uint64_t *)(uintptr_t)mgr;
+  uint64_t cnt  = *(volatile uint64_t *)(uintptr_t)(mgr + 16);
+  uint64_t cap  = *(volatile uint64_t *)(uintptr_t)(mgr + 24);
+  debugPrintf("[rmw445] pre-grow #%llu mgr=0x%llx base=0x%llx cnt=%llu capfield=0x%llx\n",
+              (unsigned long long)n, (unsigned long long)mgr,
+              (unsigned long long)base, (unsigned long long)cnt,
+              (unsigned long long)cap);
+  nx_rmw445_hdr("old", base);
+  nx_rmw442_dump("pre-grow", mgr, base, cnt);
+}
+__attribute__((naked)) static void nx_tramp_rmw445_pre(void) {
+  __asm__ volatile(
+    "sub sp, sp, #96\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "str x30, [sp, #80]\n"
+    "bl nx_rmw445_pre\n"
+    "ldr x30, [sp, #80]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #96\n"
+    "ldr x8, [x0, #24]\n"           /* displaced stock 0xe39b04 */
+    "ands x8, x8, #0xfffffffffffffffe\n"
+    "csinc x1, x8, xzr, ne\n"
+    "adrp x16, nx_rmw445_cont\n"
+    "ldr x16, [x16, :lo12:nx_rmw445_cont]\n"
+    "br x16\n"
+  );
+}
 __attribute__((used, noinline)) static void nx_rmw442_grow(uint64_t mgr, uint64_t newbase) {
-  uint64_t cnt = 0;
-  if (mgr && nx365_readable(mgr + 16, 8)) cnt = *(volatile uint64_t *)(uintptr_t)(mgr + 16);
+  uint64_t cnt = 0, oldbase = 0;
+  if (mgr && nx365_readable(mgr + 16, 8)) {
+    cnt = *(volatile uint64_t *)(uintptr_t)(mgr + 16);
+    oldbase = *(volatile uint64_t *)(uintptr_t)mgr;
+  }
+  debugPrintf("[rmw445] post-grow mgr=0x%llx oldbase=0x%llx newbase=0x%llx cnt=%llu\n",
+              (unsigned long long)mgr, (unsigned long long)oldbase,
+              (unsigned long long)newbase, (unsigned long long)cnt);
+  nx_rmw445_hdr("old", oldbase);
+  nx_rmw445_hdr("new", newbase);
+  nx_rmw442_dump("old-entries", mgr, oldbase, cnt);
   nx_rmw442_dump("post-grow", mgr, newbase, cnt);
 }
 __attribute__((naked)) static void nx_tramp_rmw442_sort(void) {
@@ -5104,6 +5173,7 @@ __attribute__((naked)) static void nx_tramp_rmw442_grow(void) {
  * inside the 4-word patch at 0xe39bb0 (on the literal word), which crashed #442.
  * Redirect it to 0xe39bb0 so both exits go through the hook. */
 #define NX_RMW443_GROWB_VA 0xe39b60u
+#define NX_RMW445_PRE_VA 0xe39b04u
 static void nx_rmw442_install_one(uintptr_t ub, uint32_t va, const uint32_t exp[4],
                                   void *tramp, const char *what) {
   uint32_t cur[4];
@@ -5134,8 +5204,13 @@ static void nx_rmw442_install(uintptr_t ub) {
   nx_rmw442_cont  = ub + 0xe2f770u;
   nx_rmw442_low   = ub + 0xe2f7a8u;
   nx_rmw442_bcont = ub + 0xe39bc0u;
+  nx_rmw445_cont  = ub + 0xe39b14u;
   nx_rmw442_install_one(ub, NX_RMW442_SORT_VA, exp_sort, (void *)nx_tramp_rmw442_sort, "pre-sort");
   nx_rmw442_install_one(ub, NX_RMW442_GROW_VA, exp_grow, (void *)nx_tramp_rmw442_grow, "post-grow");
+  {
+    static const uint32_t exp_pre[4] = { 0xf9400c08u, 0xf27ff908u, 0x9a9f1501u, 0x14000001u };
+    nx_rmw442_install_one(ub, NX_RMW445_PRE_VA, exp_pre, (void *)nx_tramp_rmw445_pre, "pre-grow");
+  }
   {
     uint32_t cur = *(volatile uint32_t *)(ub + NX_RMW443_GROWB_VA);
     if (cur == 0x14000016u) {          /* b e39bb8 */
