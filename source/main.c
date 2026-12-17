@@ -4885,7 +4885,7 @@ __attribute__((used, noinline)) static void nx_rmw439_fail(uint64_t res, uint64_
                 (unsigned long long)hidx);
     if (hbase && hw && (hw & 7u) == 0u && hw <= 0x3ffff8u) {
       uint32_t nb = (hw >> 3) + 1u;
-      unsigned nonempty = 0, hits = 0, hit_i = 0;
+      unsigned occ = 0, hits = 0, hit_i = 0;
       uint64_t hit_val = 0;
       for (unsigned i = 0; i < nb; i++) {
         uint64_t ea = hbase + (uint64_t)i * 24u;
@@ -4893,19 +4893,21 @@ __attribute__((used, noinline)) static void nx_rmw439_fail(uint64_t res, uint64_
         uint32_t tag = *(volatile uint32_t *)(uintptr_t)ea;
         uint64_t ek = *(volatile uint64_t *)(uintptr_t)(ea + 8);
         uint64_t ev = *(volatile uint64_t *)(uintptr_t)(ea + 16);
-        if (tag || ek) {
-          if (nonempty < 4u)
+        /* #449: the empty sentinel is tag=0xffffffff, key=0, val=0; the old
+         * #448 test (tag || ek) counted every sentinel bucket as non-empty. */
+        if (tag != 0xffffffffu) {
+          if (occ < 4u)
             debugPrintf("[rmw448] b%u tag=%x key=%llx val=%llx\n", i, tag,
                         (unsigned long long)ek, (unsigned long long)ev);
-          nonempty++;
+          occ++;
           if (ek == key) {
             hits++;
             if (!hit_i) { hit_i = i + 1u; hit_val = ev; }
           }
         }
       }
-      debugPrintf("[rmw448] #%u nb=%u nonempty=%u hits=%u hit_i=%u hit_val=%llx\n", k, nb,
-                  nonempty, hits, hit_i, (unsigned long long)hit_val);
+      debugPrintf("[rmw448] #%u nb=%u occ=%u hits=%u hit_i=%u hit_val=%llx\n", k, nb,
+                  occ, hits, hit_i, (unsigned long long)hit_val);
     }
   }
   if (mbase && mcnt && nx365_readable(mbase, 80)) {
@@ -5329,6 +5331,110 @@ static void nx_rmw442_install(uintptr_t ub) {
       debugPrintf("[rmw443] SKIP grow alt branch: have 0x%08x\n", cur);
     }
   }
+}
+
+/* ---------------------------------------------------------------------------
+ * Build #449: #448 showed the global hash map is valid but completely empty
+ * (65536 sentinel buckets tag=0xffffffff), so 0x84dcb8 misses and falls back
+ * to c47600(key) -> f858f0(pm,key,-1).  That fallback returns 0.  f858f0 does
+ * f8571c (loaded-object cache) then f859d4 (load by key), and f859d4 first
+ * calls f95820([pm+0x80], key, &desc) and only on success calls f860c8(...).
+ * Hook the two call sites in f859d4 to see whether f95820 rejected the key or
+ * f860c8 failed to load it, and dump the persistent-manager range fields.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_rmw449_f95820;  /* -> ub+0xf95820 (lookup by key) */
+volatile uint64_t nx_rmw449_cont1;   /* -> ub+0xf85ac8 */
+volatile uint64_t nx_rmw449_cont2;   /* -> ub+0xf85b08 */
+volatile uint64_t nx_rmw449_skip;    /* -> ub+0xf85ae8 */
+__attribute__((used, noinline)) static void nx_rmw449_res(uint64_t w0, uint64_t pm,
+                                                          uint64_t key, uint64_t d0,
+                                                          uint64_t d1) {
+  static unsigned n;
+  if ((uint32_t)(key >> 32) != 0x07e25105u) return;
+  unsigned k = ++n;
+  if (k > 12u) return;
+  uint64_t fm = 0, fb = 0, fmax = 0, fid = 0;
+  if (pm && nx365_readable(pm + 0x80, 8)) {
+    fm = *(volatile uint64_t *)(uintptr_t)(pm + 0x80);
+    if (fm && nx365_readable(fm + 132, 12)) {
+      fb   = *(volatile uint32_t *)(uintptr_t)(fm + 132);
+      fmax = *(volatile uint32_t *)(uintptr_t)(fm + 136);
+      fid  = *(volatile uint32_t *)(uintptr_t)(fm + 140);
+    }
+  }
+  debugPrintf("[rmw449] res #%u key=%llx w0=%x d0=%llx d1=%llx pm=%p fm=%p base=%llx max=%llx fid=%llx\n",
+              k, (unsigned long long)key, (unsigned)(w0 & 0xffffffffu),
+              (unsigned long long)d0, (unsigned long long)d1,
+              (void *)(uintptr_t)pm, (void *)(uintptr_t)fm,
+              (unsigned long long)fb, (unsigned long long)fmax,
+              (unsigned long long)fid);
+}
+__attribute__((used, noinline)) static void nx_rmw449_done(uint64_t res, uint64_t key,
+                                                           uint64_t pm) {
+  static unsigned n;
+  if ((uint32_t)(key >> 32) != 0x07e25105u) return;
+  unsigned k = ++n;
+  if (k > 12u) return;
+  debugPrintf("[rmw449] done #%u key=%llx res=%p pm=%p\n", k,
+              (unsigned long long)key, (void *)(uintptr_t)res,
+              (void *)(uintptr_t)pm);
+}
+__attribute__((naked)) static void nx_tramp_rmw449_res(void) {
+  __asm__ volatile(
+    "sub sp, sp, #32\n"
+    "str x30, [sp, #0]\n"
+    "adrp x16, nx_rmw449_f95820\n"
+    "ldr x16, [x16, :lo12:nx_rmw449_f95820]\n"
+    "blr x16\n"                       /* original f95820([pm+0x80], key, sp) */
+    "str w0, [sp, #8]\n"
+    "mov x1, x19\n"                   /* pm */
+    "ldr x2, [sp, #56]\n"             /* key = caller sp+24 */
+    "ldr x3, [sp, #32]\n"             /* desc d0 = caller sp+0 */
+    "ldr x4, [sp, #40]\n"             /* desc d1 = caller sp+8 */
+    "bl nx_rmw449_res\n"
+    "ldr w0, [sp, #8]\n"
+    "ldr x30, [sp, #0]\n"
+    "add sp, sp, #32\n"
+    "mov x23, xzr\n"                  /* displaced f85abc */
+    "tbz w0, #0, 1f\n"                /* displaced f85ac0 */
+    "ldr x1, [sp, #24]\n"             /* displaced f85ac4 */
+    "adrp x16, nx_rmw449_cont1\n"
+    "ldr x16, [x16, :lo12:nx_rmw449_cont1]\n"
+    "br x16\n"                        /* -> f85ac8 */
+    "1:\n"
+    "adrp x16, nx_rmw449_skip\n"
+    "ldr x16, [x16, :lo12:nx_rmw449_skip]\n"
+    "br x16\n"                        /* -> f85ae8 */
+  );
+}
+__attribute__((naked)) static void nx_tramp_rmw449_done(void) {
+  __asm__ volatile(
+    "sub sp, sp, #32\n"
+    "str x30, [sp, #0]\n"
+    "mov x0, x23\n"
+    "ldr x1, [sp, #56]\n"             /* key = caller sp+24 */
+    "mov x2, x19\n"                   /* pm */
+    "bl nx_rmw449_done\n"
+    "ldr x30, [sp, #0]\n"
+    "add sp, sp, #32\n"
+    "mov x0, x23\n"                   /* displaced f85af8 */
+    "ldp x20, x19, [sp, #64]\n"       /* displaced f85afc */
+    "ldp x22, x21, [sp, #48]\n"       /* displaced f85b00 */
+    "ldr x30, [sp, #16]\n"            /* displaced f85b04 */
+    "adrp x16, nx_rmw449_cont2\n"
+    "ldr x16, [x16, :lo12:nx_rmw449_cont2]\n"
+    "br x16\n"                        /* -> f85b08 */
+  );
+}
+static void nx_rmw449_install(uintptr_t ub) {
+  nx_rmw449_f95820 = ub + 0xf95820u;
+  nx_rmw449_cont1  = ub + 0xf85ac8u;
+  nx_rmw449_cont2  = ub + 0xf85b08u;
+  nx_rmw449_skip   = ub + 0xf85ae8u;
+  static const uint32_t exp_res[4] = { 0x94003f5au, 0xaa1f03f7u, 0x36000140u, 0xf9400fe1u };
+  static const uint32_t exp_done[4] = { 0xaa1703e0u, 0xa9444ff4u, 0xa94357f6u, 0xf9400bfeu };
+  nx_rmw442_install_one(ub, 0xf85ab8u, exp_res, (void *)nx_tramp_rmw449_res, "rmw449-res");
+  nx_rmw442_install_one(ub, 0xf85af8u, exp_done, (void *)nx_tramp_rmw449_done, "rmw449-done");
 }
 
 #define NX_ERRS322_VA 0xe72ffcu
@@ -5846,6 +5952,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
+  nx_rmw449_install(ub);     /* Build #449: why the persistent fallback returns 0 */
   nx_errs322_install(ub);    /* Build #322: take the null branch for a missing error shader */
   nx_pass341_install(ub);    /* Build #341: NULL shader pass list -> NULL, not far=0x48 */
   nx_gpu326_install(ub);     /* Build #326: skip the advisory hardware-check dialog */
