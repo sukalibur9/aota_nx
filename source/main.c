@@ -4867,6 +4867,47 @@ __attribute__((used, noinline)) static void nx_rmw439_fail(uint64_t res, uint64_
               k, (unsigned long long)key, (void *)(uintptr_t)x20, (void *)(uintptr_t)mgr,
               (void *)(uintptr_t)mbase, (unsigned long long)mcnt, (void *)(uintptr_t)gm,
               (void *)(uintptr_t)gbase, (unsigned long long)gmask, (unsigned long long)gcnt);
+  /* Build #448: #447 restored the mgr entries (e00 key=7e251050000000e) but
+   * 0x84dcb8 still returns 0.  Probe the real hash map it searches: map =
+   * [gm] = gbase; map fields {base=[map], mask=w[map+8], f16, f24}; buckets
+   * are 24 bytes {tag, key, val}.  Scan all buckets for the lookup key so the
+   * next log shows whether the key is missing, or present with a NULL value,
+   * and whether the map is populated at all. */
+  if (k <= 4u && gbase && nx365_readable(gbase, 32)) {
+    uint64_t hbase = *(volatile uint64_t *)(uintptr_t)gbase;
+    uint32_t hw = *(volatile uint32_t *)(uintptr_t)(gbase + 8);
+    uint64_t f16 = *(volatile uint64_t *)(uintptr_t)(gbase + 16);
+    uint64_t f24 = *(volatile uint64_t *)(uintptr_t)(gbase + 24);
+    uint64_t hidx = ((uint32_t)key * 0x9e3779b1u) & (uint64_t)hw;
+    debugPrintf("[rmw448] #%u map=%p hbase=%p hw=%x f16=%llx f24=%llx hidx=%llx\n", k,
+                (void *)(uintptr_t)gbase, (void *)(uintptr_t)hbase, hw,
+                (unsigned long long)f16, (unsigned long long)f24,
+                (unsigned long long)hidx);
+    if (hbase && hw && (hw & 7u) == 0u && hw <= 0x3ffff8u) {
+      uint32_t nb = (hw >> 3) + 1u;
+      unsigned nonempty = 0, hits = 0, hit_i = 0;
+      uint64_t hit_val = 0;
+      for (unsigned i = 0; i < nb; i++) {
+        uint64_t ea = hbase + (uint64_t)i * 24u;
+        if (!nx365_readable(ea, 24)) continue;
+        uint32_t tag = *(volatile uint32_t *)(uintptr_t)ea;
+        uint64_t ek = *(volatile uint64_t *)(uintptr_t)(ea + 8);
+        uint64_t ev = *(volatile uint64_t *)(uintptr_t)(ea + 16);
+        if (tag || ek) {
+          if (nonempty < 4u)
+            debugPrintf("[rmw448] b%u tag=%x key=%llx val=%llx\n", i, tag,
+                        (unsigned long long)ek, (unsigned long long)ev);
+          nonempty++;
+          if (ek == key) {
+            hits++;
+            if (!hit_i) { hit_i = i + 1u; hit_val = ev; }
+          }
+        }
+      }
+      debugPrintf("[rmw448] #%u nb=%u nonempty=%u hits=%u hit_i=%u hit_val=%llx\n", k, nb,
+                  nonempty, hits, hit_i, (unsigned long long)hit_val);
+    }
+  }
   if (mbase && mcnt && nx365_readable(mbase, 80)) {
     const volatile uint64_t *e = (const volatile uint64_t *)(uintptr_t)mbase;
     debugPrintf("[rmw440] entry0 %llx %llx %llx %llx %llx | entry1 %llx %llx %llx %llx %llx\n",
