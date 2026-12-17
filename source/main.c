@@ -5099,6 +5099,34 @@ __attribute__((used, noinline)) static void nx_rmw442_grow(uint64_t mgr, uint64_
     cnt = *(volatile uint64_t *)(uintptr_t)(mgr + 16);
     oldbase = *(volatile uint64_t *)(uintptr_t)mgr;
   }
+  /* #446: the #445 log shows the realloc path (0x122c048) moving the buffer
+   * to a new address and leaving it zero when old and new sit in the same
+   * block (grow #4: old=0x...2db0 -> new=0x...2e80, same 64K page; #2/#3
+   * crossed blocks and copied fine).  The old block still holds the intact
+   * entries right after realloc, so repair the move before any logging can
+   * allocate over it. */
+  if (oldbase && newbase && oldbase != newbase && cnt > 0 && cnt < 100000u) {
+    uint64_t bytes = cnt * 40u;
+    if (nx365_readable(oldbase, bytes) && nx365_readable(newbase, bytes)) {
+      const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)oldbase;
+      volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)newbase;
+      uint64_t diff = bytes;
+      for (uint64_t i = 0; i < bytes; i++) {
+        if (s[i] != d[i]) { diff = i; break; }
+      }
+      if (diff < bytes) {
+        if (newbase < oldbase) {
+          for (uint64_t i = 0; i < bytes; i++) d[i] = s[i];
+        } else {
+          for (uint64_t i = bytes; i-- > 0; ) d[i] = s[i];
+        }
+        debugPrintf("[rmw446] repaired moved grow mgr=0x%llx old=0x%llx new=0x%llx cnt=%llu bytes=%llu firstdiff=%llu\n",
+                    (unsigned long long)mgr, (unsigned long long)oldbase,
+                    (unsigned long long)newbase, (unsigned long long)cnt,
+                    (unsigned long long)bytes, (unsigned long long)diff);
+      }
+    }
+  }
   debugPrintf("[rmw445] post-grow mgr=0x%llx oldbase=0x%llx newbase=0x%llx cnt=%llu\n",
               (unsigned long long)mgr, (unsigned long long)oldbase,
               (unsigned long long)newbase, (unsigned long long)cnt);
