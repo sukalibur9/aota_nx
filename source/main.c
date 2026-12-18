@@ -5334,13 +5334,16 @@ static void nx_rmw442_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
- * Build #449: #448 showed the global hash map is valid but completely empty
- * (65536 sentinel buckets tag=0xffffffff), so 0x84dcb8 misses and falls back
- * to c47600(key) -> f858f0(pm,key,-1).  That fallback returns 0.  f858f0 does
- * f8571c (loaded-object cache) then f859d4 (load by key), and f859d4 first
- * calls f95820([pm+0x80], key, &desc) and only on success calls f860c8(...).
- * Hook the two call sites in f859d4 to see whether f95820 rejected the key or
- * f860c8 failed to load it, and dump the persistent-manager range fields.
+ * Build #449/#450: #448 showed the global hash map is valid but completely
+ * empty (65536 sentinel buckets tag=0xffffffff), so 0x84dcb8 misses and falls
+ * back to c47600(key) -> f858f0(pm,key,-1).  f858f0 does f8571c (loaded-object
+ * cache) then f859d4 (load by key), and f859d4 first calls
+ * f95820([pm+0x80], key, &desc) and only on success calls f860c8(...).
+ * Hook both call sites in f859d4, dump persistent-manager range fields.
+ * #449 only logged the first 12 successful calls and the #449 log was cut
+ * before the failing resource phase.  #450 logs the first 32 successes plus
+ * every rejected key (w0 bit0 == 0) and every zero final result, so the next
+ * log captures the failing key even when it is past call #12.
  * ------------------------------------------------------------------------- */
 volatile uint64_t nx_rmw449_f95820;  /* -> ub+0xf95820 (lookup by key) */
 volatile uint64_t nx_rmw449_cont1;   /* -> ub+0xf85ac8 */
@@ -5349,10 +5352,16 @@ volatile uint64_t nx_rmw449_skip;    /* -> ub+0xf85ae8 */
 __attribute__((used, noinline)) static void nx_rmw449_res(uint64_t w0, uint64_t pm,
                                                           uint64_t key, uint64_t d0,
                                                           uint64_t d1) {
-  static unsigned n;
+  static unsigned n, nbad;
   if ((uint32_t)(key >> 32) != 0x07e25105u) return;
   unsigned k = ++n;
-  if (k > 12u) return;
+  unsigned bad = (w0 & 1u) ? 0u : 1u;
+  if (bad) {
+    unsigned b = ++nbad;
+    if (b > 48u) return;
+  } else if (k > 32u) {
+    return;
+  }
   uint64_t fm = 0, fb = 0, fmax = 0, fid = 0;
   if (pm && nx365_readable(pm + 0x80, 8)) {
     fm = *(volatile uint64_t *)(uintptr_t)(pm + 0x80);
@@ -5362,8 +5371,8 @@ __attribute__((used, noinline)) static void nx_rmw449_res(uint64_t w0, uint64_t 
       fid  = *(volatile uint32_t *)(uintptr_t)(fm + 140);
     }
   }
-  debugPrintf("[rmw449] res #%u key=%llx w0=%x d0=%llx d1=%llx pm=%p fm=%p base=%llx max=%llx fid=%llx\n",
-              k, (unsigned long long)key, (unsigned)(w0 & 0xffffffffu),
+  debugPrintf("[rmw450] res #%u key=%llx w0=%x bad=%u d0=%llx d1=%llx pm=%p fm=%p base=%llx max=%llx fid=%llx\n",
+              k, (unsigned long long)key, (unsigned)(w0 & 0xffffffffu), bad,
               (unsigned long long)d0, (unsigned long long)d1,
               (void *)(uintptr_t)pm, (void *)(uintptr_t)fm,
               (unsigned long long)fb, (unsigned long long)fmax,
@@ -5371,13 +5380,18 @@ __attribute__((used, noinline)) static void nx_rmw449_res(uint64_t w0, uint64_t 
 }
 __attribute__((used, noinline)) static void nx_rmw449_done(uint64_t res, uint64_t key,
                                                            uint64_t pm) {
-  static unsigned n;
+  static unsigned n, nzero;
   if ((uint32_t)(key >> 32) != 0x07e25105u) return;
   unsigned k = ++n;
-  if (k > 12u) return;
-  debugPrintf("[rmw449] done #%u key=%llx res=%p pm=%p\n", k,
+  if (!res) {
+    unsigned z = ++nzero;
+    if (z > 64u) return;
+  } else if (k > 32u) {
+    return;
+  }
+  debugPrintf("[rmw450] done #%u key=%llx res=%p pm=%p zero=%u\n", k,
               (unsigned long long)key, (void *)(uintptr_t)res,
-              (void *)(uintptr_t)pm);
+              (void *)(uintptr_t)pm, res ? 0u : 1u);
 }
 __attribute__((naked)) static void nx_tramp_rmw449_res(void) {
   __asm__ volatile(
