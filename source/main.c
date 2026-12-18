@@ -1697,7 +1697,11 @@ static void *nx_jobsnoop_thread(void *arg) {
        * is a legitimate multi-second load (see #434: ~11 s). Require 4 stalled
        * snoop cycles (~20 s) before faulting; the 45 s stall catcher remains
        * the final backstop. */
-      if (!fired432 && fr <= 1 && (same432 >= 4 || framelo432 >= 4)) {
+      /* #456: frame 1 is already a wall in every run since #362; 2 stalled
+       * samples (~10-15 s) is enough to fault there so the creport arrives
+       * before the user gives up.  Frame 0 still gets 4 samples (~20 s). */
+      if (!fired432 && ((fr == 1 && (same432 >= 2 || framelo432 >= 2)) ||
+                        (fr <= 0 && (same432 >= 4 || framelo432 >= 4)))) {
         fired432 = 1;
         if (sf) {
           fprintf(sf, "[d432] FROZEN: frame=%d same_sig=%d frame_still=%d "
@@ -6154,6 +6158,100 @@ static void nx_null455_install(uintptr_t ub) {
   nx_null455_cont = ub + 0xe6034cu;
   nx_rmw442_install_one(ub, 0xe60338u, exp, (void *)nx_tramp_null455, "nul455");
 }
+/* ---------------------------------------------------------------------------
+ * Build #456: why does the builtin resource load return 0 in "bad" runs?
+ *
+ * runs/b455log: the resource map vector is intact (96 entries after all five
+ * rmw447 snapshot restores), [rmw438] sees mgr flag=1, and [rmw450] reports
+ * w0=1 (descriptor found) for every key.  Yet 20 loads fail (19x
+ * Internal-ErrorShader, 1x Soft.psd) and 64/83 lookups end with res=0; the
+ * failing descriptors have fileID 1/2 (builtin archives) while the successful
+ * ones mostly have fileID 0.  f859d4 -> f860c8 -> f8537c(pm, fileID, pathID,
+ * flags): f8537c calls f873c0(pm, fileID) to get the archive entry, fails if
+ * [entry] is NULL or [entry+24] (status word) is non-zero, then f91158
+ * looks the pathID up in the archive's hash map.  Hook f8537c's entry (4
+ * words) to log archive pointer/status word, and wait up to 250 ms for a
+ * non-zero status word to clear (resource-manager race, like #438) before
+ * stock runs.  Log [rs456] only
+ * the first 96 calls, plus every wait transition.  Diagnostic + bounded wait.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_rs456_cont;     /* -> libunity+0xf8538c */
+volatile uint64_t nx_rs456_f9443c;   /* -> libunity+0xf9443c (hash map lower_bound) */
+__attribute__((used, noinline)) static void nx_rs456_entry(uint64_t pm, uint64_t fid64,
+                                                           uint64_t path, uint64_t fl) {
+  static unsigned n, waitlog;
+  int32_t fid = (int32_t)fid64;
+  uint64_t ent = 0, arch = 0, sent = 0, found = ~0ull, mb = 0;
+  uint32_t flag0 = 0, flag = 0;
+  unsigned waited = 0;
+  if (pm && nx365_readable(pm + 8, 8)) {
+    uint64_t base = *(volatile uint64_t *)(uintptr_t)(pm + 8);
+    if (base && fid >= 0 && fid < 1024) {
+      ent = base + (uint64_t)fid * 32u;
+      if (nx365_readable(ent, 32)) {
+        arch = *(volatile uint64_t *)(uintptr_t)ent;
+        if (arch && nx365_readable(arch + 24, 4))
+          flag0 = *(volatile uint32_t *)(uintptr_t)(arch + 24);
+        flag = flag0;
+        if (flag) {
+          for (unsigned i = 0; i < 250 && flag; i++) {
+            svcSleepThread(1000000ULL);
+            waited++;
+            if (!nx365_readable(arch + 24, 4)) break;
+            flag = *(volatile uint32_t *)(uintptr_t)(arch + 24);
+          }
+          if (++waitlog <= 16u)
+            debugPrintf("[rs456] wait fid=%d path=%llx flag %x -> %x after %u ms arch=%p\n",
+                        fid, (unsigned long long)path, flag0, flag, waited,
+                        (void *)(uintptr_t)arch);
+        }
+        if (arch && !flag && nx365_readable(arch, 128)) {
+          sent = *(volatile uint64_t *)(uintptr_t)(arch + 112);
+          uint64_t map = arch + 0x60;
+          if (nx365_readable(map, 24)) {
+            mb = *(volatile uint64_t *)(uintptr_t)map;
+            if (mb && nx365_readable(mb, 16)) {
+              uint64_t key = path;
+              uint64_t r = ((uint64_t (*)(uint64_t, uint64_t *))nx_rs456_f9443c)(map, &key);
+              found = (r != sent) ? 1u : 0u;
+            }
+          }
+        }
+      }
+    }
+  }
+  unsigned k = ++n;
+  if (k <= 96u)
+    debugPrintf("[rs456] #%u fid=%d path=%llx fl=%llx arch=%p flag0=%x flag=%x found=%lld sent=%p mapbase=%p\n",
+                k, fid, (unsigned long long)path, (unsigned long long)fl,
+                (void *)(uintptr_t)arch, flag0, flag,
+                (long long)found, (void *)(uintptr_t)sent, (void *)(uintptr_t)mb);
+}
+__attribute__((naked)) static void nx_tramp_rs456(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "str x30, [sp, #32]\n"
+    "bl nx_rs456_entry\n"
+    "ldr x30, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "str x30, [sp, #-64]!\n"         /* displaced 0xf8537c */
+    "stp x24, x23, [sp, #16]\n"
+    "stp x22, x21, [sp, #32]\n"
+    "stp x20, x19, [sp, #48]\n"
+    "adrp x16, nx_rs456_cont\n"
+    "ldr x16, [x16, :lo12:nx_rs456_cont]\n"
+    "br x16\n"
+  );
+}
+static void nx_rs456_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf81c0ffeu, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u };
+  nx_rs456_cont = ub + 0xf8538cu;
+  nx_rs456_f9443c = ub + 0xf9443cu;
+  nx_rmw442_install_one(ub, 0xf8537cu, exp, (void *)nx_tramp_rs456, "rs456");
+}
 static void nx_str453_install_one(uintptr_t ub, uint32_t va, uint32_t blword,
                                   void *tramp, volatile uint64_t *cont,
                                   const char *what) {
@@ -6309,6 +6407,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_fq451_install(ub);      /* #451: restore file-queue vector entries lost on a moved grow */
   nx_str453_install(ub);     /* #453: garbage string length from a desynced stream */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
+  nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
