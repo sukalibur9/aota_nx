@@ -5849,7 +5849,7 @@ static void nx_ced437_install(uintptr_t ub) {
  * (hook 0xcef370, reached by BOTH grow paths: 0xcef320 branches there and
  * 0xcef36c falls through). */
 volatile uint64_t nx_fq451_cont1;   /* -> ub+0xcef2e8 */
-volatile uint64_t nx_fq451_cont2;   /* -> ub+0xcef37c */
+volatile uint64_t nx_fq451_cont2;   /* unused (#452: trampoline now returns directly) */
 #define NX_FQ451_SLOTS 4
 #define NX_FQ451_BYTES 8192u
 static uint64_t nx_fq451_used[NX_FQ451_SLOTS];
@@ -5978,9 +5978,7 @@ __attribute__((naked)) static void nx_tramp_fq451_post(void) {
     "str x21, [x19]\n"                  /* displaced stock 0xcef370 */
     "ldp x20, x19, [sp, #16]\n"        /* displaced stock 0xcef374 */
     "ldp x30, x21, [sp], #32\n"        /* displaced stock 0xcef378 */
-    "adrp x16, nx_fq451_cont2\n"
-    "ldr x16, [x16, :lo12:nx_fq451_cont2]\n"
-    "br x16\n"                          /* -> 0xcef37c: ret */
+    "ret\n"                             /* stock 0xcef37c was overwritten by the hook; return here (#452) */
   );
 }
 #define NX_FQ451_PRE_VA  0xcef2d8u
@@ -5989,7 +5987,7 @@ static void nx_fq451_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xa9be57feu, 0xa9014ff4u, 0x39406008u, 0xaa0003f3u };
   static const uint32_t exp_post[4] = { 0xf9000275u, 0xa9414ff4u, 0xa8c257feu, 0xd65f03c0u };
   nx_fq451_cont1 = ub + 0xcef2e8u;
-  nx_fq451_cont2 = ub + 0xcef37cu;
+  nx_fq451_cont2 = 0;
   nx_rmw442_install_one(ub, NX_FQ451_PRE_VA, exp_pre, (void *)nx_tramp_fq451_pre, "fq451-pre");
   nx_rmw442_install_one(ub, NX_FQ451_POST_VA, exp_post, (void *)nx_tramp_fq451_post, "fq451-post");
 }
