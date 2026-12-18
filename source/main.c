@@ -6013,22 +6013,32 @@ static void nx_fq451_install(uintptr_t ub) {
  * ------------------------------------------------------------------------- */
 volatile uint64_t nx_str453_resize;  /* -> libunity+0x5a3e54 */
 __attribute__((used)) static uint64_t nx_str453_hits;
+/* #455: [stream+56] is the buffered reader's cur pointer and [stream+72] is
+ * only the END OF THE CURRENT BUFFER WINDOW, not the end of the file; the
+ * copy (0xf9cc3c -> 0xe4aa48) refills the window when a read crosses it.
+ * #454 log line 3434: len=0xa cur=0x361c025938 limit=0x361c025940 (8 bytes
+ * left) was a normal string crossing the window edge, but the old
+ * len > (limit-cur) test rejected it.  That skipped the copy, left cur
+ * unadvanced, and the next reads took string bytes as lengths ("Jony",
+ * "Axis", "14".."26") -> "file is corrupted! [Position out of bounds!]"
+ * -> crash at 0xe60348.  #455 drops the window check and only rejects a
+ * negative length or one above 64 MB. */
 __attribute__((used, noinline)) static int nx_str453_bad(uint64_t obj, uint64_t stream,
-                                                        int64_t len) {
+                                                        int64_t len, uint32_t site) {
   uint64_t cur = 0, end = 0;
   if (stream && nx365_readable(stream + 56, 8))
     cur = *(volatile uint64_t *)(uintptr_t)(stream + 56);
   if (stream && nx365_readable(stream + 72, 8))
     end = *(volatile uint64_t *)(uintptr_t)(stream + 72);
   uint64_t avail = (cur < end) ? (end - cur) : 0;
-  int bad = (len < 0) || ((uint64_t)len > 0x08000000ull) || ((uint64_t)len > avail);
+  int bad = (len < 0) || ((uint64_t)len > 0x04000000ull);
   if (!bad) return 0;
   uint64_t n = ++nx_str453_hits;
   if (n <= 16 || (n & 255u) == 0)
-    debugPrintf("[str453] implausible string len=0x%llx cur=0x%llx end=0x%llx avail=0x%llx obj=0x%llx -> empty\n",
-                (unsigned long long)len, (unsigned long long)cur,
+    debugPrintf("[str453] implausible string site=%u len=0x%llx cur=0x%llx limit=0x%llx win=0x%llx stream=0x%llx obj=0x%llx -> empty\n",
+                (unsigned)site, (unsigned long long)len, (unsigned long long)cur,
                 (unsigned long long)end, (unsigned long long)avail,
-                (unsigned long long)obj);
+                (unsigned long long)stream, (unsigned long long)obj);
   return 1;
 }
 /* #454: the same stream string reader exists at four spots in libunity
@@ -6037,7 +6047,7 @@ __attribute__((used, noinline)) static int nx_str453_bad(uint64_t obj, uint64_t 
  * only 0x8054bc; the #453 log then faulted in the copy at 0x740bd0 with the
  * same garbage length 0x3f800000. Guard all four.
  */
-#define NX_STR453_TRAMP(name, contvar)                                        \
+#define NX_STR453_TRAMP(name, contvar, site)                                  \
   volatile uint64_t contvar;                                                  \
   __attribute__((naked)) static void name(void) {                             \
     __asm__ volatile(                                                         \
@@ -6050,6 +6060,7 @@ __attribute__((used, noinline)) static int nx_str453_bad(uint64_t obj, uint64_t 
       "mov x0, x20\n"                                                         \
       "mov x1, x19\n"                                                         \
       "sxtw x2, w8\n"                                                         \
+      "mov w3, #" #site "\n"                                                 \
       "bl nx_str453_bad\n"                                                    \
       "mov w9, w0\n"                                                          \
       "ldp x8, x30, [sp, #64]\n"                                              \
@@ -6075,10 +6086,74 @@ __attribute__((used, noinline)) static int nx_str453_bad(uint64_t obj, uint64_t 
       "br x16\n"                                                              \
     );                                                                        \
   }
-NX_STR453_TRAMP(nx_tramp_str453_740, nx_str453_cont_740)
-NX_STR453_TRAMP(nx_tramp_str453_805, nx_str453_cont_805)
-NX_STR453_TRAMP(nx_tramp_str453_89a, nx_str453_cont_89a)
-NX_STR453_TRAMP(nx_tramp_str453_a5d, nx_str453_cont_a5d)
+NX_STR453_TRAMP(nx_tramp_str453_740, nx_str453_cont_740, 1)
+NX_STR453_TRAMP(nx_tramp_str453_805, nx_str453_cont_805, 2)
+NX_STR453_TRAMP(nx_tramp_str453_89a, nx_str453_cont_89a, 3)
+NX_STR453_TRAMP(nx_tramp_str453_a5d, nx_str453_cont_a5d, 4)
+
+/* ---------------------------------------------------------------------------
+ * Build #455: NULL pointer read in 0xe60258 (loaded resource object).
+ *
+ * runs/b454log (xdraw.log):
+ *   [xd] desc=0x101 pc=libunity.so+0xe60348 far=0x12e esr=92000005
+ *   x21 = 0x361c3d4d00 (the object just returned by [rmw450] done #21
+ *         key=7e2510500000022), x19 = 0x361c3d9ac0
+ *   [xd] ins-4  e60344  f9003bf3  str x19,[sp,#112]
+ *   [xd] ins+0  e60348  3944b908  ldrb w8,[x8,#302]
+ *   [x8] was loaded at 0xe60338 as [x21,#112]; it was 0, so the load
+ *   faults at address 0x12e (302).  The faulting thread is the Unity Main
+ *   Thread (tid 1750); the log says "unity_builtin_extra is corrupted!
+ *   [Position out of bounds!]" right before, so the loaded object is
+ *   incomplete.  Hook 0xe60338 (4 words) and replace the byte load: call
+ *   nx_null455_byte(x21); if [x21+112] is NULL (or unreadable) return 0
+ *   instead of faulting, then continue at 0xe6034c with w8 = byte.  Log
+ *   [nul455] so the next run shows whether the base object is still bad.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_null455_cont;
+__attribute__((used)) static uint64_t nx_null455_hits;
+__attribute__((used, noinline)) static int nx_null455_byte(uint64_t obj) {
+  uint64_t p = 0;
+  if (obj && nx365_readable(obj + 112, 8))
+    p = *(volatile uint64_t *)(uintptr_t)(obj + 112);
+  if (p && nx365_readable(p + 302, 1))
+    return (int)*(volatile uint8_t *)(uintptr_t)(p + 302);
+  uint64_t n = ++nx_null455_hits;
+  if (n <= 16 || (n & 255u) == 0)
+    debugPrintf("[nul455] byte ptr NULL obj=0x%llx p=0x%llx -> 0\n",
+                (unsigned long long)obj, (unsigned long long)p);
+  return 0;
+}
+__attribute__((naked)) static void nx_tramp_null455(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "str x30, [sp, #64]\n"
+    "mov x0, x21\n"
+    "bl nx_null455_byte\n"
+    "mov w9, w0\n"
+    "ldr x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    /* replay the displaced words 0xe60338..0xe60344 minus the pointer load */
+    "add x0, sp, #0x3a8\n"
+    "add x1, x21, #0x3a0\n"
+    "str x19, [sp, #112]\n"
+    "mov w8, w9\n"
+    "adrp x16, nx_null455_cont\n"
+    "ldr x16, [x16, :lo12:nx_null455_cont]\n"
+    "br x16\n"
+  );
+}
+static void nx_null455_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9403aa8u, 0x910ea3e0u, 0x910e82a1u, 0xf9003bf3u };
+  nx_null455_cont = ub + 0xe6034cu;
+  nx_rmw442_install_one(ub, 0xe60338u, exp, (void *)nx_tramp_null455, "nul455");
+}
 static void nx_str453_install_one(uintptr_t ub, uint32_t va, uint32_t blword,
                                   void *tramp, volatile uint64_t *cont,
                                   const char *what) {
@@ -6233,6 +6308,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_ced444_install(ub);     /* #444: dump queue vectors right after the splitter */
   nx_fq451_install(ub);      /* #451: restore file-queue vector entries lost on a moved grow */
   nx_str453_install(ub);     /* #453: garbage string length from a desynced stream */
+  nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
