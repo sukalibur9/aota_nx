@@ -1690,8 +1690,14 @@ static void *nx_jobsnoop_thread(void *arg) {
        * resets the counter once) is still one cycle too late. Frame 1 that
        * lives through TWO snoop samples (~10 s) is already the wall: none of
        * #429..#435 ever returned from frame 1. Fire at framelo432 >= 1 (or
-       * same432 >= 1) so the dump runs inside cycle 3. */
-      if (!fired432 && fr <= 1 && (same432 >= 1 || framelo432 >= 1)) {
+       * same432 >= 1) so the dump runs inside cycle 3.
+       * #451: that was too eager. In #450 the detector fired at frame_still=1
+       * (~5-10 s into frame 0) while the log shows active work right up to
+       * that moment (rmw450 loads success, apk reads, vsync bumps=420). Frame 0
+       * is a legitimate multi-second load (see #434: ~11 s). Require 4 stalled
+       * snoop cycles (~20 s) before faulting; the 45 s stall catcher remains
+       * the final backstop. */
+      if (!fired432 && fr <= 1 && (same432 >= 4 || framelo432 >= 4)) {
         fired432 = 1;
         if (sf) {
           fprintf(sf, "[d432] FROZEN: frame=%d same_sig=%d frame_still=%d "
@@ -5831,6 +5837,164 @@ static void nx_ced437_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #451: the #450 log shows the file-queue splitter vector losing its
+ * first 32 pointers on a grow: split #3 A=16/0x20, then split #4
+ * A=47/0x80@0x5108013320 with nz=15, q0=0 (entries 0..31 zero, 32..46 valid).
+ * That is the same lost-copy-on-move family #445/#447 fixed for the resource
+ * map: libunity+0xcef2d8 is the 8-byte-element vector grow; its bit0=0 path
+ * calls the Unity allocator realloc at 0x122c048 and assumes old content is
+ * preserved, but on this port a move inside one block returns a buffer whose
+ * old bytes are gone. Snapshot count*8 bytes before the grow (hook
+ * 0xcef2d8) and restore them over the new buffer when the base moved
+ * (hook 0xcef370, reached by BOTH grow paths: 0xcef320 branches there and
+ * 0xcef36c falls through). */
+volatile uint64_t nx_fq451_cont1;   /* -> ub+0xcef2e8 */
+volatile uint64_t nx_fq451_cont2;   /* -> ub+0xcef37c */
+#define NX_FQ451_SLOTS 4
+#define NX_FQ451_BYTES 8192u
+static uint64_t nx_fq451_used[NX_FQ451_SLOTS];
+static uint64_t nx_fq451_vec[NX_FQ451_SLOTS];
+static uint64_t nx_fq451_old[NX_FQ451_SLOTS];
+static uint64_t nx_fq451_cnt[NX_FQ451_SLOTS];
+static uint64_t nx_fq451_bytes[NX_FQ451_SLOTS];
+static uint8_t nx_fq451_snap[NX_FQ451_SLOTS][NX_FQ451_BYTES];
+static volatile int nx_fq451_lk;
+static void nx_fq451_lock(void) {
+  while (__atomic_exchange_n(&nx_fq451_lk, 1, __ATOMIC_ACQUIRE))
+    while (__atomic_load_n(&nx_fq451_lk, __ATOMIC_RELAXED)) { }
+}
+static void nx_fq451_unlock(void) { __atomic_store_n(&nx_fq451_lk, 0, __ATOMIC_RELEASE); }
+__attribute__((used, noinline)) static void nx_fq451_pre(uint64_t vec, uint64_t newcap) {
+  static unsigned logged;
+  if (!vec || !nx365_readable(vec, 32)) return;
+  uint64_t base = *(volatile uint64_t *)(uintptr_t)vec;
+  uint64_t cnt  = *(volatile uint64_t *)(uintptr_t)(vec + 16);
+  uint64_t raw  = *(volatile uint64_t *)(uintptr_t)(vec + 24);
+  if (!base || cnt == 0 || cnt > NX_FQ451_BYTES / 8u) return;
+  uint64_t bytes = cnt * 8u;
+  if (!nx365_readable(base, (size_t)bytes)) return;
+  nx_fq451_lock();
+  int slot = -1;
+  for (int i = 0; i < NX_FQ451_SLOTS; i++) if (!nx_fq451_used[i]) { slot = i; break; }
+  if (slot < 0) { nx_fq451_unlock(); return; }
+  const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)base;
+  for (uint64_t i = 0; i < bytes; i++) nx_fq451_snap[slot][i] = s[i];
+  nx_fq451_used[slot] = 1;
+  nx_fq451_vec[slot] = vec;
+  nx_fq451_old[slot] = base;
+  nx_fq451_cnt[slot] = cnt;
+  nx_fq451_bytes[slot] = bytes;
+  nx_fq451_unlock();
+  if (logged < 12) {
+    logged++;
+    debugPrintf("[fq451] pre grow #%u vec=0x%llx base=0x%llx cnt=%llu capraw=0x%llx newcap=%llu bytes=%llu\n",
+                logged, (unsigned long long)vec, (unsigned long long)base,
+                (unsigned long long)cnt, (unsigned long long)raw,
+                (unsigned long long)newcap, (unsigned long long)bytes);
+  }
+}
+__attribute__((used, noinline)) static void nx_fq451_post(uint64_t vec, uint64_t newbase) {
+  static unsigned restored, logged;
+  if (!vec || !nx365_readable(vec, 32)) return;
+  uint64_t cnt = *(volatile uint64_t *)(uintptr_t)(vec + 16);
+  nx_fq451_lock();
+  int slot = -1;
+  for (int i = 0; i < NX_FQ451_SLOTS; i++)
+    if (nx_fq451_used[i] && nx_fq451_vec[i] == vec) { slot = i; break; }
+  if (slot < 0) {
+    nx_fq451_unlock();
+    if (logged < 8) {
+      logged++;
+      debugPrintf("[fq451] post grow #%u vec=0x%llx new=0x%llx cnt=%llu no-slot\n",
+                  logged, (unsigned long long)vec, (unsigned long long)newbase,
+                  (unsigned long long)cnt);
+    }
+    return;
+  }
+  uint64_t old = nx_fq451_old[slot], bytes = nx_fq451_bytes[slot];
+  int did = 0; uint64_t diff = bytes;
+  if (old && newbase && old != newbase && bytes > 0 &&
+      nx365_readable(newbase, (size_t)bytes)) {
+    volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)newbase;
+    for (uint64_t i = 0; i < bytes; i++)
+      if (nx_fq451_snap[slot][i] != d[i]) { diff = i; break; }
+    if (diff < bytes) {
+      for (uint64_t i = 0; i < bytes; i++) d[i] = nx_fq451_snap[slot][i];
+      did = 1;
+    }
+  }
+  nx_fq451_used[slot] = 0;
+  nx_fq451_unlock();
+  if (did) {
+    restored++;
+    if (restored <= 12)
+      debugPrintf("[fq451] restored moved grow #%u vec=0x%llx old=0x%llx new=0x%llx cnt=%llu bytes=%llu firstdiff=%llu\n",
+                  restored, (unsigned long long)vec, (unsigned long long)old,
+                  (unsigned long long)newbase, (unsigned long long)cnt,
+                  (unsigned long long)bytes, (unsigned long long)diff);
+  } else if (logged < 12) {
+    logged++;
+    debugPrintf("[fq451] post grow #%u vec=0x%llx old=0x%llx new=0x%llx cnt=%llu bytes=%llu same-or-ok\n",
+                logged, (unsigned long long)vec, (unsigned long long)old,
+                (unsigned long long)newbase, (unsigned long long)cnt,
+                (unsigned long long)bytes);
+  }
+}
+__attribute__((naked)) static void nx_tramp_fq451_pre(void) {
+  __asm__ volatile(
+    "sub sp, sp, #96\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "str x30, [sp, #80]\n"
+    "bl nx_fq451_pre\n"
+    "ldr x30, [sp, #80]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #96\n"
+    "stp x30, x21, [sp, #-32]!\n"      /* displaced stock 0xcef2d8 */
+    "stp x20, x19, [sp, #16]\n"        /* displaced stock 0xcef2dc */
+    "ldrb w8, [x0, #24]\n"             /* displaced stock 0xcef2e0 */
+    "mov x19, x0\n"                     /* displaced stock 0xcef2e4 */
+    "adrp x16, nx_fq451_cont1\n"
+    "ldr x16, [x16, :lo12:nx_fq451_cont1]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_fq451_post(void) {
+  __asm__ volatile(
+    "sub sp, sp, #32\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "mov x0, x19\n"
+    "mov x1, x21\n"
+    "bl nx_fq451_post\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #32\n"
+    "str x21, [x19]\n"                  /* displaced stock 0xcef370 */
+    "ldp x20, x19, [sp, #16]\n"        /* displaced stock 0xcef374 */
+    "ldp x30, x21, [sp], #32\n"        /* displaced stock 0xcef378 */
+    "adrp x16, nx_fq451_cont2\n"
+    "ldr x16, [x16, :lo12:nx_fq451_cont2]\n"
+    "br x16\n"                          /* -> 0xcef37c: ret */
+  );
+}
+#define NX_FQ451_PRE_VA  0xcef2d8u
+#define NX_FQ451_POST_VA 0xcef370u
+static void nx_fq451_install(uintptr_t ub) {
+  static const uint32_t exp_pre[4]  = { 0xa9be57feu, 0xa9014ff4u, 0x39406008u, 0xaa0003f3u };
+  static const uint32_t exp_post[4] = { 0xf9000275u, 0xa9414ff4u, 0xa8c257feu, 0xd65f03c0u };
+  nx_fq451_cont1 = ub + 0xcef2e8u;
+  nx_fq451_cont2 = ub + 0xcef37cu;
+  nx_rmw442_install_one(ub, NX_FQ451_PRE_VA, exp_pre, (void *)nx_tramp_fq451_pre, "fq451-pre");
+  nx_rmw442_install_one(ub, NX_FQ451_POST_VA, exp_post, (void *)nx_tramp_fq451_post, "fq451-post");
+}
+
+/* ---------------------------------------------------------------------------
  * In-memory libunity patch (ported from VLN's nx_patch_unity_regions): the SD
  * card now ships the STOCK libunity.so and the boot patches it after load,
  * instead of distributing a pre-modified binary. 23 instruction words, from a
@@ -5963,6 +6127,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_ss427_install(ub);      /* #427: string assign from a garbage length */
   nx_ced437_install(ub);     /* #437: NULL head in the file-queue worker */
   nx_ced444_install(ub);     /* #444: dump queue vectors right after the splitter */
+  nx_fq451_install(ub);      /* #451: restore file-queue vector entries lost on a moved grow */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
