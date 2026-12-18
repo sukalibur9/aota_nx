@@ -6011,7 +6011,6 @@ static void nx_fq451_install(uintptr_t ub) {
  * of faulting. Ordinary lengths replay the four displaced words (the `bl`
  * via blr) and continue at 0x8054cc.
  * ------------------------------------------------------------------------- */
-volatile uint64_t nx_str453_cont;    /* -> libunity+0x8054cc (cbz w8) */
 volatile uint64_t nx_str453_resize;  /* -> libunity+0x5a3e54 */
 __attribute__((used)) static uint64_t nx_str453_hits;
 __attribute__((used, noinline)) static int nx_str453_bad(uint64_t obj, uint64_t stream,
@@ -6032,48 +6031,71 @@ __attribute__((used, noinline)) static int nx_str453_bad(uint64_t obj, uint64_t 
                 (unsigned long long)obj);
   return 1;
 }
-__attribute__((naked)) static void nx_tramp_str453(void) {
-  __asm__ volatile(
-    "sub sp, sp, #80\n"
-    "stp x0, x1, [sp, #0]\n"
-    "stp x2, x3, [sp, #16]\n"
-    "stp x4, x5, [sp, #32]\n"
-    "stp x6, x7, [sp, #48]\n"
-    "stp x8, x30, [sp, #64]\n"
-    "mov x0, x20\n"
-    "mov x1, x19\n"
-    "sxtw x2, w8\n"
-    "bl nx_str453_bad\n"
-    "mov w9, w0\n"
-    "ldp x8, x30, [sp, #64]\n"
-    "ldp x6, x7, [sp, #48]\n"
-    "ldp x4, x5, [sp, #32]\n"
-    "ldp x2, x3, [sp, #16]\n"
-    "ldp x0, x1, [sp], #80\n"
-    "cbnz w9, 1f\n"
-    "sxtw x1, w8\n"                     /* displaced stock 0x8054bc */
-    "mov x0, x20\n"                     /* displaced stock 0x8054c0 */
-    "adrp x16, nx_str453_resize\n"
-    "ldr x16, [x16, :lo12:nx_str453_resize]\n"
-    "blr x16\n"                          /* displaced stock 0x8054c4 (bl 0x5a3e54) */
-    "ldr w8, [sp, #12]\n"                /* displaced stock 0x8054c8 */
-    "adrp x16, nx_str453_cont\n"
-    "ldr x16, [x16, :lo12:nx_str453_cont]\n"
-    "br x16\n"                           /* -> 0x8054cc (cbz w8) */
-    "1:\n"
-    "mov w8, wzr\n"
-    "mov x0, x20\n"
-    "adrp x16, nx_str453_cont\n"
-    "ldr x16, [x16, :lo12:nx_str453_cont]\n"
-    "br x16\n"
-  );
+/* #454: the same stream string reader exists at four spots in libunity
+ * (0x740b84, 0x805478, 0x89a3dc, 0xa5dc1c), all with the same body:
+ * sxtw x1,w8; mov x0,x20; bl 0x5a3e54; ldr w8,[sp,#12]; cbz w8. #453 covered
+ * only 0x8054bc; the #453 log then faulted in the copy at 0x740bd0 with the
+ * same garbage length 0x3f800000. Guard all four.
+ */
+#define NX_STR453_TRAMP(name, contvar)                                        \
+  volatile uint64_t contvar;                                                  \
+  __attribute__((naked)) static void name(void) {                             \
+    __asm__ volatile(                                                         \
+      "sub sp, sp, #80\n"                                                    \
+      "stp x0, x1, [sp, #0]\n"                                                \
+      "stp x2, x3, [sp, #16]\n"                                               \
+      "stp x4, x5, [sp, #32]\n"                                               \
+      "stp x6, x7, [sp, #48]\n"                                               \
+      "stp x8, x30, [sp, #64]\n"                                              \
+      "mov x0, x20\n"                                                         \
+      "mov x1, x19\n"                                                         \
+      "sxtw x2, w8\n"                                                         \
+      "bl nx_str453_bad\n"                                                    \
+      "mov w9, w0\n"                                                          \
+      "ldp x8, x30, [sp, #64]\n"                                              \
+      "ldp x6, x7, [sp, #48]\n"                                               \
+      "ldp x4, x5, [sp, #32]\n"                                               \
+      "ldp x2, x3, [sp, #16]\n"                                               \
+      "ldp x0, x1, [sp], #80\n"                                               \
+      "cbnz w9, 1f\n"                                                         \
+      "sxtw x1, w8\n"                                                         \
+      "mov x0, x20\n"                                                         \
+      "adrp x16, nx_str453_resize\n"                                          \
+      "ldr x16, [x16, :lo12:nx_str453_resize]\n"                              \
+      "blr x16\n"                                                             \
+      "ldr w8, [sp, #12]\n"                                                   \
+      "adrp x16, " #contvar "\n"                                             \
+      "ldr x16, [x16, :lo12:" #contvar "]\n"                                 \
+      "br x16\n"                                                              \
+      "1:\n"                                                                  \
+      "mov w8, wzr\n"                                                         \
+      "mov x0, x20\n"                                                         \
+      "adrp x16, " #contvar "\n"                                             \
+      "ldr x16, [x16, :lo12:" #contvar "]\n"                                 \
+      "br x16\n"                                                              \
+    );                                                                        \
+  }
+NX_STR453_TRAMP(nx_tramp_str453_740, nx_str453_cont_740)
+NX_STR453_TRAMP(nx_tramp_str453_805, nx_str453_cont_805)
+NX_STR453_TRAMP(nx_tramp_str453_89a, nx_str453_cont_89a)
+NX_STR453_TRAMP(nx_tramp_str453_a5d, nx_str453_cont_a5d)
+static void nx_str453_install_one(uintptr_t ub, uint32_t va, uint32_t blword,
+                                  void *tramp, volatile uint64_t *cont,
+                                  const char *what) {
+  uint32_t exp[4] = { 0x93407d01u, 0xaa1403e0u, blword, 0xb9400fe8u };
+  *cont = ub + va + 0x10u;   /* cbz w8 */
+  nx_rmw442_install_one(ub, va, exp, tramp, what);
 }
-#define NX_STR453_VA 0x8054bcu
 static void nx_str453_install(uintptr_t ub) {
-  static const uint32_t exp[4] = { 0x93407d01u, 0xaa1403e0u, 0x97f67a64u, 0xb9400fe8u };
-  nx_str453_cont = ub + 0x8054ccu;
   nx_str453_resize = ub + 0x5a3e54u;
-  nx_rmw442_install_one(ub, NX_STR453_VA, exp, (void *)nx_tramp_str453, "str453");
+  nx_str453_install_one(ub, 0x740bc8u, 0x97f98ca1u,
+                        (void *)nx_tramp_str453_740, &nx_str453_cont_740, "str454-740");
+  nx_str453_install_one(ub, 0x8054bcu, 0x97f67a64u,
+                        (void *)nx_tramp_str453_805, &nx_str453_cont_805, "str453-805");
+  nx_str453_install_one(ub, 0x89a420u, 0x97f4268bu,
+                        (void *)nx_tramp_str453_89a, &nx_str453_cont_89a, "str454-89a");
+  nx_str453_install_one(ub, 0xa5dc60u, 0x97ed187bu,
+                        (void *)nx_tramp_str453_a5d, &nx_str453_cont_a5d, "str454-a5d");
 }
 
 /* ---------------------------------------------------------------------------
