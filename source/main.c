@@ -5993,6 +5993,90 @@ static void nx_fq451_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #453: string length read from a desynced asset stream (0x8054bc).
+ *
+ * runs/b452log (xdraw.log):
+ *   [xd] desc=0x101 pc=sdmc:/switch/aota/libunity.so+0x5a3ebc far=0x656d6167
+ *   [xd] ins+0 3833691f strb wzr, [x8, x19]
+ *   [xd] x19 00000000656d6167  ("game")
+ * Faulting thread tid 1427 = Loading.PreloadManager, stack ... 0xf3bbe4 ->
+ * 0x8054c8 -> 0x5a3e54. 0x805478 is the stream string reader: it reads a
+ * 4-byte length from [stream+56] and calls string resize 0x5a3e54(len). The
+ * asset stream is already past its end here (cur = 0x29d8172890 >
+ * end = 0x29d8140010, after the same layout-mismatch / "Position out of
+ * bounds!" damage named in #427), so the 4 bytes are ASCII text and the
+ * resize writes a NUL at [old_data + len] -> fault. Same rule as #427/#401:
+ * a length that is negative, > 64 MB, or larger than the remaining stream
+ * leaves the string empty and returns through the stock len==0 path instead
+ * of faulting. Ordinary lengths replay the four displaced words (the `bl`
+ * via blr) and continue at 0x8054cc.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_str453_cont;    /* -> libunity+0x8054cc (cbz w8) */
+volatile uint64_t nx_str453_resize;  /* -> libunity+0x5a3e54 */
+__attribute__((used)) static uint64_t nx_str453_hits;
+__attribute__((used, noinline)) static int nx_str453_bad(uint64_t obj, uint64_t stream,
+                                                        int64_t len) {
+  uint64_t cur = 0, end = 0;
+  if (stream && nx365_readable(stream + 56, 8))
+    cur = *(volatile uint64_t *)(uintptr_t)(stream + 56);
+  if (stream && nx365_readable(stream + 72, 8))
+    end = *(volatile uint64_t *)(uintptr_t)(stream + 72);
+  uint64_t avail = (cur < end) ? (end - cur) : 0;
+  int bad = (len < 0) || ((uint64_t)len > 0x08000000ull) || ((uint64_t)len > avail);
+  if (!bad) return 0;
+  uint64_t n = ++nx_str453_hits;
+  if (n <= 16 || (n & 255u) == 0)
+    debugPrintf("[str453] implausible string len=0x%llx cur=0x%llx end=0x%llx avail=0x%llx obj=0x%llx -> empty\n",
+                (unsigned long long)len, (unsigned long long)cur,
+                (unsigned long long)end, (unsigned long long)avail,
+                (unsigned long long)obj);
+  return 1;
+}
+__attribute__((naked)) static void nx_tramp_str453(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "mov x0, x20\n"
+    "mov x1, x19\n"
+    "sxtw x2, w8\n"
+    "bl nx_str453_bad\n"
+    "mov w9, w0\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "cbnz w9, 1f\n"
+    "sxtw x1, w8\n"                     /* displaced stock 0x8054bc */
+    "mov x0, x20\n"                     /* displaced stock 0x8054c0 */
+    "adrp x16, nx_str453_resize\n"
+    "ldr x16, [x16, :lo12:nx_str453_resize]\n"
+    "blr x16\n"                          /* displaced stock 0x8054c4 (bl 0x5a3e54) */
+    "ldr w8, [sp, #12]\n"                /* displaced stock 0x8054c8 */
+    "adrp x16, nx_str453_cont\n"
+    "ldr x16, [x16, :lo12:nx_str453_cont]\n"
+    "br x16\n"                           /* -> 0x8054cc (cbz w8) */
+    "1:\n"
+    "mov w8, wzr\n"
+    "mov x0, x20\n"
+    "adrp x16, nx_str453_cont\n"
+    "ldr x16, [x16, :lo12:nx_str453_cont]\n"
+    "br x16\n"
+  );
+}
+#define NX_STR453_VA 0x8054bcu
+static void nx_str453_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x93407d01u, 0xaa1403e0u, 0x97f67a64u, 0xb9400fe8u };
+  nx_str453_cont = ub + 0x8054ccu;
+  nx_str453_resize = ub + 0x5a3e54u;
+  nx_rmw442_install_one(ub, NX_STR453_VA, exp, (void *)nx_tramp_str453, "str453");
+}
+
+/* ---------------------------------------------------------------------------
  * In-memory libunity patch (ported from VLN's nx_patch_unity_regions): the SD
  * card now ships the STOCK libunity.so and the boot patches it after load,
  * instead of distributing a pre-modified binary. 23 instruction words, from a
@@ -6126,6 +6210,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_ced437_install(ub);     /* #437: NULL head in the file-queue worker */
   nx_ced444_install(ub);     /* #444: dump queue vectors right after the splitter */
   nx_fq451_install(ub);      /* #451: restore file-queue vector entries lost on a moved grow */
+  nx_str453_install(ub);     /* #453: garbage string length from a desynced stream */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
