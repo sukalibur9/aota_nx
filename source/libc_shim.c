@@ -1780,6 +1780,97 @@ static int synth349_open_real(const char *path);
 static FILE *synth349_fopen_real(const char *path, const char *mode);
 void synth349_prepare(void);
 
+/* ---------------------------------------------------------------------------
+ * Build #462: per-thread file position shadow for real (non-synthetic) fds.
+ *
+ * Test #461: `[apk314] #128 read fd=13 tid=4981174 a=627345002 n=107221` ->
+ * `[pp429] plain-position contention 1: two readers on one fd` -> then 118x
+ * `The file '.../assets/bin/Data/level0' is corrupted!` and
+ * `Mismatched serialization ... (Read -5936 bytes ...)`.
+ *
+ * base.apk (fd 13, 636 MB) is too big for the read cache, so every read takes
+ * the plain path, and the engine hands the SAME fd to more than one loader
+ * thread.  Each thread does lseek(fd, off) then read(fd).  #429 made our own
+ * lseek+read loops exclusive (plainpos_lock), but read_fake took its offset
+ * from lseek(fd, 0, SEEK_CUR) and then read from whatever the kernel position
+ * was after waiting for the lock -- another thread's lseek had moved it.  The
+ * bytes then come from the wrong offset (corrupt level0 / wrong script bytes).
+ *
+ * The engine's lseek never needs the kernel position if we keep a per-(thread,
+ * fd) shadow: z_lseek updates the shadow, read_fake reads from the shadow
+ * offset (seeking the kernel descriptor to THAT offset under plainpos_lock),
+ * and the kernel position is only ever touched by our own locked plain reads.
+ * ------------------------------------------------------------------------- */
+#define FDPOS_MAX   64
+#define FDPOS_SLOTS 96
+typedef struct { int tid; int fd; uint32_t gen; uint64_t pos; uint8_t ok; } FdPos;
+static FdPos g_fdpos[FDPOS_SLOTS];
+static uint32_t g_fdpos_gen[FDPOS_MAX];
+static fx_lock_t g_fdpos_lock;
+static volatile unsigned g_fdpos_armlog;
+
+void fdpos_reset(int fd) {
+  if (fd < 0 || fd >= FDPOS_MAX) return;
+  fx_lock(&g_fdpos_lock);
+  g_fdpos_gen[fd]++;
+  for (int i = 0; i < FDPOS_SLOTS; i++)
+    if (g_fdpos[i].fd == fd) g_fdpos[i].ok = 0;
+  fx_unlock(&g_fdpos_lock);
+}
+static FdPos *fdpos_find_locked(int tid, int fd) {
+  uint32_t gen = g_fdpos_gen[fd];
+  for (int i = 0; i < FDPOS_SLOTS; i++)
+    if (g_fdpos[i].ok && g_fdpos[i].tid == tid && g_fdpos[i].fd == fd &&
+        g_fdpos[i].gen == gen) return &g_fdpos[i];
+  return NULL;
+}
+static int fdpos_get(int fd, uint64_t *pos) {
+  if (fd < 0 || fd >= FDPOS_MAX) return 0;
+  int tid = gettid_fake(), ok = 0;
+  fx_lock(&g_fdpos_lock);
+  FdPos *e = fdpos_find_locked(tid, fd);
+  if (e) { *pos = e->pos; ok = 1; }
+  fx_unlock(&g_fdpos_lock);
+  return ok;
+}
+static void fdpos_set(int fd, uint64_t pos) {
+  if (fd < 0 || fd >= FDPOS_MAX) return;
+  int tid = gettid_fake();
+  fx_lock(&g_fdpos_lock);
+  FdPos *e = fdpos_find_locked(tid, fd);
+  if (!e) {
+    for (int i = 0; i < FDPOS_SLOTS; i++) if (!g_fdpos[i].ok) {
+      e = &g_fdpos[i]; break;
+    }
+    if (e) {
+      e->ok = 1; e->tid = tid; e->fd = fd;
+      e->gen = g_fdpos_gen[fd]; e->pos = pos;
+      unsigned k = __atomic_add_fetch(&g_fdpos_armlog, 1, __ATOMIC_RELAXED);
+      fx_unlock(&g_fdpos_lock);
+      if (k <= 24)
+        debugPrintf("[fdpos] arm #%u fd=%d tid=%d pos=%llu\n", k, fd, tid,
+                    (unsigned long long)pos);
+      return;
+    }
+  }
+  if (e) e->pos = pos;
+  fx_unlock(&g_fdpos_lock);
+}
+/* returns 1 if the shadow handled the seek (no kernel lseek performed) */
+static int fdpos_lseek(int fd, long off, int whence, long *out) {
+  if (fd < 0 || fd >= FDPOS_MAX) return 0;
+  if (whence != SEEK_SET && whence != SEEK_CUR) return 0;
+  int tid = gettid_fake();
+  fx_lock(&g_fdpos_lock);
+  FdPos *e = fdpos_find_locked(tid, fd);
+  if (!e) { fx_unlock(&g_fdpos_lock); return 0; }
+  int64_t np = (whence == SEEK_SET) ? (int64_t)off : (int64_t)e->pos + (int64_t)off;
+  if (np < 0) { *out = -1; }
+  else { e->pos = (uint64_t)np; *out = (long)np; }
+  fx_unlock(&g_fdpos_lock);
+  return 1;
+}
+
 /* lseek for arm64: off_t is already 64-bit, so this also services lseek64.
  * lseek64 was previously stubbed to return 0 (no seek) -- that made libunity's
  * archive reader see the main archive as empty/mis-positioned ("Unable to read
@@ -1788,7 +1879,11 @@ long z_lseek(int fd, long off, int whence) {
   if (synth_fd_is(fd)) return synth_fd_lseek(fd, off, whence);
   if (asset_pack_fd_is(fd)) return asset_pack_lseek_fd(fd, off, whence);
   diag_in_fs(1);   /* #327: lseek is an fs request too */
-  long r = lseek(fd, off, whence);
+  long r;
+  if (!fdpos_lseek(fd, off, whence, &r)) {
+    r = lseek(fd, off, whence);
+    if (r >= 0) fdpos_set(fd, (uint64_t)r);   /* #462: arm/refresh shadow */
+  }
   diag_in_fs(0);
   if (fd == g_watch_fd) debugPrintf("[io] lseek fd=%d off=%ld whence=%d -> %ld\n", fd, off, whence, r);
   if (apk314_is(fd)) {   /* #359: same volume cut as apk314_begin (769 lines in 24 s) */
@@ -1967,9 +2062,15 @@ int open_fake(const char *path, int flags, ...) {
     if (path && strstr(path, "global-metadata.dat"))
       g_md365_fd = (uintptr_t)fd;
     fdpath_set(fd, path);                 /* #394: for private file-map copies */
+    fdpos_reset(fd);                      /* #462: new open = clean position */
     rc_mark(fd, ((flags & 3) == 0));      /* cache read-only files only */
     { const char *b = strrchr(path ? path : "", '/');
-      if (b && !strcmp(b, "/base.apk")) apk314_mark(fd); }
+      if (b && !strcmp(b, "/base.apk")) {
+        apk314_mark(fd);
+        /* #462: who opens base.apk (archive out of the resource path)? */
+        debugPrintf("[apk462] open base.apk fd=%d caller=%p tid=%d\n", fd,
+                    __builtin_return_address(0), gettid_fake());
+      } }
     struct stat _st;
     if (fstat(fd, &_st) == 0) {
       /* #380: keep the read cache off files larger than it can ever hold. */
@@ -4766,16 +4867,25 @@ long read_fake(int fd, void *buf, size_t count) {
    * buffer. Loop until `count` is satisfied or we hit EOF/error so the metadata
    * is never silently truncated (a short read leaves System.Object et al.
    * unresolvable -> Class::Init(NULL)). */
-  {   /* cached path: keeps read()'s file-position semantics intact */
-    long cur = lseek(fd, 0, SEEK_CUR);
-    if (cur >= 0) {
-      int tr = apk314_is(fd) ? apk314_begin("read", fd, cur, (long long)count) : 0;
-      long got = rc_pread(fd, buf, count, (uint64_t)cur);
-      if (tr) apk314_done(tr, "read", fd, got);
-      if (got >= 0) { lseek(fd, cur + got, SEEK_SET);
-        if (twin_is(fd)) twin_log("read", fd, (long)count, got, buf);      /* #356 */
-        apk395_bytes(fd, cur, (long long)count, buf, got);                  /* #395 */
-        return got; }
+  /* #462: position comes from the per-thread shadow, NEVER from the kernel
+   * position after another thread may have moved it. */
+  uint64_t shpos = 0;
+  long cur = -1;
+  int have_pos = 0;
+  if (fdpos_get(fd, &shpos)) { cur = (long)shpos; have_pos = 1; }
+  else {
+    cur = lseek(fd, 0, SEEK_CUR);
+    if (cur >= 0) { shpos = (uint64_t)cur; have_pos = 1; fdpos_set(fd, shpos); }
+  }
+  if (have_pos && cur >= 0) {   /* cached path: explicit offset */
+    int tr = apk314_is(fd) ? apk314_begin("read", fd, cur, (long long)count) : 0;
+    long got = rc_pread(fd, buf, count, (uint64_t)cur);
+    if (tr) apk314_done(tr, "read", fd, got);
+    if (got >= 0) {
+      fdpos_set(fd, shpos + (uint64_t)got);
+      if (twin_is(fd)) twin_log("read", fd, (long)count, got, buf);      /* #356 */
+      apk395_bytes(fd, cur, (long long)count, buf, got);                  /* #395 */
+      return got;
     }
   }
   size_t total = 0;
@@ -4786,8 +4896,10 @@ long read_fake(int fd, void *buf, size_t count) {
     snprintf(rop, sizeof rop, "read fd=%d", fd);
     diag_fs_enter(rop, "plain read");
   }
-  /* #429: hold the position for the WHOLE loop, not per read(). */
+  /* #429/#462: hold the position for the WHOLE loop, and seek to THIS thread's
+   * offset under the lock (the kernel position is shared with other readers). */
   plainpos_enter();
+  if (have_pos && cur >= 0) (void)lseek(fd, cur, SEEK_SET);
   while (total < count) {
     long r = read(fd, (char *)buf + total, count - total);
     if (r < 0) { if (total) break; plainpos_leave(); diag_fs_leave(); return -1; }
@@ -4795,6 +4907,7 @@ long read_fake(int fd, void *buf, size_t count) {
     total += (size_t)r;
   }
   plainpos_leave();
+  if (have_pos && cur >= 0) fdpos_set(fd, (uint64_t)cur + (uint64_t)total);
   diag_fs_leave();
   if (tr) apk314_done(tr, "read*", fd, (long long)total);
   apk395_bytes(fd, -1, (long long)count, buf, (long)total);                /* #395 */
@@ -4819,6 +4932,7 @@ long write_fake(int fd, const void *buf, size_t count) {
   return r;
 }
 int close_fake(int fd) {
+  fdpos_reset(fd);                      /* #462: fd numbers get reused */
   if (fd >= 0 && fd < FDPATH_MAX) g_fdpath[fd][0] = 0;   /* #394: fd numbers get reused */
   if (synth_fd_is(fd)) return synth_fd_close(fd);
   if (asset_pack_fd_is(fd)) return asset_pack_close_fd(fd);
