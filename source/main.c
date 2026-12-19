@@ -1697,10 +1697,12 @@ static void *nx_jobsnoop_thread(void *arg) {
        * is a legitimate multi-second load (see #434: ~11 s). Require 4 stalled
        * snoop cycles (~20 s) before faulting; the 45 s stall catcher remains
        * the final backstop. */
-      /* #456: frame 1 is already a wall in every run since #362; 2 stalled
-       * samples (~10-15 s) is enough to fault there so the creport arrives
-       * before the user gives up.  Frame 0 still gets 4 samples (~20 s). */
-      if (!fired432 && ((fr == 1 && (same432 >= 2 || framelo432 >= 2)) ||
+      /* #456 lowered frame 1 to 2 samples, but test #456 showed the loader
+       * was still actively doing resource lookups (our own 250 ms rs456 wait
+       * had slowed it down) when the detector fired.  #457: give frame 1
+       * 6 stalled samples (~30 s) so a slow legitimate load can finish;
+       * the 45 s stall catcher stays the backstop.  Frame 0 keeps 4. */
+      if (!fired432 && ((fr == 1 && (same432 >= 6 || framelo432 >= 6)) ||
                         (fr <= 0 && (same432 >= 4 || framelo432 >= 4)))) {
         fired432 = 1;
         if (sf) {
@@ -6167,45 +6169,32 @@ static void nx_null455_install(uintptr_t ub) {
  * Internal-ErrorShader, 1x Soft.psd) and 64/83 lookups end with res=0; the
  * failing descriptors have fileID 1/2 (builtin archives) while the successful
  * ones mostly have fileID 0.  f859d4 -> f860c8 -> f8537c(pm, fileID, pathID,
- * flags): f8537c calls f873c0(pm, fileID) to get the archive entry, fails if
- * [entry] is NULL or [entry+24] (status word) is non-zero, then f91158
- * looks the pathID up in the archive's hash map.  Hook f8537c's entry (4
- * words) to log archive pointer/status word, and wait up to 250 ms for a
- * non-zero status word to clear (resource-manager race, like #438) before
- * stock runs.  Log [rs456] only
- * the first 96 calls, plus every wait transition.  Diagnostic + bounded wait.
+ * flags): f8537c calls f873c0(pm, fileID) to get the archive entry (x23),
+ * fails if [entry] (archive ptr) is NULL or [entry+24] (status word) is
+ * non-zero, then f91158 looks the pathID up in the archive's hash map.
+ * #456 logged [arch+24] by mistake and slept 250 ms per call on it, which
+ * only slowed the loader down (the run had 0 asset errors and was killed by
+ * our freeze detector while still looking resources up).  #457 removes the
+ * wait and logs the REAL status word [entry+24], plus whether the archive
+ * hash map (arch+0x60, sentinel arch+112) resolves the pathID. Diagnostic
+ * only; log [rs457] for the first 96 calls.
  * ------------------------------------------------------------------------- */
 volatile uint64_t nx_rs456_cont;     /* -> libunity+0xf8538c */
 volatile uint64_t nx_rs456_f9443c;   /* -> libunity+0xf9443c (hash map lower_bound) */
 __attribute__((used, noinline)) static void nx_rs456_entry(uint64_t pm, uint64_t fid64,
                                                            uint64_t path, uint64_t fl) {
-  static unsigned n, waitlog;
+  static unsigned n;
   int32_t fid = (int32_t)fid64;
   uint64_t ent = 0, arch = 0, sent = 0, found = ~0ull, mb = 0;
-  uint32_t flag0 = 0, flag = 0;
-  unsigned waited = 0;
+  uint32_t st = 0;
   if (pm && nx365_readable(pm + 8, 8)) {
     uint64_t base = *(volatile uint64_t *)(uintptr_t)(pm + 8);
     if (base && fid >= 0 && fid < 1024) {
       ent = base + (uint64_t)fid * 32u;
       if (nx365_readable(ent, 32)) {
         arch = *(volatile uint64_t *)(uintptr_t)ent;
-        if (arch && nx365_readable(arch + 24, 4))
-          flag0 = *(volatile uint32_t *)(uintptr_t)(arch + 24);
-        flag = flag0;
-        if (flag) {
-          for (unsigned i = 0; i < 250 && flag; i++) {
-            svcSleepThread(1000000ULL);
-            waited++;
-            if (!nx365_readable(arch + 24, 4)) break;
-            flag = *(volatile uint32_t *)(uintptr_t)(arch + 24);
-          }
-          if (++waitlog <= 16u)
-            debugPrintf("[rs456] wait fid=%d path=%llx flag %x -> %x after %u ms arch=%p\n",
-                        fid, (unsigned long long)path, flag0, flag, waited,
-                        (void *)(uintptr_t)arch);
-        }
-        if (arch && !flag && nx365_readable(arch, 128)) {
+        st = *(volatile uint32_t *)(uintptr_t)(ent + 24);
+        if (arch && nx365_readable(arch, 128)) {
           sent = *(volatile uint64_t *)(uintptr_t)(arch + 112);
           uint64_t map = arch + 0x60;
           if (nx365_readable(map, 24)) {
@@ -6222,9 +6211,9 @@ __attribute__((used, noinline)) static void nx_rs456_entry(uint64_t pm, uint64_t
   }
   unsigned k = ++n;
   if (k <= 96u)
-    debugPrintf("[rs456] #%u fid=%d path=%llx fl=%llx arch=%p flag0=%x flag=%x found=%lld sent=%p mapbase=%p\n",
+    debugPrintf("[rs457] #%u fid=%d path=%llx fl=%llx arch=%p st=%x found=%lld sent=%p mapbase=%p\n",
                 k, fid, (unsigned long long)path, (unsigned long long)fl,
-                (void *)(uintptr_t)arch, flag0, flag,
+                (void *)(uintptr_t)arch, st,
                 (long long)found, (void *)(uintptr_t)sent, (void *)(uintptr_t)mb);
 }
 __attribute__((naked)) static void nx_tramp_rs456(void) {
@@ -6250,7 +6239,7 @@ static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp[4] = { 0xf81c0ffeu, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u };
   nx_rs456_cont = ub + 0xf8538cu;
   nx_rs456_f9443c = ub + 0xf9443cu;
-  nx_rmw442_install_one(ub, 0xf8537cu, exp, (void *)nx_tramp_rs456, "rs456");
+  nx_rmw442_install_one(ub, 0xf8537cu, exp, (void *)nx_tramp_rs456, "rs457");
 }
 static void nx_str453_install_one(uintptr_t ub, uint32_t va, uint32_t blword,
                                   void *tramp, volatile uint64_t *cont,
