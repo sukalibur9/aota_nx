@@ -6419,13 +6419,101 @@ __attribute__((naked)) static void nx_tramp_arc460_ret(void) {
     "br x16\n"
   );
 }
+/* ---------------------------------------------------------------------------
+ * Build #463: why does f8ec60 (file/archive open) return status 0 for fid=2?
+ * #462 log: fid=0 open works (f8ec60 returns nonzero -> arch set); fid=2
+ * f873c0 returns slot with arch=0, st=0 and NO base.apk I/O follows, so
+ * f8ec60 (called at f87630) returned 0 before touching any file.  Log its
+ * entry (archive obj, path string {ptr,len} at x1, x3) and its exit value
+ * (w19 at f8f024) for the first 48 calls.
+ * Diagnostic only: trampolines replay stock words and continue.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_fe463_entry_cont, nx_fe463_ret_cont;
+__attribute__((used, noinline)) static void nx_fe463_pre(uint64_t arc, uint64_t sv,
+                                                         uint64_t a2, uint64_t a3) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 48u) return;
+  char path[64];
+  path[0] = 0;
+  uint64_t sp = 0, sl = 0;
+  if (sv && nx365_readable(sv, 16)) {
+    sp = *(volatile uint64_t *)(uintptr_t)sv;
+    sl = *(volatile uint64_t *)(uintptr_t)(sv + 8);
+    uint64_t l = sl > 63u ? 63u : sl;
+    if (sp && l && nx365_readable(sp, l)) {
+      for (uint64_t i = 0; i < l; i++)
+        path[i] = *(volatile char *)(uintptr_t)(sp + i);
+      path[l] = 0;
+    }
+  }
+  debugPrintf("[fe463] #%u enter arc=%p sv=%p sptr=%p slen=%llu x3=%llx '%s'\n",
+              k, (void *)(uintptr_t)arc, (void *)(uintptr_t)sv,
+              (void *)(uintptr_t)sp, (unsigned long long)sl,
+              (unsigned long long)a3, path);
+}
+__attribute__((used, noinline)) static void nx_fe463_ret(uint64_t w19) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 48u) return;
+  debugPrintf("[fe463] #%u ret w19=%d\n", k, (int)(int32_t)w19);
+}
+__attribute__((naked)) static void nx_tramp_fe463_pre(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "bl nx_fe463_pre\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "sub sp, sp, #0x160\n"
+    "stp x29, x30, [sp, #256]\n"
+    "stp x28, x27, [sp, #272]\n"
+    "stp x26, x25, [sp, #288]\n"
+    "adrp x16, nx_fe463_entry_cont\n"
+    "ldr x16, [x16, :lo12:nx_fe463_entry_cont]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_fe463_ret(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x0, x19\n"
+    "bl nx_fe463_ret\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "mov w0, w19\n"
+    "ldp x20, x19, [sp, #336]\n"
+    "ldp x22, x21, [sp, #320]\n"
+    "ldp x24, x23, [sp, #304]\n"
+    "adrp x16, nx_fe463_ret_cont\n"
+    "ldr x16, [x16, :lo12:nx_fe463_ret_cont]\n"
+    "br x16\n"
+  );
+}
 static void nx_arc460_install(uintptr_t ub) {
   static const uint32_t exp_enter[4] = { 0xd106c3ffu, 0xa9157bfdu, 0xa9166ffcu, 0xa91767fau };
   static const uint32_t exp_ret[4]   = { 0xaa1303e0u, 0xa95a4ff4u, 0xa95957f6u, 0xa9585ff8u };
+  static const uint32_t exp_fe[4]    = { 0xd10583ffu, 0xa9107bfdu, 0xa9116ffcu, 0xa91267fau };
+  static const uint32_t exp_fer[4]   = { 0x2a1303e0u, 0xa9554ff4u, 0xa95457f6u, 0xa9535ff8u };
   nx_arc460_cont     = ub + 0xf873d0u;
   nx_arc460_ret_cont = ub + 0xf877c0u;
   nx_rmw442_install_one(ub, 0xf873c0u, exp_enter, (void *)nx_tramp_arc460_pre, "arc460-enter");
   nx_rmw442_install_one(ub, 0xf877b0u, exp_ret, (void *)nx_tramp_arc460_ret, "arc460-ret");
+  nx_fe463_entry_cont = ub + 0xf8ec74u;
+  nx_fe463_ret_cont   = ub + 0xf8f034u;
+  nx_rmw442_install_one(ub, 0xf8ec60u, exp_fe, (void *)nx_tramp_fe463_pre, "fe463-enter");
+  nx_rmw442_install_one(ub, 0xf8f024u, exp_fer, (void *)nx_tramp_fe463_ret, "fe463-ret");
 }
 static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
