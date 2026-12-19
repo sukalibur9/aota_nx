@@ -6339,9 +6339,13 @@ __attribute__((naked)) static void nx_tramp_rea458(void) {
  *     present before this call?).
  *  2) 0xf877b0 return: log slot, [slot], [slot+16], [slot+24] (arch/aux/status
  *     the caller is about to receive).
- *  3) 0xf87670 status-6 path: log slot when the "unavailable" status is set.
+ * #461: the 0xf87670 status-6 hook is removed. Its 4-word patch covered
+ * 0xf8767c, which is a real branch target (`cbz w0,0xf8767c` on the successful
+ * open path); the literal word of the trampoline pointer executed there and
+ * faulted (xdraw.log: pc/far libunity+0xf8767c, esr 0x02000000). The status
+ * value is still visible in the return hook's st= field.
  * ------------------------------------------------------------------------- */
-volatile uint64_t nx_arc460_cont, nx_arc460_ret_cont, nx_arc460_s6_cont;
+volatile uint64_t nx_arc460_cont, nx_arc460_ret_cont;
 __attribute__((used, noinline)) static void nx_arc460_pre(uint64_t pm, uint64_t fid) {
   static unsigned n;
   unsigned k = ++n;
@@ -6371,13 +6375,6 @@ __attribute__((used, noinline)) static void nx_arc460_ret(uint64_t slot) {
   debugPrintf("[arc460] ret slot=%p rok=%d arch=%p aux=%p st=%x\n",
               (void *)(uintptr_t)slot, rok, (void *)(uintptr_t)a,
               (void *)(uintptr_t)x, st);
-}
-__attribute__((used, noinline)) static void nx_arc460_s6(uint64_t slot) {
-  uint64_t s0 = 0;
-  if (slot && nx365_readable(slot, 32))
-    s0 = *(volatile uint64_t *)(uintptr_t)slot;
-  debugPrintf("[arc460] STATUS6 slot=%p s0=%p\n", (void *)(uintptr_t)slot,
-              (void *)(uintptr_t)s0);
 }
 __attribute__((naked)) static void nx_tramp_arc460_pre(void) {
   __asm__ volatile(
@@ -6422,36 +6419,13 @@ __attribute__((naked)) static void nx_tramp_arc460_ret(void) {
     "br x16\n"
   );
 }
-__attribute__((naked)) static void nx_tramp_arc460_s6(void) {
-  __asm__ volatile(
-    "sub sp, sp, #64\n"
-    "stp x0, x1, [sp, #0]\n"
-    "stp x2, x3, [sp, #16]\n"
-    "stp x4, x5, [sp, #32]\n"
-    "str x30, [sp, #48]\n"
-    "mov x0, x25\n"
-    "bl nx_arc460_s6\n"
-    "ldr x30, [sp, #48]\n"
-    "ldp x4, x5, [sp, #32]\n"
-    "ldp x2, x3, [sp, #16]\n"
-    "ldp x0, x1, [sp], #64\n"
-    "mov w9, #6\n"
-    "str w9, [x25, #24]\n"
-    "adrp x16, nx_arc460_s6_cont\n"
-    "ldr x16, [x16, :lo12:nx_arc460_s6_cont]\n"
-    "br x16\n"
-  );
-}
 static void nx_arc460_install(uintptr_t ub) {
   static const uint32_t exp_enter[4] = { 0xd106c3ffu, 0xa9157bfdu, 0xa9166ffcu, 0xa91767fau };
   static const uint32_t exp_ret[4]   = { 0xaa1303e0u, 0xa95a4ff4u, 0xa95957f6u, 0xa9585ff8u };
-  static const uint32_t exp_s6[4]    = { 0x528000c9u, 0xb9001b29u, 0x14000041u, 0xb940afe2u };
   nx_arc460_cont     = ub + 0xf873d0u;
   nx_arc460_ret_cont = ub + 0xf877c0u;
-  nx_arc460_s6_cont  = ub + 0xf8777cu;
   nx_rmw442_install_one(ub, 0xf873c0u, exp_enter, (void *)nx_tramp_arc460_pre, "arc460-enter");
   nx_rmw442_install_one(ub, 0xf877b0u, exp_ret, (void *)nx_tramp_arc460_ret, "arc460-ret");
-  nx_rmw442_install_one(ub, 0xf87670u, exp_s6, (void *)nx_tramp_arc460_s6, "arc460-s6");
 }
 static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
