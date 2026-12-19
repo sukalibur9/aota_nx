@@ -3234,9 +3234,12 @@ static inline int fb_dead_get(const FbBlock *b, size_t pg) {
   return b->dead && ((b->dead[pg >> 5] >> (pg & 31)) & 1u);
 }
 
+static void fb_phantom_release_range(uint8_t *p, size_t len);   /* #459 */
+
 // caller holds g_fb_lock. Frees block i (entry is replaced by the last one).
 static void fb_release_locked(int i) {
   FbBlock *b = &g_fb[i];
+  fb_phantom_release_range((uint8_t *)b->ptr, b->len);   /* #459 */
   g_fb_bytes -= b->len;
   free(b->dead);
   free(b->ptr);
@@ -3378,12 +3381,36 @@ static int fb_phantom_match(void *addr, size_t len, int consume) {
     if (!fb_phantom_tab[i].len) continue;
     uint8_t *pb = fb_phantom_tab[i].base, *pe = pb + fb_phantom_tab[i].len;
     if (a >= pb - MMAP_PAGE && a < pe && e <= pe) {
-      if (consume && e >= pe - MMAP_PAGE)
-        __atomic_store_n(&fb_phantom_tab[i].len, (size_t)0, __ATOMIC_RELEASE);   /* #363 */
+      /* #459: do NOT drop the entry on the engine's tail trim. #458 showed
+       * four [mmap] !!! OVERLAP lines: each slot-0 phantom tail was dropped
+       * by a trim and then newlib/mmap_fallback handed the same VA out again
+       * (23 MB libunity.so at 0x5b822ae000 inside tail 0x5b80000000, 26 MB at
+       * 0x5b9605d000 inside tail 0x5b94000000, ...), right before the first
+       * sharedassets "Position out of bounds!" and the PreloadManager crash.
+       * The owning fallback block is still live (fb_munmap never freed it),
+       * so the tail stays excluded until fb_release_locked() frees the block. */
+      static unsigned trim_n = 0;
+      if (consume && trim_n++ < 16)
+        debugPrintf("[ph459] trim match base=%p +%u MB (kept excluded) caller=%p\n",
+                    (void *)pb, (unsigned)(fb_phantom_tab[i].len >> 20),
+                    __builtin_return_address(0));
       return 1;
     }
   }
   return 0;
+}
+/* #459: drop phantom entries that belong to a fallback block being freed. */
+static void fb_phantom_release_range(uint8_t *p, size_t len) {
+  uint8_t *e = p + len;
+  for (int i = 0; i < FB_PHANTOM_MAX; i++) {
+    size_t l = __atomic_load_n(&fb_phantom_tab[i].len, __ATOMIC_ACQUIRE);
+    uint8_t *pb = fb_phantom_tab[i].base;
+    if (!l || !pb) continue;
+    if (pb >= p && pb < e) {
+      __atomic_store_n(&fb_phantom_tab[i].len, (size_t)0, __ATOMIC_RELEASE);
+      debugPrintf("[ph459] release tail %p +%zu MB (owner freed)\n", (void *)pb, l >> 20);
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -3573,7 +3600,15 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     /* 2026-10-12: DIAG sentinel REMOVED. The 0xAB fill was causing Unity to
      * treat uninitialized structs as initialized (non-NULL garbage pointers).
      * Anonymous mmap is already zero-filled by the kernel; keep it zero. */
+    /* #459: in #458 the log ends at "[fb129] kept-only fallback" for reserve
+     * #5 and the next line "[mmap] fallback ..." never appears; thread 1303
+     * (Loading.PreloadManager) was the one asking. Name the stages so the
+     * next log tells whether the crash is inside this 256 MB memset. */
+    if (t404 && t404_n <= 24)
+      debugPrintf("[mm459] pre-memset q=%p alloc=%u KB\n", q, (unsigned)(alloc >> 10));
     memset(q, 0x00, alloc);
+    if (t404 && t404_n <= 24)
+      debugPrintf("[mm459] post-memset q=%p\n", q);
   } else {
     if (fd >= 0) {
       long cur = lseek(fd, 0, SEEK_CUR);
