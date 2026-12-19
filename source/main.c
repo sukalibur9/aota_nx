@@ -6322,6 +6322,137 @@ __attribute__((naked)) static void nx_tramp_rea458(void) {
     "br x16\n"                       /* -> 122ebb4 */
   );
 }
+/* ---------------------------------------------------------------------------
+ * Build #460: why the fid=2 archive never opens on bad runs.
+ *
+ * #459 log ("black screen", no creport, 0 OVERLAP, 0 corrupted): at lookup
+ * #7 (fid=2, path=11) [rs458pre] sees ent=[entry] arch=0x0, and NO apk I/O
+ * follows; every later lookup #23..#96 also has arch=0, so f853dc takes the
+ * "no archive" fail branch -> 456 missing scripts, 203 layout errors,
+ * 20 builtin resource fails.  In healthy #456 and in #458 the same #7 call
+ * opens base.apk (30-byte read @ 610055383 + directory reads) and arch is
+ * non-zero afterwards.  f873c0(pm, fid) returns slot at [pm+8]+fid*32 when
+ * [slot] != 0; else allocates (0x178) a new archive object and opens it.
+ *
+ * Hooks (diagnostic only, all replay stock words):
+ *  1) 0xf873c0 entry:  log pm, fid, slot, [slot] (was the slot already
+ *     present before this call?).
+ *  2) 0xf877b0 return: log slot, [slot], [slot+16], [slot+24] (arch/aux/status
+ *     the caller is about to receive).
+ *  3) 0xf87670 status-6 path: log slot when the "unavailable" status is set.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_arc460_cont, nx_arc460_ret_cont, nx_arc460_s6_cont;
+__attribute__((used, noinline)) static void nx_arc460_pre(uint64_t pm, uint64_t fid) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 160u && (k & 63u) != 0) return;
+  uint64_t base = 0, slot = 0, s0 = 0; int rok = 0;
+  if (pm && nx365_readable(pm + 8, 8))
+    base = *(volatile uint64_t *)(uintptr_t)(pm + 8);
+  if (base) {
+    slot = base + (uint64_t)((int64_t)(int32_t)fid * 32);
+    if (nx365_readable(slot, 32)) {
+      rok = 1;
+      s0 = *(volatile uint64_t *)(uintptr_t)slot;
+    }
+  }
+  debugPrintf("[arc460] #%u enter pm=%p fid=%d base=%p slot=%p rok=%d s0=%p\n",
+              k, (void *)(uintptr_t)pm, (int)(int32_t)fid, (void *)(uintptr_t)base,
+              (void *)(uintptr_t)slot, rok, (void *)(uintptr_t)s0);
+}
+__attribute__((used, noinline)) static void nx_arc460_ret(uint64_t slot) {
+  uint64_t a = 0, x = 0; uint32_t st = 0; int rok = 0;
+  if (slot && nx365_readable(slot, 32)) {
+    rok = 1;
+    a  = *(volatile uint64_t *)(uintptr_t)slot;
+    x  = *(volatile uint64_t *)(uintptr_t)(slot + 16);
+    st = *(volatile uint32_t *)(uintptr_t)(slot + 24);
+  }
+  debugPrintf("[arc460] ret slot=%p rok=%d arch=%p aux=%p st=%x\n",
+              (void *)(uintptr_t)slot, rok, (void *)(uintptr_t)a,
+              (void *)(uintptr_t)x, st);
+}
+__attribute__((used, noinline)) static void nx_arc460_s6(uint64_t slot) {
+  uint64_t s0 = 0;
+  if (slot && nx365_readable(slot, 32))
+    s0 = *(volatile uint64_t *)(uintptr_t)slot;
+  debugPrintf("[arc460] STATUS6 slot=%p s0=%p\n", (void *)(uintptr_t)slot,
+              (void *)(uintptr_t)s0);
+}
+__attribute__((naked)) static void nx_tramp_arc460_pre(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "bl nx_arc460_pre\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "sub sp, sp, #0x1b0\n"
+    "stp x29, x30, [sp, #336]\n"
+    "stp x28, x27, [sp, #352]\n"
+    "stp x26, x25, [sp, #368]\n"
+    "adrp x16, nx_arc460_cont\n"
+    "ldr x16, [x16, :lo12:nx_arc460_cont]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_arc460_ret(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x0, x19\n"
+    "bl nx_arc460_ret\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "mov x0, x19\n"
+    "ldp x20, x19, [sp, #416]\n"
+    "ldp x22, x21, [sp, #400]\n"
+    "ldp x24, x23, [sp, #384]\n"
+    "adrp x16, nx_arc460_ret_cont\n"
+    "ldr x16, [x16, :lo12:nx_arc460_ret_cont]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_arc460_s6(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x0, x25\n"
+    "bl nx_arc460_s6\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "mov w9, #6\n"
+    "str w9, [x25, #24]\n"
+    "adrp x16, nx_arc460_s6_cont\n"
+    "ldr x16, [x16, :lo12:nx_arc460_s6_cont]\n"
+    "br x16\n"
+  );
+}
+static void nx_arc460_install(uintptr_t ub) {
+  static const uint32_t exp_enter[4] = { 0xd106c3ffu, 0xa9157bfdu, 0xa9166ffcu, 0xa91767fau };
+  static const uint32_t exp_ret[4]   = { 0xaa1303e0u, 0xa95a4ff4u, 0xa95957f6u, 0xa9585ff8u };
+  static const uint32_t exp_s6[4]    = { 0x528000c9u, 0xb9001b29u, 0x14000041u, 0xb940afe2u };
+  nx_arc460_cont     = ub + 0xf873d0u;
+  nx_arc460_ret_cont = ub + 0xf877c0u;
+  nx_arc460_s6_cont  = ub + 0xf8777cu;
+  nx_rmw442_install_one(ub, 0xf873c0u, exp_enter, (void *)nx_tramp_arc460_pre, "arc460-enter");
+  nx_rmw442_install_one(ub, 0xf877b0u, exp_ret, (void *)nx_tramp_arc460_ret, "arc460-ret");
+  nx_rmw442_install_one(ub, 0xf87670u, exp_s6, (void *)nx_tramp_arc460_s6, "arc460-s6");
+}
 static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
   static const uint32_t exp_post[4] = { 0x360002c0u, 0xf9400ae9u, 0xb40003e9u, 0xf9400128u };
@@ -6334,6 +6465,7 @@ static void nx_rs456_install(uintptr_t ub) {
   nx_rea458_cont = ub + 0x122ebb4u;
   nx_rea458_memcpy = ub + 0x1690900u;
   nx_rmw442_install_one(ub, 0x122eba4u, exp_rea, (void *)nx_tramp_rea458, "rea458");
+  nx_arc460_install(ub);
 }
 static void nx_str453_install_one(uintptr_t ub, uint32_t va, uint32_t blword,
                                   void *tramp, volatile uint64_t *cont,
