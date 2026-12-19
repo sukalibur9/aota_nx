@@ -6161,85 +6161,179 @@ static void nx_null455_install(uintptr_t ub) {
   nx_rmw442_install_one(ub, 0xe60338u, exp, (void *)nx_tramp_null455, "nul455");
 }
 /* ---------------------------------------------------------------------------
- * Build #456: why does the builtin resource load return 0 in "bad" runs?
+ * Build #458: archive-load diagnostics after f873c0 and why moving realloc
+ * loses the copied bytes.
  *
- * runs/b455log: the resource map vector is intact (96 entries after all five
- * rmw447 snapshot restores), [rmw438] sees mgr flag=1, and [rmw450] reports
- * w0=1 (descriptor found) for every key.  Yet 20 loads fail (19x
- * Internal-ErrorShader, 1x Soft.psd) and 64/83 lookups end with res=0; the
- * failing descriptors have fileID 1/2 (builtin archives) while the successful
- * ones mostly have fileID 0.  f859d4 -> f860c8 -> f8537c(pm, fileID, pathID,
- * flags): f8537c calls f873c0(pm, fileID) to get the archive entry (x23),
- * fails if [entry] (archive ptr) is NULL or [entry+24] (status word) is
- * non-zero, then f91158 looks the pathID up in the archive's hash map.
- * #456 logged [arch+24] by mistake and slept 250 ms per call on it, which
- * only slowed the loader down (the run had 0 asset errors and was killed by
- * our freeze detector while still looking resources up).  #457 removes the
- * wait and logs the REAL status word [entry+24], plus whether the archive
- * hash map (arch+0x60, sentinel arch+112) resolves the pathID. Diagnostic
- * only; log [rs457] for the first 96 calls.
+ * #457 log ("black screen", bad-asset run like #455): resource-map vector is
+ * intact ([rmw447] restored all grows), but 20 builtin loads fail
+ * (Internal-ErrorShader/Soft.psd), 302 serialization-layout + 617 missing
+ * scripts, 128 [ocfree], and rs457 shows fid=1/2/4 entries with arch=0 at
+ * PRE-call time (f873c0 lazily opens them later, so that log cannot tell
+ * whether the open failed).  Main thread waits normally on a pthread condvar
+ * (NRO+0x91b72c = svcWaitProcessWideKeyAtomic); no crash, user stopped before
+ * detector.  In healthy #456 the resource-map vector grew IN PLACE
+ * (0x39c1515bb0 every grow); in #457 it MOVED inside the 64K page each grow
+ * (0x41255c2db0..0x41255c4200) and the stock realloc path 0x122c048 left the
+ * new buffer empty (only our #447 snapshot restore saved entries).
+ *
+ * Hooks:
+ *  1) libunity+0xf853dc (after f873c0 returns entry x23/arch x0) logs
+ *     [rs458pre] entry, arch, status [entry+24], aux [entry+16], path.
+ *     Replays ldr x0,[x23]; mov x24,xzr; cbz x0,f85454; ldr w8,[x23,#24].
+ *  2) libunity+0xf853f8 (after f91158 returns w0) logs [rs458] foundv,
+ *     entry, arch, status, path, then replays the stock control flow:
+ *     tbz w0,#0,f85450; ldr x9,[x23,#16]; cbz x9,f8547c; ldr x8,[x9].
+ *  3) libunity+0x122eba4 (the memcpy inside the generic moving-realloc path
+ *     122eaf4) logs [rea458] new, old, n (copy length) before memcpy; if a
+ *     move really copies 0 bytes this names the cause of every other vector
+ *     that loses data on a moving grow.
+ * Diagnostic only; normal paths replay stock code.
  * ------------------------------------------------------------------------- */
-volatile uint64_t nx_rs456_cont;     /* -> libunity+0xf8538c */
-volatile uint64_t nx_rs456_f9443c;   /* -> libunity+0xf9443c (hash map lower_bound) */
-__attribute__((used, noinline)) static void nx_rs456_entry(uint64_t pm, uint64_t fid64,
-                                                           uint64_t path, uint64_t fl) {
+volatile uint64_t nx_rs458_cont, nx_rs458_fail, nx_rs458_zero;
+volatile uint64_t nx_rs456_cont;     /* legacy slot kept for other refs */
+volatile uint64_t nx_rea458_cont, nx_rea458_memcpy;
+__attribute__((used, noinline)) static void nx_rs458_pre(uint64_t ent, uint64_t path) {
   static unsigned n;
-  int32_t fid = (int32_t)fid64;
-  uint64_t ent = 0, arch = 0, sent = 0, found = ~0ull, mb = 0;
-  uint32_t st = 0;
-  if (pm && nx365_readable(pm + 8, 8)) {
-    uint64_t base = *(volatile uint64_t *)(uintptr_t)(pm + 8);
-    if (base && fid >= 0 && fid < 1024) {
-      ent = base + (uint64_t)fid * 32u;
-      if (nx365_readable(ent, 32)) {
-        arch = *(volatile uint64_t *)(uintptr_t)ent;
-        st = *(volatile uint32_t *)(uintptr_t)(ent + 24);
-        if (arch && nx365_readable(arch, 128)) {
-          sent = *(volatile uint64_t *)(uintptr_t)(arch + 112);
-          uint64_t map = arch + 0x60;
-          if (nx365_readable(map, 24)) {
-            mb = *(volatile uint64_t *)(uintptr_t)map;
-            if (mb && nx365_readable(mb, 16)) {
-              uint64_t key = path;
-              uint64_t r = ((uint64_t (*)(uint64_t, uint64_t *))nx_rs456_f9443c)(map, &key);
-              found = (r != sent) ? 1u : 0u;
-            }
-          }
-        }
-      }
-    }
-  }
   unsigned k = ++n;
-  if (k <= 96u)
-    debugPrintf("[rs457] #%u fid=%d path=%llx fl=%llx arch=%p st=%x found=%lld sent=%p mapbase=%p\n",
-                k, fid, (unsigned long long)path, (unsigned long long)fl,
-                (void *)(uintptr_t)arch, st,
-                (long long)found, (void *)(uintptr_t)sent, (void *)(uintptr_t)mb);
+  if (k > 96u) return;
+  uint64_t arch = 0; uint32_t st = 0; uint64_t aux = 0; int rok = 0;
+  if (ent && nx365_readable(ent, 32)) {
+    rok = 1;
+    arch = *(volatile uint64_t *)(uintptr_t)ent;
+    aux  = *(volatile uint64_t *)(uintptr_t)(ent + 16);
+    st   = *(volatile uint32_t *)(uintptr_t)(ent + 24);
+  }
+  debugPrintf("[rs458pre] #%u ent=%p rok=%d arch=%p aux=%p st=%x path=%llx\n",
+              k, (void *)(uintptr_t)ent, rok, (void *)(uintptr_t)arch,
+              (void *)(uintptr_t)aux, st, (unsigned long long)path);
 }
-__attribute__((naked)) static void nx_tramp_rs456(void) {
+__attribute__((used, noinline)) static void nx_rs458_post(uint64_t found, uint64_t ent,
+                                                          uint64_t path) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 96u) return;
+  uint64_t arch = 0, aux = 0; uint32_t st = 0; int rok = 0;
+  if (ent && nx365_readable(ent, 32)) {
+    rok = 1;
+    arch = *(volatile uint64_t *)(uintptr_t)ent;
+    aux  = *(volatile uint64_t *)(uintptr_t)(ent + 16);
+    st   = *(volatile uint32_t *)(uintptr_t)(ent + 24);
+  }
+  debugPrintf("[rs458] #%u foundv=%llu ent=%p rok=%d arch=%p aux=%p st=%x path=%llx\n",
+              k, (unsigned long long)found, (void *)(uintptr_t)ent, rok,
+              (void *)(uintptr_t)arch, (void *)(uintptr_t)aux, st,
+              (unsigned long long)path);
+}
+__attribute__((used, noinline)) static void nx_rea458_entry(uint64_t newp, uint64_t oldp,
+                                                            uint64_t n) {
+  static unsigned k;
+  if (newp == oldp || n == 0) {
+    if (k < 96u)
+      debugPrintf("[rea458] #%u MOVED new=%p old=%p copy_n=%llu %s\n",
+                  ++k, (void *)(uintptr_t)newp, (void *)(uintptr_t)oldp,
+                  (unsigned long long)n, n == 0 ? "ZERO-COPY" : "");
+  } else if (k < 96u) {
+    debugPrintf("[rea458] #%u moved new=%p old=%p copy_n=%llu\n", ++k,
+                (void *)(uintptr_t)newp, (void *)(uintptr_t)oldp,
+                (unsigned long long)n);
+  }
+}
+__attribute__((naked)) static void nx_tramp_rs458_pre(void) {
   __asm__ volatile(
     "sub sp, sp, #64\n"
     "stp x0, x1, [sp, #0]\n"
     "stp x2, x3, [sp, #16]\n"
-    "str x30, [sp, #32]\n"
-    "bl nx_rs456_entry\n"
-    "ldr x30, [sp, #32]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x0, x23\n"                  /* x23 = entry from f873c0 */
+    "mov x1, x22\n"                  /* x22 = pathID */
+    "bl nx_rs458_pre\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
     "ldp x2, x3, [sp, #16]\n"
     "ldp x0, x1, [sp], #64\n"
-    "str x30, [sp, #-64]!\n"         /* displaced 0xf8537c */
-    "stp x24, x23, [sp, #16]\n"
-    "stp x22, x21, [sp, #32]\n"
-    "stp x20, x19, [sp, #48]\n"
-    "adrp x16, nx_rs456_cont\n"
-    "ldr x16, [x16, :lo12:nx_rs456_cont]\n"
+    "ldr x0, [x23]\n"                /* stock f853dc */
+    "mov x24, xzr\n"                 /* stock f853e0 */
+    "cbz x0, .Lrs458_pre_fail\n"     /* stock f853e4 -> f85454 */
+    "ldr w8, [x23, #24]\n"           /* stock f853e8 */
+    "adrp x16, nx_rs458_cont\n"
+    "ldr x16, [x16, :lo12:nx_rs458_cont]\n"
+    "br x16\n"
+    ".Lrs458_pre_fail:\n"
+    "adrp x16, nx_rs458_fail\n"
+    "ldr x16, [x16, :lo12:nx_rs458_fail]\n"
     "br x16\n"
   );
 }
+__attribute__((naked)) static void nx_tramp_rs458_post(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x1, x23\n"                  /* helper arg1 = entry */
+    "mov x2, x22\n"                  /* helper arg2 = pathID */
+    "bl nx_rs458_post\n"             /* x0 = foundv */
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "tst w0, #1\n"
+    "b.eq .Lrs458_post_fail\n"       /* stock f853f8 tbz -> f85450 */
+    "ldr x9, [x23, #16]\n"           /* stock f853fc */
+    "cbz x9, .Lrs458_post_zero\n"    /* stock f85400 -> f8547c */
+    "ldr x8, [x9]\n"                 /* stock f85404 */
+    "adrp x16, nx_rs458_cont\n"
+    "ldr x16, [x16, :lo12:nx_rs458_cont]\n"
+    "br x16\n"                       /* -> f85408 */
+    ".Lrs458_post_fail:\n"
+    "adrp x16, nx_rs458_fail\n"
+    "ldr x16, [x16, :lo12:nx_rs458_fail]\n"
+    "br x16\n"                       /* -> f85450 */
+    ".Lrs458_post_zero:\n"
+    "adrp x16, nx_rs458_zero\n"
+    "ldr x16, [x16, :lo12:nx_rs458_zero]\n"
+    "br x16\n"                       /* -> f8547c */
+  );
+}
+__attribute__((naked)) static void nx_tramp_rea458(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x0, x24\n"                  /* dst = new block */
+    /* x1 already old block, x2 copy length */
+    "bl nx_rea458_entry\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "mov x0, x24\n"                  /* stock 122eba4 */
+    "adrp x16, nx_rea458_memcpy\n"
+    "ldr x16, [x16, :lo12:nx_rea458_memcpy]\n"
+    "blr x16\n"                      /* stock 122eba8 bl memcpy */
+    "and x2, x21, #0xffff\n"         /* stock 122ebac */
+    "mov x0, x23\n"                  /* stock 122ebb0 */
+    "adrp x16, nx_rea458_cont\n"
+    "ldr x16, [x16, :lo12:nx_rea458_cont]\n"
+    "br x16\n"                       /* -> 122ebb4 */
+  );
+}
 static void nx_rs456_install(uintptr_t ub) {
-  static const uint32_t exp[4] = { 0xf81c0ffeu, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u };
-  nx_rs456_cont = ub + 0xf8538cu;
-  nx_rs456_f9443c = ub + 0xf9443cu;
-  nx_rmw442_install_one(ub, 0xf8537cu, exp, (void *)nx_tramp_rs456, "rs457");
+  static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
+  static const uint32_t exp_post[4] = { 0x360002c0u, 0xf9400ae9u, 0xb40003e9u, 0xf9400128u };
+  static const uint32_t exp_rea[4]  = { 0xaa1803e0u, 0x94118756u, 0x92403ea2u, 0xaa1703e0u };
+  nx_rs458_cont = ub + 0xf853ecu;
+  nx_rs458_fail = ub + 0xf85454u;
+  nx_rs458_zero = ub + 0xf8547cu;
+  nx_rmw442_install_one(ub, 0xf853dcu, exp_pre, (void *)nx_tramp_rs458_pre, "rs458pre");
+  nx_rmw442_install_one(ub, 0xf853f8u, exp_post, (void *)nx_tramp_rs458_post, "rs458");
+  nx_rea458_cont = ub + 0x122ebb4u;
+  nx_rea458_memcpy = ub + 0x1690900u;
+  nx_rmw442_install_one(ub, 0x122eba4u, exp_rea, (void *)nx_tramp_rea458, "rea458");
 }
 static void nx_str453_install_one(uintptr_t ub, uint32_t va, uint32_t blword,
                                   void *tramp, volatile uint64_t *cont,
