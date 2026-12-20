@@ -6360,9 +6360,16 @@ __attribute__((used, noinline)) static void nx_arc460_pre(uint64_t pm, uint64_t 
       s0 = *(volatile uint64_t *)(uintptr_t)slot;
     }
   }
-  debugPrintf("[arc460] #%u enter pm=%p fid=%d base=%p slot=%p rok=%d s0=%p\n",
+  uint64_t vt = 0, m48 = 0;
+  if (pm && nx365_readable(pm, 8)) {
+    vt = *(volatile uint64_t *)(uintptr_t)pm;
+    if (vt && nx365_readable(vt + 48, 8))
+      m48 = *(volatile uint64_t *)(uintptr_t)(vt + 48);
+  }
+  debugPrintf("[arc460] #%u enter pm=%p fid=%d base=%p slot=%p rok=%d s0=%p vt=%p m48=%p\n",
               k, (void *)(uintptr_t)pm, (int)(int32_t)fid, (void *)(uintptr_t)base,
-              (void *)(uintptr_t)slot, rok, (void *)(uintptr_t)s0);
+              (void *)(uintptr_t)slot, rok, (void *)(uintptr_t)s0,
+              (void *)(uintptr_t)vt, (void *)(uintptr_t)m48);
 }
 __attribute__((used, noinline)) static void nx_arc460_ret(uint64_t slot) {
   uint64_t a = 0, x = 0; uint32_t st = 0; int rok = 0;
@@ -6632,6 +6639,83 @@ static void nx_lay467_install(uintptr_t ub) {
   nx_lay467_cont = ub + 0xf91bdcu;
   nx_rmw442_install_one(ub, 0xf91bccu, exp, (void *)nx_tramp_lay467, "lay467");
 }
+/* #469: name/length of the file-path key and the resolved path used by
+ * f873c0 (archive open for a fileID), at libunity+0xf875d4.  #468 showed all
+ * resource fids except 0/4 open "/switch/aota/base.apk/assets/bin/Data/" and
+ * fail with w19=6; log the key from the pm vtable (x1=fid) and the map result
+ * to see whether the fid name or the path map is empty. */
+volatile uint64_t nx_lay469_cont;
+static void nx_lay469_str(char *out, size_t cap, uint64_t ptr, uint64_t len) {
+  size_t j = 0;
+  if (ptr && len && nx365_readable(ptr, (size_t)len)) {
+    uint64_t l = len > 160u ? 160u : len;
+    for (uint64_t i = 0; i < l; i++) {
+      char c = *(volatile char *)(uintptr_t)(ptr + i);
+      if (!c) break;
+      if (j + 1 < cap) out[j++] = (c >= 32 && c < 127) ? c : '.';
+    }
+  }
+  out[j] = 0;
+}
+__attribute__((used, noinline)) static void nx_lay469_pre(uint64_t csp) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 40u) return;
+  uint64_t fid = 0;
+  if (nx365_readable(csp + 172, 4)) fid = *(volatile uint32_t *)(uintptr_t)(csp + 172);
+  uint64_t kptr = 0, klen = 0;
+  if (nx365_readable(csp + 0x98, 16)) {
+    kptr = *(volatile uint64_t *)(uintptr_t)(csp + 0x98);
+    klen = *(volatile uint64_t *)(uintptr_t)(csp + 0xa0);
+  }
+  char key[100]; key[0] = 0;
+  nx_lay469_str(key, sizeof key, kptr, klen);
+  uint64_t rptr = 0, rlen = 0;
+  if (nx365_readable(csp + 0xf8, 24)) {
+    uint8_t fl = *(volatile uint8_t *)(uintptr_t)(csp + 0xf8);
+    if (fl & 1u) {
+      rptr = *(volatile uint64_t *)(uintptr_t)(csp + 0xf8);
+      rlen = *(volatile uint64_t *)(uintptr_t)(csp + 0x100);
+    } else {
+      rptr = csp + 0xf9;
+      rlen = (uint64_t)(fl >> 1);
+    }
+  }
+  char res[100]; res[0] = 0;
+  nx_lay469_str(res, sizeof res, rptr, rlen);
+  debugPrintf("[lay469] #%u fid=%llu key=\"%s\" klen=%llu res=\"%s\" rlen=%llu\n",
+              k, (unsigned long long)fid, key, (unsigned long long)klen,
+              res, (unsigned long long)rlen);
+}
+__attribute__((naked)) static void nx_tramp_lay469(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "str x30, [sp, #64]\n"
+    "add x0, sp, #80\n"
+    "bl nx_lay469_pre\n"
+    "ldr x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "ldrb w8, [sp, #279]\n"
+    "ldr x9, [sp, #248]\n"
+    "add x10, sp, #0xf8\n"
+    "ldr x11, [sp, #264]\n"
+    "adrp x16, nx_lay469_cont\n"
+    "ldr x16, [x16, :lo12:nx_lay469_cont]\n"
+    "br x16\n"
+  );
+}
+static void nx_lay469_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x39445fe8u, 0xf9407fe9u, 0x9103e3eau, 0xf94087ebu };
+  nx_lay469_cont = ub + 0xf875e4u;
+  nx_rmw442_install_one(ub, 0xf875d4u, exp, (void *)nx_tramp_lay469, "lay469");
+}
 static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
   static const uint32_t exp_post[4] = { 0x360002c0u, 0xf9400ae9u, 0xb40003e9u, 0xf9400128u };
@@ -6803,6 +6887,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_lay467_install(ub);     /* #467: dump ObjectInfo at layout-mismatch warning */
+  nx_lay469_install(ub);     /* #469: fid path key and resolved path in f873c0 */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
