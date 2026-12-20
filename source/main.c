@@ -6525,55 +6525,80 @@ static void nx_arc460_install(uintptr_t ub) {
  * the object offset is garbage or the runtime layout is short. */
 volatile uint64_t nx_lay467_cont;
 __attribute__((used, noinline)) static void nx_lay467_pre(uint64_t ty, uint64_t expect,
-    uint64_t read, uint64_t reader, uint64_t obj, uint64_t data, uint64_t file) {
+    uint64_t read, uint64_t reader, uint64_t obj, uint64_t x25, uint64_t file,
+    uint64_t x23) {
   static unsigned n;
+  static int once;
   unsigned k = ++n;
-  if (k > 16u) return;
-  uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
-  if (ty && nx365_readable(ty, 0x20)) {
+  if (k > 8u) return;
+  uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0;
+  if (ty && nx365_readable(ty, 0x40)) {
     t0 = *(volatile uint64_t *)(uintptr_t)ty;
     t1 = *(volatile uint64_t *)(uintptr_t)(ty + 8);
     t2 = *(volatile uint64_t *)(uintptr_t)(ty + 16);
     t3 = *(volatile uint64_t *)(uintptr_t)(ty + 24);
-  }
-  char nm[72]; nm[0] = 0;
-  if (t1 && nx365_readable(t1, 1)) {
-    for (int i = 0; i < 63; i++) {
-      char c = *(volatile char *)(uintptr_t)(t1 + i);
-      if (!c) break;
-      nm[i] = (c >= 32 && c < 127) ? c : '?';
-      nm[i + 1] = 0;
-    }
+    t4 = *(volatile uint64_t *)(uintptr_t)(ty + 32);
+    t5 = *(volatile uint64_t *)(uintptr_t)(ty + 40);
+    t6 = *(volatile uint64_t *)(uintptr_t)(ty + 48);
+    t7 = *(volatile uint64_t *)(uintptr_t)(ty + 56);
   }
   uint64_t off = 0, size = 0;
   uint32_t tidx = 0;
   if (obj && nx365_readable(obj + 8, 16)) {
     off = *(volatile uint64_t *)(uintptr_t)(obj + 8);
-    size = *(volatile uint64_t *)(uintptr_t)(obj + 16);
+    size = *(volatile uint32_t *)(uintptr_t)(obj + 16);
     tidx = *(volatile uint32_t *)(uintptr_t)(obj + 20);
   }
-  uint32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-  if (data && nx365_readable(data, 16)) {
-    d0 = *(volatile uint32_t *)(uintptr_t)data;
-    d1 = *(volatile uint32_t *)(uintptr_t)(data + 4);
-    d2 = *(volatile uint32_t *)(uintptr_t)(data + 8);
-    d3 = *(volatile uint32_t *)(uintptr_t)(data + 12);
+  uint64_t f5 = 0, types = 0, fsize = 0;
+  if (file && nx365_readable(file, 0x60)) {
+    f5 = *(volatile uint64_t *)(uintptr_t)(file + 0x50);
+    types = *(volatile uint64_t *)(uintptr_t)file;
+    fsize = *(volatile uint64_t *)(uintptr_t)(file + 0x10);
   }
-  uint64_t r0 = 0, r1 = 0;
-  if (reader && nx365_readable(reader, 16)) {
-    r0 = *(volatile uint64_t *)(uintptr_t)reader;
-    r1 = *(volatile uint64_t *)(uintptr_t)(reader + 8);
+  if (!once) {
+    once = 1;
+    debugPrintf("[lay467] FILE %p:", (void *)(uintptr_t)file);
+    if (file && nx365_readable(file, 0x60)) {
+      for (int i = 0; i < 12; i++)
+        debugPrintf(" %llx", (unsigned long long)*(volatile uint64_t *)(uintptr_t)(file + i * 8));
+    }
+    debugPrintf("\n");
+    if (types && nx365_readable(types + tidx * 0xe8, 0xe8)) {
+      uint64_t e = types + tidx * 0xe8;
+      debugPrintf("[lay467] TYPEENT tidx=%u @%p:", tidx, (void *)(uintptr_t)e);
+      for (int i = 0; i < 12; i++)
+        debugPrintf(" %llx", (unsigned long long)*(volatile uint64_t *)(uintptr_t)(e + i * 8));
+      debugPrintf("\n");
+    } else {
+      debugPrintf("[lay467] TYPEENT unreadable types=%p tidx=%u\n",
+                  (void *)(uintptr_t)types, tidx);
+    }
   }
-  debugPrintf("[lay467] #%u nm='%s' ty=%p t=[%llx,%llx,%llx,%llx] obj=%p off=%llu size=%llu tidx=%u exp=%llu read=%llu rdr=%p r=[%llx,%llx] data=%p d=[%08x %08x %08x %08x] file=%p\n",
-              k, nm, (void *)(uintptr_t)ty,
+  int r1 = 0, r2 = 0;
+  uint32_t d1[8] = {0}, d2[8] = {0};
+  uint64_t p1 = x23 + x25, p2 = x25;
+  if (p1 && nx365_readable(p1, 32)) {
+    r1 = 1;
+    for (int i = 0; i < 8; i++) d1[i] = *(volatile uint32_t *)(uintptr_t)(p1 + i * 4);
+  }
+  if (p2 && nx365_readable(p2, 32)) {
+    r2 = 1;
+    for (int i = 0; i < 8; i++) d2[i] = *(volatile uint32_t *)(uintptr_t)(p2 + i * 4);
+  }
+  int full = p1 && size && nx365_readable(p1, (size_t)size);
+  debugPrintf("[lay4672] #%u ty=%p t=[%llx,%llx,%llx,%llx,%llx,%llx,%llx] exp=%llu read=%llu tidx=%u off=%llu size=%llu ftypes=%p f+50=%llx f+10=%llx x25=%llx x23=%llx p1=%p r1=%d full=%d d1=[%08x %08x %08x %08x %08x %08x %08x %08x] p2=%p r2=%d d2=[%08x %08x %08x %08x]\n",
+              k, (void *)(uintptr_t)ty,
               (unsigned long long)t0, (unsigned long long)t1,
               (unsigned long long)t2, (unsigned long long)t3,
-              (void *)(uintptr_t)obj, (unsigned long long)off,
-              (unsigned long long)size, tidx,
-              (unsigned long long)expect, (unsigned long long)read,
-              (void *)(uintptr_t)reader, (unsigned long long)r0,
-              (unsigned long long)r1, (void *)(uintptr_t)data,
-              d0, d1, d2, d3, (void *)(uintptr_t)file);
+              (unsigned long long)t4, (unsigned long long)t5,
+              (unsigned long long)t6,
+              (unsigned long long)expect, (unsigned long long)read, tidx,
+              (unsigned long long)off, (unsigned long long)size,
+              (void *)(uintptr_t)types, (unsigned long long)f5,
+              (unsigned long long)fsize, (unsigned long long)x25,
+              (unsigned long long)x23, (void *)(uintptr_t)p1, r1, full,
+              d1[0], d1[1], d1[2], d1[3], d1[4], d1[5], d1[6], d1[7],
+              (void *)(uintptr_t)p2, r2, d2[0], d2[1], d2[2], d2[3]);
 }
 __attribute__((naked)) static void nx_tramp_lay467(void) {
   __asm__ volatile(
@@ -6586,6 +6611,7 @@ __attribute__((naked)) static void nx_tramp_lay467(void) {
     "mov x4, x22\n"
     "mov x5, x25\n"
     "mov x6, x21\n"
+    "mov x7, x23\n"
     "bl nx_lay467_pre\n"
     "ldr x30, [sp, #64]\n"
     "ldp x6, x7, [sp, #48]\n"
