@@ -1817,18 +1817,24 @@ void fdpos_reset(int fd) {
     if (g_fdpos[i].fd == fd) g_fdpos[i].ok = 0;
   fx_unlock(&g_fdpos_lock);
 }
-static FdPos *fdpos_find_locked(int tid, int fd) {
+/* #466: the position belongs to the OPEN FILE DESCRIPTION, not to the
+ * thread.  #462 keyed it by (tid, fd), but the engine hands one base.apk fd
+ * between loader threads and expects the next thread to continue where the
+ * previous thread stopped (b465 reads #72/#74: 615215305+183866 then
+ * 615399171).  A per-thread shadow gave the second thread its own stale
+ * offset -> wrong bytes -> sharedassets0.assets layout mismatch. */
+static FdPos *fdpos_find_locked(int fd) {
   uint32_t gen = g_fdpos_gen[fd];
   for (int i = 0; i < FDPOS_SLOTS; i++)
-    if (g_fdpos[i].ok && g_fdpos[i].tid == tid && g_fdpos[i].fd == fd &&
+    if (g_fdpos[i].ok && g_fdpos[i].fd == fd &&
         g_fdpos[i].gen == gen) return &g_fdpos[i];
   return NULL;
 }
 static int fdpos_get(int fd, uint64_t *pos) {
   if (fd < 0 || fd >= FDPOS_MAX) return 0;
-  int tid = gettid_fake(), ok = 0;
+  int ok = 0;
   fx_lock(&g_fdpos_lock);
-  FdPos *e = fdpos_find_locked(tid, fd);
+  FdPos *e = fdpos_find_locked(fd);
   if (e) { *pos = e->pos; ok = 1; }
   fx_unlock(&g_fdpos_lock);
   return ok;
@@ -1837,7 +1843,7 @@ static void fdpos_set(int fd, uint64_t pos) {
   if (fd < 0 || fd >= FDPOS_MAX) return;
   int tid = gettid_fake();
   fx_lock(&g_fdpos_lock);
-  FdPos *e = fdpos_find_locked(tid, fd);
+  FdPos *e = fdpos_find_locked(fd);
   if (!e) {
     for (int i = 0; i < FDPOS_SLOTS; i++) if (!g_fdpos[i].ok) {
       e = &g_fdpos[i]; break;
@@ -1860,9 +1866,8 @@ static void fdpos_set(int fd, uint64_t pos) {
 static int fdpos_lseek(int fd, long off, int whence, long *out) {
   if (fd < 0 || fd >= FDPOS_MAX) return 0;
   if (whence != SEEK_SET && whence != SEEK_CUR) return 0;
-  int tid = gettid_fake();
   fx_lock(&g_fdpos_lock);
-  FdPos *e = fdpos_find_locked(tid, fd);
+  FdPos *e = fdpos_find_locked(fd);
   if (!e) { fx_unlock(&g_fdpos_lock); return 0; }
   int64_t np = (whence == SEEK_SET) ? (int64_t)off : (int64_t)e->pos + (int64_t)off;
   if (np < 0) { *out = -1; }
