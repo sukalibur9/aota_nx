@@ -6476,6 +6476,7 @@ __attribute__((naked)) static void nx_tramp_fe463_pre(void) {
     "stp x29, x30, [sp, #256]\n"
     "stp x28, x27, [sp, #272]\n"
     "stp x26, x25, [sp, #288]\n"
+    "stp x24, x23, [sp, #304]\n"
     "adrp x16, nx_fe463_entry_cont\n"
     "ldr x16, [x16, :lo12:nx_fe463_entry_cont]\n"
     "br x16\n"
