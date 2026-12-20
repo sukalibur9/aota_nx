@@ -47,6 +47,74 @@ static const Il2CppClass *(*r_image_get_class)(const Il2CppImage *, size_t);
 static const Il2CppAssembly **(*r_domain_asm)(const Il2CppDomain *, size_t *);
 static const Il2CppImage *(*r_asm_image)(const Il2CppAssembly *);
 
+/* #467: probe the runtime Rewired class layouts. */
+static void *res(const char *n, void **slot);
+static const Il2CppDomain *(*r_domain_get)(void);
+static const void *(*r_method_get_fields)(const Il2CppClass *, void **);
+static size_t (*r_class_num_fields)(const Il2CppClass *);
+static int32_t (*r_class_instance_size)(const Il2CppClass *);
+static const char *(*r_field_get_name)(const void *);
+static size_t (*r_field_get_offset)(const void *);
+
+static void probe_class467(const Il2CppImage *img, const char *ns,
+                           const char *name) {
+  if (!r_class_from_name) return;
+  const Il2CppClass *c = (const Il2CppClass *)r_class_from_name(img, ns, name);
+  if (!c) {
+    debugPrintf("[pr467] %s.%s NOT FOUND\n", ns, name);
+    return;
+  }
+  res("il2cpp_class_num_fields", (void **)&r_class_num_fields);
+  res("il2cpp_class_instance_size", (void **)&r_class_instance_size);
+  res("il2cpp_class_get_fields", (void **)&r_method_get_fields);
+  res("il2cpp_field_get_name", (void **)&r_field_get_name);
+  res("il2cpp_field_get_offset", (void **)&r_field_get_offset);
+  size_t nf = r_class_num_fields ? r_class_num_fields(c) : 0;
+  int isz = r_class_instance_size ? (int)r_class_instance_size(c) : -1;
+  debugPrintf("[pr467] %s.%s class=%p fields=%u inst=%d\n", ns, name,
+              (const void *)c, (unsigned)nf, isz);
+  if (r_method_get_fields && r_field_get_name && r_field_get_offset) {
+    void *it = 0;
+    const void *f;
+    unsigned k = 0;
+    while ((f = r_method_get_fields(c, &it)) != 0 && k < 40) {
+      const char *fn = r_field_get_name(f);
+      debugPrintf("[pr467]   #%u +%u %s\n", k,
+                  (unsigned)r_field_get_offset(f), fn ? fn : "?");
+      k++;
+    }
+    debugPrintf("[pr467]   listed=%u\n", k);
+  }
+}
+
+void nx_api467_probe(void) {
+  res("il2cpp_domain_get", (void **)&r_domain_get);
+  res("il2cpp_domain_get_assemblies", (void **)&r_domain_asm);
+  res("il2cpp_assembly_get_image", (void **)&r_asm_image);
+  res("il2cpp_image_get_name", (void **)&r_image_name);
+  res("il2cpp_class_from_name", (void **)&r_class_from_name);
+  debugPrintf("[pr467] probe armed (domain_get=%d asm=%p)\n",
+              r_domain_get != 0, (void *)r_domain_asm);
+  if (!r_domain_get || !r_domain_asm || !r_asm_image || !r_image_name ||
+      !r_class_from_name) return;
+  const Il2CppDomain *d = r_domain_get();
+  if (!d) { debugPrintf("[pr467] domain NULL\n"); return; }
+  size_t n = 0;
+  const Il2CppAssembly **a = r_domain_asm(d, &n);
+  if (!a) { debugPrintf("[pr467] assemblies NULL\n"); return; }
+  const Il2CppImage *rewired = 0;
+  for (size_t i = 0; i < n; i++) {
+    const Il2CppImage *im = r_asm_image(a[i]);
+    const char *in = im ? r_image_name(im) : 0;
+    if (in && !strcmp(in, "Rewired_Core.dll")) { rewired = im; break; }
+  }
+  debugPrintf("[pr467] assemblies=%u Rewired_Core image=%p\n",
+              (unsigned)n, (const void *)rewired);
+  if (!rewired) return;
+  probe_class467(rewired, "Rewired.Data", "ControllerDataFiles");
+  probe_class467(rewired, "Rewired.Data.Mapping", "HardwareJoystickMap");
+}
+
 /* Total lines this file may add to debug.log. The scene load asks for hundreds
  * of classes; a flood would push the useful first hits out of the ring. */
 static int g_budget = 500;

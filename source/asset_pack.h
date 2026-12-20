@@ -6,6 +6,7 @@
 int asset_pack_open_existing(const char *root);
 int asset_pack_build(const char *assets_root, const char *root);
 int asset_pack_active(void);
+int asset_pack_pack_id(uint64_t *out);
 const char *asset_pack_error(void);
 
 int asset_pack_stat_path(const char *path, uint64_t *size, uint64_t *ino);

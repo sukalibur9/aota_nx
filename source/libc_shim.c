@@ -4915,7 +4915,7 @@ long read_fake(int fd, void *buf, size_t count) {
   if (have_pos && cur >= 0) fdpos_set(fd, (uint64_t)cur + (uint64_t)total);
   diag_fs_leave();
   if (tr) apk314_done(tr, "read*", fd, (long long)total);
-  apk395_bytes(fd, -1, (long long)count, buf, (long)total);                /* #395 */
+  apk395_bytes(fd, cur, (long long)count, buf, (long)total);               /* #395/#467 */
   if (twin_is(fd)) twin_log("read*", fd, (long)count, (long)total, buf);  /* #356 */
   if (count >= (1u << 20))
     debugPrintf("[io] read(fd=%d, %zu) -> %zu%s\n", fd, count, total,

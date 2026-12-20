@@ -331,6 +331,19 @@ int asset_pack_active(void) {
   return g_pack_fd >= 0;
 }
 
+/* #467: current pack_id from the pack header (for base.apk freshness). */
+int asset_pack_pack_id(uint64_t *out) {
+  if (g_pack_fd < 0 || !g_pack_path[0]) return 0;
+  int fd = open(g_pack_path, O_RDONLY);
+  if (fd < 0) return 0;
+  PackHeader h;
+  ssize_t n = read(fd, &h, sizeof h);
+  close(fd);
+  if (n != (ssize_t)sizeof h || memcmp(h.magic, "SSNXPAK1", 8) != 0) return 0;
+  if (out) *out = h.pack_id;
+  return 1;
+}
+
 static int build_compare(const void *left, const void *right) {
   const BuildEntry *a = left, *b = right;
   return strcmp(a->path, b->path);

@@ -6520,6 +6520,92 @@ static void nx_arc460_install(uintptr_t ub) {
   nx_rmw442_install_one(ub, 0xf8ec60u, exp_fe, (void *)nx_tramp_fe463_pre, "fe463-enter");
   nx_rmw442_install_one(ub, 0xf8f024u, exp_fer, (void *)nx_tramp_fe463_ret, "fe463-ret");
 }
+/* #467: dump the ObjectInfo/data at the layout-mismatch warning helper
+ * (libunity+0xf91bcc). Reads 56 vs expected 2364: decide whether the data at
+ * the object offset is garbage or the runtime layout is short. */
+volatile uint64_t nx_lay467_cont;
+__attribute__((used, noinline)) static void nx_lay467_pre(uint64_t ty, uint64_t expect,
+    uint64_t read, uint64_t reader, uint64_t obj, uint64_t data, uint64_t file) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 16u) return;
+  uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+  if (ty && nx365_readable(ty, 0x20)) {
+    t0 = *(volatile uint64_t *)(uintptr_t)ty;
+    t1 = *(volatile uint64_t *)(uintptr_t)(ty + 8);
+    t2 = *(volatile uint64_t *)(uintptr_t)(ty + 16);
+    t3 = *(volatile uint64_t *)(uintptr_t)(ty + 24);
+  }
+  char nm[72]; nm[0] = 0;
+  if (t1 && nx365_readable(t1, 1)) {
+    for (int i = 0; i < 63; i++) {
+      char c = *(volatile char *)(uintptr_t)(t1 + i);
+      if (!c) break;
+      nm[i] = (c >= 32 && c < 127) ? c : '?';
+      nm[i + 1] = 0;
+    }
+  }
+  uint64_t off = 0, size = 0;
+  uint32_t tidx = 0;
+  if (obj && nx365_readable(obj + 8, 16)) {
+    off = *(volatile uint64_t *)(uintptr_t)(obj + 8);
+    size = *(volatile uint64_t *)(uintptr_t)(obj + 16);
+    tidx = *(volatile uint32_t *)(uintptr_t)(obj + 20);
+  }
+  uint32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+  if (data && nx365_readable(data, 16)) {
+    d0 = *(volatile uint32_t *)(uintptr_t)data;
+    d1 = *(volatile uint32_t *)(uintptr_t)(data + 4);
+    d2 = *(volatile uint32_t *)(uintptr_t)(data + 8);
+    d3 = *(volatile uint32_t *)(uintptr_t)(data + 12);
+  }
+  uint64_t r0 = 0, r1 = 0;
+  if (reader && nx365_readable(reader, 16)) {
+    r0 = *(volatile uint64_t *)(uintptr_t)reader;
+    r1 = *(volatile uint64_t *)(uintptr_t)(reader + 8);
+  }
+  debugPrintf("[lay467] #%u nm='%s' ty=%p t=[%llx,%llx,%llx,%llx] obj=%p off=%llu size=%llu tidx=%u exp=%llu read=%llu rdr=%p r=[%llx,%llx] data=%p d=[%08x %08x %08x %08x] file=%p\n",
+              k, nm, (void *)(uintptr_t)ty,
+              (unsigned long long)t0, (unsigned long long)t1,
+              (unsigned long long)t2, (unsigned long long)t3,
+              (void *)(uintptr_t)obj, (unsigned long long)off,
+              (unsigned long long)size, tidx,
+              (unsigned long long)expect, (unsigned long long)read,
+              (void *)(uintptr_t)reader, (unsigned long long)r0,
+              (unsigned long long)r1, (void *)(uintptr_t)data,
+              d0, d1, d2, d3, (void *)(uintptr_t)file);
+}
+__attribute__((naked)) static void nx_tramp_lay467(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "str x30, [sp, #64]\n"
+    "mov x4, x22\n"
+    "mov x5, x25\n"
+    "mov x6, x21\n"
+    "bl nx_lay467_pre\n"
+    "ldr x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "sub sp, sp, #0x120\n"
+    "str x29, [sp, #224]\n"
+    "stp x30, x23, [sp, #240]\n"
+    "stp x22, x21, [sp, #256]\n"
+    "adrp x16, nx_lay467_cont\n"
+    "ldr x16, [x16, :lo12:nx_lay467_cont]\n"
+    "br x16\n"
+  );
+}
+static void nx_lay467_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xd10483ffu, 0xf90073fdu, 0xa90f5ffeu, 0xa91057f6u };
+  nx_lay467_cont = ub + 0xf91bdcu;
+  nx_rmw442_install_one(ub, 0xf91bccu, exp, (void *)nx_tramp_lay467, "lay467");
+}
 static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
   static const uint32_t exp_post[4] = { 0x360002c0u, 0xf9400ae9u, 0xb40003e9u, 0xf9400128u };
@@ -6690,6 +6776,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_str453_install(ub);     /* #453: garbage string length from a desynced stream */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
+  nx_lay467_install(ub);     /* #467: dump ObjectInfo at layout-mismatch warning */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
@@ -7352,16 +7439,40 @@ struct apk_cd_rec {
   char name[776];
 };
 
+static int base_apk_marker_ok(uint64_t pid) {
+  FILE *f = fopen(game_path("base.apk.packid"), "rb");
+  if (!f) return 0;
+  char buf[64];
+  size_t n = fread(buf, 1, sizeof buf - 1, f);
+  fclose(f);
+  buf[n] = 0;
+  char want[64];
+  snprintf(want, sizeof want, "v467 %016llx\n", (unsigned long long)pid);
+  return strcmp(buf, want) == 0;
+}
+static void base_apk_marker_write(uint64_t pid) {
+  FILE *f = fopen(game_path("base.apk.packid"), "wb");
+  if (!f) return;
+  fprintf(f, "v467 %016llx\n", (unsigned long long)pid);
+  fclose(f);
+}
 static void nx_build_base_apk(void) {
   struct stat st;
-  if (stat(game_path("base.apk"), &st) == 0 && st.st_size > 0) {
-    debugPrintf("[apk138] base.apk present (%lld bytes)\n",
-                (long long)st.st_size);
-    return;
-  }
   if (!asset_pack_active()) {
     debugPrintf("[apk138] no asset pack -- skipped\n");
     return;
+  }
+  uint64_t pid = 0;
+  int have_pid = asset_pack_pack_id(&pid);
+  if (stat(game_path("base.apk"), &st) == 0 && st.st_size > 0) {
+    if (have_pid && base_apk_marker_ok(pid)) {
+      debugPrintf("[apk138] base.apk present (%lld bytes, pack_id %016llx ok)\n",
+                  (long long)st.st_size, (unsigned long long)pid);
+      return;
+    }
+    debugPrintf("[apk467] base.apk stale: size=%lld pack=%016llx marker_ok=%d -- rebuild\n",
+                (long long)st.st_size, (unsigned long long)pid,
+                have_pid ? base_apk_marker_ok(pid) : -1);
   }
   startup_status_update("Preparing game archive (first boot)");
   debugPrintf("[apk138] building base.apk from pack (%u entries)\n",
@@ -7432,8 +7543,10 @@ static void nx_build_base_apk(void) {
     return;
   }
   rename(game_path("base.apk.tmp"), game_path("base.apk"));
-  debugPrintf("[apk138] base.apk built: %u files, %llu bytes (%u skipped)\n",
-              (unsigned)used, (unsigned long long)pos, (unsigned)skipped);
+  if (have_pid) base_apk_marker_write(pid);
+  debugPrintf("[apk138] base.apk built: %u files, %llu bytes (%u skipped) pack=%016llx\n",
+              (unsigned)used, (unsigned long long)pos, (unsigned)skipped,
+              (unsigned long long)pid);
 }
 
 /* #269: read the game's per-thread id -- the value the lock word stores
@@ -8443,6 +8556,7 @@ int main(int argc, char *argv[]) {
      * #423 showed every [api418] line was spent before this point, so the
      * recorder was silent while the missing-script errors were printed. */
     { extern void nx_api424_arm(void); if (frame == 1) nx_api424_arm(); }
+    { extern void nx_api467_probe(void); if (frame == 1) nx_api467_probe(); }
     debugPrintf("[render] nativeRender frame=%d calling...\n", frame);
     int render_ret = Unity_nativeRender(fake_env, fake_unityplayer_thiz);
     if (frame == 0) xd_stage("stage:render0-returned");
