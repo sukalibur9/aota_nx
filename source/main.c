@@ -1701,8 +1701,14 @@ static void *nx_jobsnoop_thread(void *arg) {
        * was still actively doing resource lookups (our own 250 ms rs456 wait
        * had slowed it down) when the detector fired.  #457: give frame 1
        * 6 stalled samples (~30 s) so a slow legitimate load can finish;
-       * the 45 s stall catcher stays the backstop.  Frame 0 keeps 4. */
-      if (!fired432 && ((fr == 1 && (same432 >= 6 || framelo432 >= 6)) ||
+       * the 45 s stall catcher stays the backstop.  Frame 0 keeps 4.
+       * #472: test #471 froze at frame 1 with a completely identical snoop
+       * signature (frame/count/push/heap/flush seq unchanged) from cycle 3 on,
+       * yet the run ended at cycle 7 before same432 reached 6, so no dump and
+       * no creport were written.  same432 >= 3 (~15 s of TOTAL producer
+       * silence, not just an unmoving frame) is already the wall; fire there
+       * so the dump + live pc + creport land while the freeze still holds. */
+      if (!fired432 && ((fr == 1 && (same432 >= 3 || framelo432 >= 4)) ||
                         (fr <= 0 && (same432 >= 4 || framelo432 >= 4)))) {
         fired432 = 1;
         if (sf) {
@@ -1712,11 +1718,12 @@ static void *nx_jobsnoop_thread(void *arg) {
                   (unsigned long long)nx_push_count,
                   (unsigned long long)nx_complete_count, heap_used, heap_free,
                   log_ring_queued(), log_flush_seq());
-          /* #434: a creport's context for a thread that is still running is
-           * stale (two builds gave the same pc/registers), so read the main
-           * thread live -- paused only while no thread is inside fs. */
-          { extern void diag434_live_pc(FILE *); diag434_live_pc(sf); }
+          /* #472: write the pause-free dump FIRST (pure RAM reads, cannot
+           * wedge), then the live pc sample (pauses main).  #437 lost the
+           * whole dump when the pause path stopped mid-way; this order keeps
+           * the thread list and stacks even if the pause does not return. */
           { extern void diag432_dump_all(FILE *); diag432_dump_all(sf); }
+          { extern void diag434_live_pc(FILE *); diag434_live_pc(sf); }
           fflush(sf);
         }
         { extern void diag432_fault(unsigned long);
