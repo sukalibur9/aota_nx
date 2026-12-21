@@ -6772,22 +6772,28 @@ __attribute__((used, noinline)) static void nx_lay470_pre(uint64_t pm, uint64_t 
               (unsigned long long)n24, (void *)(uintptr_t)(tab ? e : 0),
               nm, hx);
 }
+/* #471: f8d7a0 gets the 40-byte string return slot in x8 (see f8d7b4
+ * `mov x19, x8`, then `strh w9, [x19, #32]`).  #470 did not save x8 around
+ * the helper call, so the first call wrote through an ASCII-scratch pointer
+ * (far=0x3030303030303050).  Save/restore x8 (and x9-x15 are not live). */
 __attribute__((naked)) static void nx_tramp_lay470(void) {
   __asm__ volatile(
-    "sub sp, sp, #80\n"
+    "sub sp, sp, #96\n"
     "stp x0, x1, [sp, #0]\n"
     "stp x2, x3, [sp, #16]\n"
     "stp x4, x5, [sp, #32]\n"
     "stp x6, x7, [sp, #48]\n"
-    "str x30, [sp, #64]\n"
+    "str x8, [sp, #64]\n"
+    "str x30, [sp, #80]\n"
     "ldr x0, [sp, #0]\n"
     "ldr x1, [sp, #8]\n"
     "bl nx_lay470_pre\n"
-    "ldr x30, [sp, #64]\n"
+    "ldr x30, [sp, #80]\n"
+    "ldr x8, [sp, #64]\n"
     "ldp x6, x7, [sp, #48]\n"
     "ldp x4, x5, [sp, #32]\n"
     "ldp x2, x3, [sp, #16]\n"
-    "ldp x0, x1, [sp], #80\n"
+    "ldp x0, x1, [sp], #96\n"
     "sub sp, sp, #0x50\n"
     "str x30, [sp, #48]\n"
     "stp x20, x19, [sp, #64]\n"
@@ -6808,7 +6814,14 @@ __attribute__((used, noinline)) static void nx_lay470_add(uint64_t pm, uint64_t 
   unsigned k = ++n;
   if (k > 64u) return;
   char nm[80]; nm[0] = 0;
-  nx_str40(nm, sizeof nm, strp);
+  /* x1 at f8d614 is a std::string_view {ptr,len}: 7f8304 `ldp x1,x2,[x0]`. */
+  uint64_t sp_ptr = 0, sp_len = 0;
+  if (strp && nx365_readable(strp, 16)) {
+    sp_ptr = *(volatile uint64_t *)(uintptr_t)strp;
+    sp_len = *(volatile uint64_t *)(uintptr_t)(strp + 8);
+    if (sp_len > 63u) sp_len = 63u;
+    nx_lay469_str(nm, sizeof nm, sp_ptr, sp_len);
+  }
   uint64_t tab = 0, c536 = 0, c544 = 0, slots = 0, n24 = 0;
   if (pm && nx365_readable(pm + 24, 8)) {
     slots = *(volatile uint64_t *)(uintptr_t)(pm + 8);
@@ -6819,29 +6832,32 @@ __attribute__((used, noinline)) static void nx_lay470_add(uint64_t pm, uint64_t 
     c536 = *(volatile uint64_t *)(uintptr_t)(pm + 536);
     c544 = *(volatile uint64_t *)(uintptr_t)(pm + 544);
   }
-  debugPrintf("[lay470a] #%u pm=%p strp=%p name=\"%s\" w2=%llu tab=%p c536=%llu c544=%llu slots=%p n24=%llu\n",
-              k, (void *)(uintptr_t)pm, (void *)(uintptr_t)strp, nm,
+  debugPrintf("[lay470a] #%u pm=%p strp=%p sv=%p/%llu name=\"%s\" w2=%llu tab=%p c536=%llu c544=%llu slots=%p n24=%llu\n",
+              k, (void *)(uintptr_t)pm, (void *)(uintptr_t)strp,
+              (void *)(uintptr_t)sp_ptr, (unsigned long long)sp_len, nm,
               (unsigned long long)w2, (void *)(uintptr_t)tab,
               (unsigned long long)c536, (unsigned long long)c544,
               (void *)(uintptr_t)slots, (unsigned long long)n24);
 }
 __attribute__((naked)) static void nx_tramp_lay470_add(void) {
   __asm__ volatile(
-    "sub sp, sp, #80\n"
+    "sub sp, sp, #96\n"
     "stp x0, x1, [sp, #0]\n"
     "stp x2, x3, [sp, #16]\n"
     "stp x4, x5, [sp, #32]\n"
     "stp x6, x7, [sp, #48]\n"
-    "str x30, [sp, #64]\n"
+    "str x8, [sp, #64]\n"
+    "str x30, [sp, #80]\n"
     "ldr x0, [sp, #0]\n"
     "ldr x1, [sp, #8]\n"
     "ldr x2, [sp, #16]\n"
     "bl nx_lay470_add\n"
-    "ldr x30, [sp, #64]\n"
+    "ldr x30, [sp, #80]\n"
+    "ldr x8, [sp, #64]\n"
     "ldp x6, x7, [sp, #48]\n"
     "ldp x4, x5, [sp, #32]\n"
     "ldp x2, x3, [sp, #16]\n"
-    "ldp x0, x1, [sp], #80\n"
+    "ldp x0, x1, [sp], #96\n"
     "sub sp, sp, #0x80\n"
     "str x30, [sp, #80]\n"
     "stp x22, x21, [sp, #96]\n"
