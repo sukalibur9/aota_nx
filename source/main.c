@@ -6600,8 +6600,19 @@ __attribute__((used, noinline)) static void nx_lay467_pre(uint64_t ty, uint64_t 
     for (int i = 0; i < 8; i++) d2[i] = *(volatile uint32_t *)(uintptr_t)(p2 + i * 4);
   }
   int full = p1 && size && nx365_readable(p1, (size_t)size);
-  debugPrintf("[lay4672] #%u ty=%p t=[%llx,%llx,%llx,%llx,%llx,%llx,%llx] exp=%llu read=%llu tidx=%u off=%llu size=%llu ftypes=%p f+50=%llx f+10=%llx x25=%llx x23=%llx p1=%p r1=%d full=%d d1=[%08x %08x %08x %08x %08x %08x %08x %08x] p2=%p r2=%d d2=[%08x %08x %08x %08x]\n",
-              k, (void *)(uintptr_t)ty,
+  /* #473: name the type descriptor that the reader fell back to. */
+  char tname[40] = "?";
+  if (ty && t1 && nx365_readable(t1, 1)) {
+    size_t j = 0;
+    for (; j < sizeof(tname) - 1; j++) {
+      char c = *(volatile char *)(uintptr_t)(t1 + j);
+      if (!c) break;
+      tname[j] = (c >= 32 && c < 127) ? c : '.';
+    }
+    tname[j] = 0;
+  }
+  debugPrintf("[lay4672] #%u ty=%p tname=\"%s\" t=[%llx,%llx,%llx,%llx,%llx,%llx,%llx] exp=%llu read=%llu tidx=%u off=%llu size=%llu ftypes=%p f+50=%llx f+10=%llx x25=%llx x23=%llx p1=%p r1=%d full=%d d1=[%08x %08x %08x %08x %08x %08x %08x %08x] p2=%p r2=%d d2=[%08x %08x %08x %08x]\n",
+              k, (void *)(uintptr_t)ty, tname,
               (unsigned long long)t0, (unsigned long long)t1,
               (unsigned long long)t2, (unsigned long long)t3,
               (unsigned long long)t4, (unsigned long long)t5,

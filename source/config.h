@@ -88,7 +88,12 @@
  * have failed the 6th region's commit and left unbacked VA the engine writes
  * into. 416 MB covers 390 MB and leaves 26 MB for later commits inside those
  * regions, at a cost of 32 MB of newlib heap (#408 had heap=421/114 MB). */
-#define OC_POOL_BYTES       ((size_t)416 * 1024 * 1024)
+/* Build #473: 416 -> 384. #472's log shows the pool committed peak is 278 MB
+ * (5 window blocks x 65 MB worst case = 325 MB); 384 still covers that and
+ * returns 32 MB to the newlib heap, which is what ran out in #472 (heap
+ * 2757/41 MB, memalign FAILED on 27 MB -> il2cpp alloc NULL crash). The
+ * leftover 138 MB of the 416 pool was idle while newlib was full. */
+#define OC_POOL_BYTES       ((size_t)384 * 1024 * 1024)
 
 /* Graphics-driver headroom, held back from the newlib heap.
  *

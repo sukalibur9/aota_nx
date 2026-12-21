@@ -47,6 +47,25 @@ static const Il2CppClass *(*r_image_get_class)(const Il2CppImage *, size_t);
 static const Il2CppAssembly **(*r_domain_asm)(const Il2CppDomain *, size_t *);
 static const Il2CppImage *(*r_asm_image)(const Il2CppAssembly *);
 
+/* #473: trace the field/attribute APIs Unity needs to build a MonoBehaviour
+ * serialized layout. #472's layout-mismatch objects were read with the
+ * MonoBehaviour base descriptor (ty+16 = "MonoBehaviour") and only 56 bytes
+ * consumed, and [api424] never saw a class_from_name() for Rewired_Core. Log
+ * whether Unity ever asks these two classes for their fields, and what the
+ * field flags/type are, so the cause (script not resolved vs field metadata
+ * rejected) is visible in the next log. */
+static const Il2CppImage *g_rewired_img;
+static const Il2CppClass *g_r473_cdf, *g_r473_hjm;
+static int g_r473_fields_budget = 80;
+static int g_r473_flags_budget = 60;
+static int g_r473_type_budget = 40;
+static int g_r473_other_budget = 16;
+static int g_r473_cfn_budget = 40;
+static const void *(*r_get_fields)(const Il2CppClass *, void **);
+static int (*r_field_flags)(const void *);
+static const void *(*r_field_parent)(const void *);
+static const char *(*r_type_name)(const void *);
+
 /* #467: probe the runtime Rewired class layouts. */
 static void *res(const char *n, void **slot);
 static const Il2CppDomain *(*r_domain_get)(void);
@@ -56,13 +75,13 @@ static int32_t (*r_class_instance_size)(const Il2CppClass *);
 static const char *(*r_field_get_name)(const void *);
 static size_t (*r_field_get_offset)(const void *);
 
-static void probe_class467(const Il2CppImage *img, const char *ns,
+static const Il2CppClass *probe_class467(const Il2CppImage *img, const char *ns,
                            const char *name) {
-  if (!r_class_from_name) return;
+  if (!r_class_from_name) return 0;
   const Il2CppClass *c = (const Il2CppClass *)r_class_from_name(img, ns, name);
   if (!c) {
     debugPrintf("[pr467] %s.%s NOT FOUND\n", ns, name);
-    return;
+    return 0;
   }
   res("il2cpp_class_num_fields", (void **)&r_class_num_fields);
   res("il2cpp_class_instance_size", (void **)&r_class_instance_size);
@@ -85,6 +104,7 @@ static void probe_class467(const Il2CppImage *img, const char *ns,
     }
     debugPrintf("[pr467]   listed=%u\n", k);
   }
+  return c;
 }
 
 void nx_api467_probe(void) {
@@ -111,8 +131,11 @@ void nx_api467_probe(void) {
   debugPrintf("[pr467] assemblies=%u Rewired_Core image=%p\n",
               (unsigned)n, (const void *)rewired);
   if (!rewired) return;
-  probe_class467(rewired, "Rewired.Data", "ControllerDataFiles");
-  probe_class467(rewired, "Rewired.Data.Mapping", "HardwareJoystickMap");
+  g_rewired_img = rewired;
+  g_r473_cdf = probe_class467(rewired, "Rewired.Data", "ControllerDataFiles");
+  g_r473_hjm = probe_class467(rewired, "Rewired.Data.Mapping", "HardwareJoystickMap");
+  debugPrintf("[api473] field trace armed cdf=%p hjm=%p\n",
+              (const void *)g_r473_cdf, (const void *)g_r473_hjm);
 }
 
 /* Total lines this file may add to debug.log. The scene load asks for hundreds
@@ -189,6 +212,9 @@ static const char *img_name(const Il2CppImage *img) {
 static void *w_class_from_name(const Il2CppImage *img, const char *ns, const char *name) {
   const char *iname = img_name(img);
   void *c = r_class_from_name ? r_class_from_name(img, ns, name) : NULL;
+  if (g_rewired_img && img == g_rewired_img && g_r473_cfn_budget-- > 0)
+    debugPrintf("[api473] REWIRED class_from_name ns=\"%s\" name=\"%s\" -> %p\n",
+                ns ? ns : "", name ? name : "", c);
   if (g_armed) {
     /* #424: the scene-load phase. Every call is data: a miss with the right
      * assembly/namespace/name means il2cpp refused, a name Unity never sends
@@ -250,6 +276,65 @@ static const Il2CppImage *w_asm_image(const Il2CppAssembly *as) {
   return i;
 }
 
+/* ---- #473 field/layout API trace ------------------------------------- */
+
+static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
+  const void *f = r_get_fields ? r_get_fields(klass, iter) : NULL;
+  if (klass && (klass == g_r473_cdf || klass == g_r473_hjm)) {
+    if (g_r473_fields_budget-- > 0) {
+      const char *tag = klass == g_r473_cdf ? "CDF" : "HJM";
+      if (f) {
+        const char *fn = r_field_get_name ? r_field_get_name(f) : 0;
+        size_t off = r_field_get_offset ? r_field_get_offset(f) : 0;
+        int fl = r_field_flags ? r_field_flags(f) : -1;
+        debugPrintf("[api473] get_fields %s field=%p off=%zu flags=0x%x name=\"%s\"\n",
+                    tag, f, off, (unsigned)fl, fn ? fn : "?");
+      } else {
+        debugPrintf("[api473] get_fields %s END\n", tag);
+      }
+    }
+  } else if (g_r473_other_budget-- > 0) {
+    const char *cn = r_class_get_name ? r_class_get_name(klass) : 0;
+    debugPrintf("[api473] get_fields other class=%p name=\"%s\" -> %p\n",
+                (const void *)klass, cn ? cn : "?", (const void *)f);
+  }
+  return (void *)f;
+}
+
+static int w_field_get_flags(const void *field) {
+  int fl = r_field_flags ? r_field_flags(field) : 0;
+  if (field && g_r473_flags_budget-- > 0) {
+    const void *par = r_field_parent ? r_field_parent(field) : 0;
+    if (par && (par == g_r473_cdf || par == g_r473_hjm)) {
+      const char *fn = r_field_get_name ? r_field_get_name(field) : 0;
+      debugPrintf("[api473] field_flags %s field=%p flags=0x%x name=\"%s\"\n",
+                  par == g_r473_cdf ? "CDF" : "HJM", field, (unsigned)fl,
+                  fn ? fn : "?");
+    }
+  }
+  return fl;
+}
+
+static const void *w_field_get_type(const void *field) {
+  const void *t = 0;
+  {
+    static void *(*real)(const void *);
+    if (!real) res("il2cpp_field_get_type", (void **)&real);
+    if (real) t = real(field);
+  }
+  if (field && t && g_r473_type_budget-- > 0) {
+    const void *par = r_field_parent ? r_field_parent(field) : 0;
+    if (par && (par == g_r473_cdf || par == g_r473_hjm)) {
+      const char *fn = r_field_get_name ? r_field_get_name(field) : 0;
+      const char *tn = r_type_name ? r_type_name(t) : 0;
+      debugPrintf("[api473] field_type %s name=\"%s\" type=\"%s\"\n",
+                  par == g_r473_cdf ? "CDF" : "HJM", fn ? fn : "?",
+                  tn ? tn : "?");
+    }
+  }
+  return t;
+}
+
 /* ---- dlsym side ------------------------------------------------------- */
 
 #define TRACK_MAX 256
@@ -291,6 +376,21 @@ void *nx_api418_track(const char *symbol, void *real) {
   }
   if (!strcmp(symbol, "il2cpp_class_get_name")) {
     r_class_get_name = real;
+  }
+  if (!strcmp(symbol, "il2cpp_class_get_fields")) {
+    r_get_fields = real; return (void *)w_class_get_fields;
+  }
+  if (!strcmp(symbol, "il2cpp_field_get_flags")) {
+    r_field_flags = real; return (void *)w_field_get_flags;
+  }
+  if (!strcmp(symbol, "il2cpp_field_get_type")) {
+    return (void *)w_field_get_type;
+  }
+  if (!strcmp(symbol, "il2cpp_field_get_parent")) {
+    r_field_parent = real;
+  }
+  if (!strcmp(symbol, "il2cpp_type_get_name")) {
+    r_type_name = real;
   }
   return real;
 }
