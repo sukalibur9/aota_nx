@@ -6716,6 +6716,147 @@ static void nx_lay469_install(uintptr_t ub) {
   nx_lay469_cont = ub + 0xf875e4u;
   nx_rmw442_install_one(ub, 0xf875d4u, exp, (void *)nx_tramp_lay469, "lay469");
 }
+/* #470: #469 showed the pm vtable+48 (f8d7a0) returns a 31-zero string for
+ * fids 1/2/3 (valid names only for fid 0 and 4).  f8d7a0 copies the 40-byte
+ * string at [pm+520] + fid*40 (flag byte +31: >=0x40 long -> ptr[0], len[16];
+ * else short len = 31-flag, data inline).  Log that table entry per call and
+ * every add-name call f8d614 (name arg x1, flag w2) to see if the names were
+ * never registered or got zeroed later. */
+static void nx_str40(char *out, size_t cap, uint64_t e) {
+  out[0] = 0;
+  if (!e || !nx365_readable(e, 40)) return;
+  uint8_t fl = *(volatile uint8_t *)(uintptr_t)(e + 31);
+  uint64_t ptr, len;
+  if (fl >= 0x40u) {
+    ptr = *(volatile uint64_t *)(uintptr_t)e;
+    len = *(volatile uint64_t *)(uintptr_t)(e + 16);
+  } else {
+    ptr = e;
+    len = (uint64_t)(31u - fl);
+  }
+  nx_lay469_str(out, cap, ptr, len);
+}
+static void nx_hex40(char *out, uint64_t e) {
+  static const char hx[] = "0123456789abcdef";
+  if (!e || !nx365_readable(e, 40)) { out[0] = 0; return; }
+  for (int i = 0; i < 40; i++) {
+    uint8_t b = *(volatile uint8_t *)(uintptr_t)(e + (uint64_t)i);
+    out[i * 2] = hx[b >> 4];
+    out[i * 2 + 1] = hx[b & 15];
+  }
+  out[80] = 0;
+}
+__attribute__((used, noinline)) static void nx_lay470_pre(uint64_t pm, uint64_t fid) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 16u) return;
+  uint64_t tab = 0, c536 = 0, c544 = 0, slots = 0, n24 = 0;
+  if (pm && nx365_readable(pm + 24, 8)) {
+    slots = *(volatile uint64_t *)(uintptr_t)(pm + 8);
+    n24 = *(volatile uint64_t *)(uintptr_t)(pm + 24);
+  }
+  if (pm && nx365_readable(pm + 544, 8)) {
+    tab = *(volatile uint64_t *)(uintptr_t)(pm + 520);
+    c536 = *(volatile uint64_t *)(uintptr_t)(pm + 536);
+    c544 = *(volatile uint64_t *)(uintptr_t)(pm + 544);
+  }
+  uint64_t e = tab + fid * 40u;
+  char nm[80]; nm[0] = 0;
+  if (tab) nx_str40(nm, sizeof nm, e);
+  static char hx[81]; hx[0] = 0;
+  if (k <= 8u && tab) nx_hex40(hx, e);
+  debugPrintf("[lay470] #%u pm=%p fid=%llu tab=%p c536=%llu c544=%llu slots=%p n24=%llu e=%p str=\"%s\" h=%s\n",
+              k, (void *)(uintptr_t)pm, (unsigned long long)fid,
+              (void *)(uintptr_t)tab, (unsigned long long)c536,
+              (unsigned long long)c544, (void *)(uintptr_t)slots,
+              (unsigned long long)n24, (void *)(uintptr_t)(tab ? e : 0),
+              nm, hx);
+}
+__attribute__((naked)) static void nx_tramp_lay470(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "str x30, [sp, #64]\n"
+    "ldr x0, [sp, #0]\n"
+    "ldr x1, [sp, #8]\n"
+    "bl nx_lay470_pre\n"
+    "ldr x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "sub sp, sp, #0x50\n"
+    "str x30, [sp, #48]\n"
+    "stp x20, x19, [sp, #64]\n"
+    "mrs x20, tpidr_el0\n"
+    "adrp x16, nx_lay470_cont\n"
+    "ldr x16, [x16, :lo12:nx_lay470_cont]\n"
+    "br x16\n"
+  );
+}
+volatile uint64_t nx_lay470_cont;
+static void nx_lay470_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xd10143ffu, 0xf9001bfeu, 0xa9044ff4u, 0xd53bd054u };
+  nx_lay470_cont = ub + 0xf8d7b0u;
+  nx_rmw442_install_one(ub, 0xf8d7a0u, exp, (void *)nx_tramp_lay470, "lay470");
+}
+__attribute__((used, noinline)) static void nx_lay470_add(uint64_t pm, uint64_t strp, uint64_t w2) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 64u) return;
+  char nm[80]; nm[0] = 0;
+  nx_str40(nm, sizeof nm, strp);
+  uint64_t tab = 0, c536 = 0, c544 = 0, slots = 0, n24 = 0;
+  if (pm && nx365_readable(pm + 24, 8)) {
+    slots = *(volatile uint64_t *)(uintptr_t)(pm + 8);
+    n24 = *(volatile uint64_t *)(uintptr_t)(pm + 24);
+  }
+  if (pm && nx365_readable(pm + 544, 8)) {
+    tab = *(volatile uint64_t *)(uintptr_t)(pm + 520);
+    c536 = *(volatile uint64_t *)(uintptr_t)(pm + 536);
+    c544 = *(volatile uint64_t *)(uintptr_t)(pm + 544);
+  }
+  debugPrintf("[lay470a] #%u pm=%p strp=%p name=\"%s\" w2=%llu tab=%p c536=%llu c544=%llu slots=%p n24=%llu\n",
+              k, (void *)(uintptr_t)pm, (void *)(uintptr_t)strp, nm,
+              (unsigned long long)w2, (void *)(uintptr_t)tab,
+              (unsigned long long)c536, (unsigned long long)c544,
+              (void *)(uintptr_t)slots, (unsigned long long)n24);
+}
+__attribute__((naked)) static void nx_tramp_lay470_add(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "str x30, [sp, #64]\n"
+    "ldr x0, [sp, #0]\n"
+    "ldr x1, [sp, #8]\n"
+    "ldr x2, [sp, #16]\n"
+    "bl nx_lay470_add\n"
+    "ldr x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "sub sp, sp, #0x80\n"
+    "str x30, [sp, #80]\n"
+    "stp x22, x21, [sp, #96]\n"
+    "stp x20, x19, [sp, #112]\n"
+    "adrp x16, nx_lay470_add_cont\n"
+    "ldr x16, [x16, :lo12:nx_lay470_add_cont]\n"
+    "br x16\n"
+  );
+}
+volatile uint64_t nx_lay470_add_cont;
+static void nx_lay470_add_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xd10203ffu, 0xf9002bfeu, 0xa90657f6u, 0xa9074ff4u };
+  nx_lay470_add_cont = ub + 0xf8d624u;
+  nx_rmw442_install_one(ub, 0xf8d614u, exp, (void *)nx_tramp_lay470_add, "lay470a");
+}
 static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
   static const uint32_t exp_post[4] = { 0x360002c0u, 0xf9400ae9u, 0xb40003e9u, 0xf9400128u };
@@ -6888,6 +7029,8 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_lay467_install(ub);     /* #467: dump ObjectInfo at layout-mismatch warning */
   nx_lay469_install(ub);     /* #469: fid path key and resolved path in f873c0 */
+  nx_lay470_install(ub);     /* #470: archive name table entry per fid */
+  nx_lay470_add_install(ub); /* #470: every add-name call f8d614 */
   nx_rmw438_install(ub);     /* Build #438: wait for resource-manager ready before error-shader load */
   nx_rmw439_install(ub);     /* Build #439: name why the resource loader still fails with flag=1 */
   nx_rmw442_install(ub);     /* Build #442: resource map before dedupe: grow vs sort */
