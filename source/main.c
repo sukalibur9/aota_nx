@@ -6630,6 +6630,134 @@ static void nx_rd478_install(uintptr_t ub) {
   nx_rmw442_install_one(ub, 0xf91b38u, exp_b, (void *)nx_tramp_rd478_post, "rd478post");
 }
 
+/* Build #479: Dictionary.Clear on a corrupt Dictionary.
+ * Log 478: no layout warnings and all 10 logged object reads returned the
+ * full size. Then the scene started script work and crashed on Unity Main
+ * Thread at libil2cpp+0x4355610 (`ldr w2,[x0,#24]`, x0=0x100000000, far=18)
+ * inside libil2cpp+0x43555f0 = shared-generic Dictionary<TKey,TValue>.Clear:
+ * `if (count>=1) { Array.Clear(buckets,0,buckets.len);
+ * Array.Clear(entries,0,count); count=0; freeList=-1; freeCount=0; }
+ * version++`.  Here this=0x57624aee40 (heap), _buckets (this+16) was
+ * 0x100000000. Caller is generated method libil2cpp+0x3d6afe0 reached from
+ * libunity 0x10d4d78 (managed invoke) 0x2c3bc04. Pre 0x43555f0 logs `this`,
+ * class name and the six Dictionary fields for the first 8 calls and every
+ * suspicious one; if the buckets/entries cannot be cleared safely it
+ * resets the dictionary to a valid empty state (buckets=entries=0, count=0,
+ * freeList=-1, freeCount=0, version++) and skips the stock Clear so we can
+ * see the next failure instead of dying at 0x4355610. */
+volatile uint64_t nx_dc479_cont;   /* -> ib+0x4355600 */
+__attribute__((used)) static unsigned nx_dc479_n;
+__attribute__((used)) static unsigned nx_dc479_bad;
+static void nx_dc479_cstr(char *out, size_t cap, uint64_t p) {
+  if (!out || cap == 0) return;
+  out[0] = 0;
+  if (!p) return;
+  size_t i = 0;
+  for (; i + 1 < cap; i++) {
+    if (!nx365_readable(p + i, 1)) break;
+    char c = *(volatile char *)(uintptr_t)(p + i);
+    if (!c) break;
+    out[i] = c;
+  }
+  out[i] = 0;
+}
+__attribute__((used, noinline)) static int nx_dc479_check(uint64_t obj) {
+  unsigned n = ++nx_dc479_n;
+  if (!obj || !nx365_readable(obj, 48)) {
+    unsigned b = ++nx_dc479_bad;
+    if (b <= 16u)
+      debugPrintf("[dc479] BAD#%u n=%u this=%p unreadable -> skip\n",
+                  b, n, (void *)(uintptr_t)obj);
+    return 1;
+  }
+  uint64_t klass = *(volatile uint64_t *)(uintptr_t)obj;
+  uint64_t buckets = *(volatile uint64_t *)(uintptr_t)(obj + 16);
+  uint64_t entries = *(volatile uint64_t *)(uintptr_t)(obj + 24);
+  uint32_t count = *(volatile uint32_t *)(uintptr_t)(obj + 32);
+  int32_t freelist = *(volatile int32_t *)(uintptr_t)(obj + 36);
+  uint32_t freecount = *(volatile uint32_t *)(uintptr_t)(obj + 40);
+  uint32_t ver = *(volatile uint32_t *)(uintptr_t)(obj + 44);
+  int bad = 0;
+  uint32_t blen = 0, elen = 0;
+  if (count != 0) {
+    if (!buckets || !nx365_readable(buckets, 32)) bad = 1;
+    else blen = *(volatile uint32_t *)(uintptr_t)(buckets + 24);
+    if (!bad && (!entries || !nx365_readable(entries, 32))) bad = 2;
+    else if (!bad) elen = *(volatile uint32_t *)(uintptr_t)(entries + 24);
+    if (!bad && blen > 0x04000000u) bad = 3;
+    if (!bad && count > 0x04000000u) bad = 4;
+    if (!bad && count > elen) bad = 5;
+    if (!bad) {
+      /* buckets/entries readable at the header, but the arrays stock will
+       * clear are large: check the first and last element pages. */
+      if (!nx365_readable(buckets + 32, (size_t)blen * 4u)) bad = 6;
+      else if (!nx365_readable(entries + 32, (size_t)elen * 4u)) bad = 7;
+    }
+  }
+  char cls[96]; cls[0] = 0;
+  if (klass && nx365_readable(klass, 32)) {
+    char nm[48], ns[48];
+    nx_dc479_cstr(nm, sizeof nm, *(volatile uint64_t *)(uintptr_t)(klass + 16));
+    nx_dc479_cstr(ns, sizeof ns, *(volatile uint64_t *)(uintptr_t)(klass + 24));
+    if (ns[0]) snprintf(cls, sizeof cls, "%s.%s", ns, nm);
+    else snprintf(cls, sizeof cls, "%s", nm);
+  }
+  if (bad) {
+    unsigned b = ++nx_dc479_bad;
+    if (b <= 16u) {
+      debugPrintf("[dc479] BAD#%u n=%u why=%d this=%p klass=%p cls=\"%s\"\n",
+                  b, n, bad, (void *)(uintptr_t)obj, (void *)(uintptr_t)klass, cls);
+      debugPrintf("[dc479] BAD#%u fields buckets=%p blen=%u entries=%p elen=%u count=%u free=%d freecnt=%u ver=%u\n",
+                  b, (void *)(uintptr_t)buckets, blen, (void *)(uintptr_t)entries,
+                  elen, count, freelist, freecount, ver);
+    }
+    *(volatile uint64_t *)(uintptr_t)(obj + 16) = 0;
+    *(volatile uint64_t *)(uintptr_t)(obj + 24) = 0;
+    *(volatile uint32_t *)(uintptr_t)(obj + 32) = 0;
+    *(volatile int32_t *)(uintptr_t)(obj + 36) = -1;
+    *(volatile uint32_t *)(uintptr_t)(obj + 40) = 0;
+    *(volatile uint32_t *)(uintptr_t)(obj + 44) = ver + 1u;
+    return 1;
+  }
+  if (n <= 8u)
+    debugPrintf("[dc479] #%u this=%p cls=\"%s\" buckets=%p entries=%p count=%u free=%d freecnt=%u ver=%u\n",
+                n, (void *)(uintptr_t)obj, cls, (void *)(uintptr_t)buckets,
+                (void *)(uintptr_t)entries, count, freelist, freecount, ver);
+  return 0;
+}
+__attribute__((naked)) static void nx_tramp_dc479(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "bl nx_dc479_check\n"
+    "mov w9, w0\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "cbnz w9, .Ldc479_skip\n"
+    "str x30, [sp, #-32]!\n"
+    "stp x20, x19, [sp, #16]\n"
+    "ldr w20, [x0, #32]\n"
+    "mov x19, x0\n"
+    "adrp x16, nx_dc479_cont\n"
+    "ldr x16, [x16, :lo12:nx_dc479_cont]\n"
+    "br x16\n"
+    ".Ldc479_skip:\n"
+    "ret\n"
+  );
+}
+static void nx_dc479_install(uintptr_t ib) {
+  static const uint32_t exp[4] = { 0xf81e0ffeu, 0xa9014ff4u, 0xb9402014u, 0xaa0003f3u };
+  nx_dc479_cont = ib + 0x4355600u;
+  nx_rmw442_install_one(ib, 0x43555f0u, exp, (void *)nx_tramp_dc479, "dc479");
+}
+
 /* ---------------------------------------------------------------------------
  * Build #455: NULL pointer read in 0xe60258 (loaded resource object).
  *
@@ -7588,6 +7716,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_str453_install(ub);     /* #453: garbage string length from a desynced stream */
   nx_st477_install(ub);      /* #477: garbage array count from a desynced stream */
   nx_rd478_install(ub);      /* #478: log short object-data reads that desync the stream */
+  nx_dc479_install((uintptr_t)il2cpp_mod.load_virtbase); /* #479: Dictionary.Clear on a corrupt dict */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_lay467_install(ub);     /* #467: dump ObjectInfo at layout-mismatch warning */
