@@ -5495,6 +5495,46 @@ static void nx_errs322_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #476: #475 got past the archive-name vector (restore #1 fired on
+ * 0x594be4, all 6 names present, 0 layout/missing-script errors) and reached
+ * the renderer's shader pass-list builder (0xdee4d0..0xdee528):
+ *   [xd] faulting tid=1637 (Unity Main Thread) pc=nx_tramp_pass341+0x14
+ *   far=0 esr=92000005 lr=libunity+0xdee528
+ *   x0=0x7e80054e10 x8=0 x9=0, R20 shows "<Unnamed Pass 0>"
+ * The #341 guard checked [obj+64] != 0, but here the pass-list struct is
+ * non-NULL and its entry table [passlist+72] is NULL. Sibling getter at
+ * 0xe90530 already returns 0 when [passlist+120]==0 (0xe9054c), so returning
+ * 0 from this path is the stock "no pass" answer.
+ * ------------------------------------------------------------------------- */
+__attribute__((used, noinline)) static uint64_t nx_pass341_get(uint64_t obj) {
+  static unsigned logged;
+  if (!obj || !nx365_readable(obj, 88)) {
+    if (logged++ < 6) debugPrintf("[pass341] bad obj %p -> 0\n", (void *)(uintptr_t)obj);
+    return 0;
+  }
+  uint64_t pl = *(volatile uint64_t *)(uintptr_t)(obj + 64);
+  if (!pl) return 0;
+  if (!nx365_readable(pl, 128)) {
+    if (logged++ < 6) debugPrintf("[pass341] unreadable passlist obj=%p pl=%p -> 0\n",
+        (void *)(uintptr_t)obj, (void *)(uintptr_t)pl);
+    return 0;
+  }
+  int32_t idx = *(volatile int32_t *)(uintptr_t)(obj + 80);
+  uint64_t tab = *(volatile uint64_t *)(uintptr_t)(pl + 72);
+  if (!tab) {
+    if (logged++ < 6) debugPrintf("[pass341] NULL entry table obj=%p pl=%p idx=%d -> 0\n",
+        (void *)(uintptr_t)obj, (void *)(uintptr_t)pl, (int)idx);
+    return 0;
+  }
+  if (idx < 0 || !nx365_readable(tab + (uint64_t)idx * 8, 8)) {
+    if (logged++ < 6) debugPrintf("[pass341] bad entry tab=%p idx=%d -> 0\n",
+        (void *)(uintptr_t)tab, (int)idx);
+    return 0;
+  }
+  return *(volatile uint64_t *)(uintptr_t)(tab + (uint64_t)idx * 8);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #341: the #340 crash is the same missing-shader story one step further.
  *
  * Test #340 (log b340) is the first run that gets past the #339 OOM: newlib
@@ -5540,15 +5580,11 @@ static void nx_errs322_install(uintptr_t ub) {
 
 __attribute__((naked)) static void nx_tramp_pass341(void) {
   __asm__ volatile(
-    "ldr x8, [x0, #64]\n"
-    "cbz x8, .Lpass341_null\n"
-    "ldrsw x9, [x0, #80]\n"
-    "ldr x8, [x8, #72]\n"
-    "add x8, x8, x9, lsl #3\n"
-    "ldr x0, [x8]\n"
-    "ret\n"
-    ".Lpass341_null:\n"
-    "mov x0, xzr\n"
+    "sub sp, sp, #16\n"
+    "str x30, [sp]\n"
+    "bl nx_pass341_get\n"
+    "ldr x30, [sp]\n"
+    "add sp, sp, #16\n"
     "ret\n"
   );
 }
