@@ -6037,13 +6037,25 @@ static void nx_r474_lock(void) {
 }
 static void nx_r474_unlock(void) { __atomic_store_n(&nx_r474_lk, 0, __ATOMIC_RELEASE); }
 __attribute__((used, noinline)) static void nx_r474_pre(uint64_t vec, uint64_t elem) {
-  static unsigned logged, skipped;
-  if (!vec || !nx365_readable(vec, 32)) return;
+  static unsigned logged, skipped, skipped2;
+  if (!vec || !nx365_readable(vec, 32)) {
+    if (skipped2++ < 4) debugPrintf("[r474] pre skip unreadable vec=%p elem=%u\n", (void *)(uintptr_t)vec, (unsigned)elem);
+    return;
+  }
   uint64_t base = *(volatile uint64_t *)(uintptr_t)vec;
   uint64_t cnt  = *(volatile uint64_t *)(uintptr_t)(vec + 16);
-  if (!base || cnt == 0 || elem == 0 || cnt > NX_R474_BYTES / elem) return;
+  if (!base || cnt == 0 || elem == 0 || cnt > NX_R474_BYTES / elem) {
+    if (skipped2++ < 4) debugPrintf("[r474] pre skip vec=%p elem=%u base=%p cnt=%llu capfield=%llu\n",
+        (void *)(uintptr_t)vec, (unsigned)elem, (void *)(uintptr_t)base,
+        (unsigned long long)cnt, (unsigned long long)*(volatile uint64_t *)(uintptr_t)(vec + 24));
+    return;
+  }
   uint64_t bytes = cnt * elem;
-  if (!nx365_readable(base, (size_t)bytes)) return;
+  if (!nx365_readable(base, (size_t)bytes)) {
+    if (skipped2++ < 4) debugPrintf("[r474] pre skip unreadable base vec=%p elem=%u base=%p cnt=%llu\n",
+        (void *)(uintptr_t)vec, (unsigned)elem, (void *)(uintptr_t)base, (unsigned long long)cnt);
+    return;
+  }
   nx_r474_lock();
   int slot = -1;
   for (int i = 0; i < NX_R474_SLOTS; i++) if (!nx_r474_used[i]) { slot = i; break; }
@@ -6142,13 +6154,10 @@ __attribute__((naked)) static void nx_tramp_r474_post40(void) {
     "bl nx_r474_post\n"
     "ldp x2, x3, [sp, #16]\n"
     "ldp x0, x1, [sp], #32\n"
-    "lsl x8, x20, #1\n"
-    "str x8, [x19, #24]\n"
-    "str x21, [x19]\n"
-    "ldp x20, x19, [sp, #16]\n"
-    "adrp x16, nx_r474_cont40_post\n"
-    "ldr x16, [x16, :lo12:nx_r474_cont40_post]\n"
-    "br x16\n"
+    "str x21, [x19]\n"                  /* displaced 0x594c88 */
+    "ldp x20, x19, [sp, #16]\n"        /* displaced 0x594c8c */
+    "ldp x30, x21, [sp], #32\n"        /* displaced 0x594c90 */
+    "ret\n"                             /* displaced 0x594c94 */
   );
 }
 __attribute__((naked)) static void nx_tramp_r474_pre8(void) {
@@ -6187,28 +6196,27 @@ __attribute__((naked)) static void nx_tramp_r474_post8(void) {
     "bl nx_r474_post\n"
     "ldp x2, x3, [sp, #16]\n"
     "ldp x0, x1, [sp], #32\n"
-    "lsl x8, x20, #1\n"
-    "str x8, [x19, #24]\n"
-    "str x21, [x19]\n"
-    "ldp x20, x19, [sp, #16]\n"
-    "adrp x16, nx_r474_cont8_post\n"
-    "ldr x16, [x16, :lo12:nx_r474_cont8_post]\n"
-    "br x16\n"
+    "str x21, [x19]\n"                  /* displaced 0x593e7c */
+    "ldp x20, x19, [sp, #16]\n"        /* displaced 0x593e80 */
+    "ldp x30, x21, [sp], #32\n"        /* displaced 0x593e84 */
+    "ret\n"                             /* displaced 0x593e88 */
   );
 }
-volatile uint64_t nx_r474_cont40_pre, nx_r474_cont40_post;
-volatile uint64_t nx_r474_cont8_pre, nx_r474_cont8_post;
+volatile uint64_t nx_r474_cont40_pre, nx_r474_cont8_pre;
 static void nx_r474_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xa9be57feu, 0xa9014ff4u, 0x39406008u, 0xaa0003f3u };
-  static const uint32_t exp_post[4] = { 0xd37ffa88u, 0xf9000e68u, 0xf9000275u, 0xa9414ff4u };
+  static const uint32_t exp_post[4] = { 0xf9000275u, 0xa9414ff4u, 0xa8c257feu, 0xd65f03c0u };
   nx_r474_cont40_pre  = ub + 0x594bf4u;
-  nx_r474_cont40_post = ub + 0x594c90u;
   nx_r474_cont8_pre   = ub + 0x593df4u;
-  nx_r474_cont8_post  = ub + 0x593e84u;
+  /* #475: the post hook must sit on the join of both grow paths. The realloc
+   * path jumps straight to 0x594c88 / 0x593e7c (b), skipping 0x594c80 /
+   * 0x593e74; #474 patched 0x594c80/0x593e74 and put the veneer literal on
+   * 0x594c88/0x593e7c, so the realloc path executed data (crash #474).
+   * Displace the 4-word epilogue ending in ret instead. */
   nx_rmw442_install_one(ub, 0x594be4u, exp_pre, (void *)nx_tramp_r474_pre40, "r474-pre40");
-  nx_rmw442_install_one(ub, 0x594c80u, exp_post, (void *)nx_tramp_r474_post40, "r474-post40");
+  nx_rmw442_install_one(ub, 0x594c88u, exp_post, (void *)nx_tramp_r474_post40, "r474-post40");
   nx_rmw442_install_one(ub, 0x593de4u, exp_pre, (void *)nx_tramp_r474_pre8, "r474-pre8");
-  nx_rmw442_install_one(ub, 0x593e74u, exp_post, (void *)nx_tramp_r474_post8, "r474-post8");
+  nx_rmw442_install_one(ub, 0x593e7cu, exp_post, (void *)nx_tramp_r474_post8, "r474-post8");
 }
 
 /* ---------------------------------------------------------------------------
