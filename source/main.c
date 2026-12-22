@@ -6354,6 +6354,111 @@ NX_STR453_TRAMP(nx_tramp_str453_805, nx_str453_cont_805, 2)
 NX_STR453_TRAMP(nx_tramp_str453_89a, nx_str453_cont_89a, 3)
 NX_STR453_TRAMP(nx_tramp_str453_a5d, nx_str453_cont_a5d, 4)
 
+/* Build #477: garbage array count from a desynced stream.
+ * runs/b476log: crash at libil2cpp+0x2c3e15c (str x20,[x21,#24], x21=0)
+ * inside il2cpp_array_new_specific (0x2c3e068) with length x20=0x79616c50
+ * ("Play" ASCII), called from libunity 0x10d5b58 <- 0x73c4f8 <- 0xf3fc8c.
+ * 0xf3fc8c reads a 4-byte count at the stream cursor [x0+56] and calls
+ * 0x73c4f8(dest,count) to allocate the array. 0x79616c50 is the first 4
+ * bytes of a text string in the stream, so the read is desynced. Hook
+ * 0xf3fcd8 (mov x0,x20; bl 0x73c4f8; ldr x8,[x20]; stp xzr,xzr,[sp,#160]):
+ * log the stream/cursor/bytes for implausible counts, clamp them to 0, and
+ * log the first calls plus dump the stream struct to identify the object. */
+volatile uint64_t nx_st477_fn;    /* -> libunity+0x73c4f8 */
+volatile uint64_t nx_st477_cont;  /* -> libunity+0xf3fce8 */
+__attribute__((used)) static uint64_t nx_st477_hits;
+__attribute__((used)) static uint64_t nx_st477_calls;
+__attribute__((used, noinline)) static uint32_t nx_st477_hook(uint64_t stream,
+                                                             uint64_t dest,
+                                                             uint32_t count) {
+  uint64_t cur = 0, lim = 0;
+  uint64_t n = ++nx_st477_calls;
+  if (stream && nx365_readable(stream + 56, 8))
+    cur = *(volatile uint64_t *)(uintptr_t)(stream + 56);
+  if (stream && nx365_readable(stream + 72, 8))
+    lim = *(volatile uint64_t *)(uintptr_t)(stream + 72);
+  int bad = (count > 0x10000000u);
+  if (!bad) {
+    if (n <= 16u)
+      debugPrintf("[st477] c#%llu count=%u stream=%p dest=%p cur=%p lim=%p\n",
+                  (unsigned long long)n, count, (void *)(uintptr_t)stream,
+                  (void *)(uintptr_t)dest, (void *)(uintptr_t)cur,
+                  (void *)(uintptr_t)lim);
+    return count;
+  }
+  uint64_t h = ++nx_st477_hits;
+  if (h > 8u) return 0;
+  debugPrintf("[st477] BAD#%llu c#%llu count=0x%x dest=%p stream=%p cur=%p lim=%p\n",
+              (unsigned long long)h, (unsigned long long)n, count,
+              (void *)(uintptr_t)dest, (void *)(uintptr_t)stream,
+              (void *)(uintptr_t)cur, (void *)(uintptr_t)lim);
+  if (stream && nx365_readable(stream, 128)) {
+    volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)stream;
+    debugPrintf("[st477] S+00 %llx %llx %llx %llx\n",
+                (unsigned long long)q[0], (unsigned long long)q[1],
+                (unsigned long long)q[2], (unsigned long long)q[3]);
+    debugPrintf("[st477] S+20 %llx %llx %llx %llx\n",
+                (unsigned long long)q[4], (unsigned long long)q[5],
+                (unsigned long long)q[6], (unsigned long long)q[7]);
+    debugPrintf("[st477] S+40 %llx %llx %llx %llx\n",
+                (unsigned long long)q[8], (unsigned long long)q[9],
+                (unsigned long long)q[10], (unsigned long long)q[11]);
+    debugPrintf("[st477] S+60 %llx %llx %llx %llx\n",
+                (unsigned long long)q[12], (unsigned long long)q[13],
+                (unsigned long long)q[14], (unsigned long long)q[15]);
+  }
+  if (cur >= 4 && nx365_readable(cur - 4, 64)) {
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(cur - 4);
+    debugPrintf("[st477] B %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+    debugPrintf("[st477] B %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+  }
+  if (dest && nx365_readable(dest, 32)) {
+    volatile uint64_t *d = (volatile uint64_t *)(uintptr_t)dest;
+    debugPrintf("[st477] D %llx %llx %llx %llx\n",
+                (unsigned long long)d[0], (unsigned long long)d[1],
+                (unsigned long long)d[2], (unsigned long long)d[3]);
+  }
+  return 0;
+}
+__attribute__((naked)) static void nx_tramp_st477(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "mov w2, w1\n"
+    "mov x0, x19\n"
+    "mov x1, x20\n"
+    "bl nx_st477_hook\n"
+    "mov w9, w0\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "mov w1, w9\n"
+    "mov x0, x20\n"
+    "adrp x16, nx_st477_fn\n"
+    "ldr x16, [x16, :lo12:nx_st477_fn]\n"
+    "blr x16\n"
+    "ldr x8, [x20]\n"
+    "stp xzr, xzr, [sp, #160]\n"
+    "adrp x16, nx_st477_cont\n"
+    "ldr x16, [x16, :lo12:nx_st477_cont]\n"
+    "br x16\n"
+  );
+}
+static void nx_st477_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xaa1403e0u, 0x97dff207u, 0xf9400288u, 0xa90a7fffu };
+  nx_st477_fn = ub + 0x73c4f8u;
+  nx_st477_cont = ub + 0xf3fce8u;
+  nx_rmw442_install_one(ub, 0xf3fcd8u, exp, (void *)nx_tramp_st477, "st477");
+}
+
 /* ---------------------------------------------------------------------------
  * Build #455: NULL pointer read in 0xe60258 (loaded resource object).
  *
@@ -7310,6 +7415,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_fq451_install(ub);      /* #451: restore file-queue vector entries lost on a moved grow */
   nx_r474_install(ub);       /* #474: restore archive-name / slots vectors lost on a moved grow */
   nx_str453_install(ub);     /* #453: garbage string length from a desynced stream */
+  nx_st477_install(ub);      /* #477: garbage array count from a desynced stream */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_lay467_install(ub);     /* #467: dump ObjectInfo at layout-mismatch warning */
