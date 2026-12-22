@@ -6377,7 +6377,7 @@ __attribute__((used, noinline)) static uint32_t nx_st477_hook(uint64_t stream,
     cur = *(volatile uint64_t *)(uintptr_t)(stream + 56);
   if (stream && nx365_readable(stream + 72, 8))
     lim = *(volatile uint64_t *)(uintptr_t)(stream + 72);
-  int bad = (count > 0x10000000u);
+  int bad = (count > 0x00200000u);
   if (!bad) {
     if (n <= 16u)
       debugPrintf("[st477] c#%llu count=%u stream=%p dest=%p cur=%p lim=%p\n",
@@ -6457,6 +6457,177 @@ static void nx_st477_install(uintptr_t ub) {
   nx_st477_fn = ub + 0x73c4f8u;
   nx_st477_cont = ub + 0xf3fce8u;
   nx_rmw442_install_one(ub, 0xf3fcd8u, exp, (void *)nx_tramp_st477, "st477");
+}
+
+/* Build #478: object data read comes back short, so the stream desyncs.
+ * #477 log: libunity 0xf91b0c builds a FileReadStream at sp+0x38 for the
+ * object (0xe4a6ec(reader, fileobj, off, size)), calls the virtual read at
+ * 0xf91b2c, then compares real bytes (0xe4a898(reader)-off) with the
+ * ObjectInfo size at 0xf91b44; on mismatch 0xf91b64 logs "Read X bytes but
+ * expected Y" (X = bytes actually read).  First hit: ControllerDataFiles
+ * off=0x1730630 size=2364 got=56, then every HardwareJoystickMap object
+ * gets a short read, the stream desyncs ("gamepad/y", -1.0f, "eel" array
+ * counts) and sharedassets0.assets is declared corrupted.  Log the reader
+ * state before/after the read to see the block size / available bytes. */
+volatile uint64_t nx_rd478_cont_a;
+volatile uint64_t nx_rd478_cont_b;
+__attribute__((used)) static unsigned nx_rd478_pre_n;
+__attribute__((used)) static unsigned nx_rd478_post_n;
+__attribute__((used)) static unsigned nx_rd478_bad_n;
+__attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t obj,
+    uint64_t fileobj, uint64_t off, uint64_t osp, uint64_t ctx) {
+  unsigned n = ++nx_rd478_pre_n;
+  if (n > 48u) return;
+  uint64_t size = 0;
+  uint32_t tidx = 0;
+  if (obj && nx365_readable(obj + 8, 16)) {
+    size = *(volatile uint32_t *)(uintptr_t)(obj + 16);
+    tidx = *(volatile uint32_t *)(uintptr_t)(obj + 20);
+  }
+  uint64_t ro = osp + 0x38;
+  uint64_t r[12] = {0};
+  if (nx365_readable(ro, 96)) {
+    for (int i = 0; i < 12; i++)
+      r[i] = *(volatile uint64_t *)(uintptr_t)(ro + 8 * i);
+  }
+  debugPrintf("[rd478] pre#%u file=%p obj=%p off=0x%llx size=%llu tidx=%u fileobj=%p ctx=%p\n",
+              n, (void *)(uintptr_t)file, (void *)(uintptr_t)obj,
+              (unsigned long long)off, (unsigned long long)size, tidx,
+              (void *)(uintptr_t)fileobj, (void *)(uintptr_t)ctx);
+  debugPrintf("[rd478] R0 %llx %llx %llx %llx %llx %llx\n",
+              (unsigned long long)r[0], (unsigned long long)r[1],
+              (unsigned long long)r[2], (unsigned long long)r[3],
+              (unsigned long long)r[4], (unsigned long long)r[5]);
+  debugPrintf("[rd478] R1 %llx %llx %llx %llx %llx %llx\n",
+              (unsigned long long)r[6], (unsigned long long)r[7],
+              (unsigned long long)r[8], (unsigned long long)r[9],
+              (unsigned long long)r[10], (unsigned long long)r[11]);
+  if (n <= 4u) {
+    if (fileobj && nx365_readable(fileobj, 64)) {
+      volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)fileobj;
+      debugPrintf("[rd478] FO %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                  (unsigned long long)q[0], (unsigned long long)q[1],
+                  (unsigned long long)q[2], (unsigned long long)q[3],
+                  (unsigned long long)q[4], (unsigned long long)q[5],
+                  (unsigned long long)q[6], (unsigned long long)q[7]);
+    }
+    if (ctx && nx365_readable(ctx, 64)) {
+      volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)ctx;
+      debugPrintf("[rd478] CTX %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                  (unsigned long long)q[0], (unsigned long long)q[1],
+                  (unsigned long long)q[2], (unsigned long long)q[3],
+                  (unsigned long long)q[4], (unsigned long long)q[5],
+                  (unsigned long long)q[6], (unsigned long long)q[7]);
+    }
+    if (file && nx365_readable(file, 96)) {
+      volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)file;
+      debugPrintf("[rd478] FILE %llx %llx %llx %llx %llx %llx\n",
+                  (unsigned long long)q[0], (unsigned long long)q[1],
+                  (unsigned long long)q[2], (unsigned long long)q[3],
+                  (unsigned long long)q[4], (unsigned long long)q[5]);
+    }
+  }
+}
+__attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t start,
+    uint64_t obj, uint64_t osp) {
+  unsigned n = ++nx_rd478_post_n;
+  uint64_t got = pos - start;
+  uint64_t size = 0, off = 0;
+  uint32_t tidx = 0;
+  if (obj && nx365_readable(obj + 8, 16)) {
+    off = *(volatile uint64_t *)(uintptr_t)(obj + 8);
+    size = *(volatile uint32_t *)(uintptr_t)(obj + 16);
+    tidx = *(volatile uint32_t *)(uintptr_t)(obj + 20);
+  }
+  int bad = (got != size);
+  if (bad) {
+    if (++nx_rd478_bad_n > 16u) return;
+  } else if (n > 24u) {
+    return;
+  }
+  debugPrintf("[rd478] %s#%u off=0x%llx size=%llu got=%llu pos=0x%llx tidx=%u\n",
+              bad ? "SHORT" : "ok", n, (unsigned long long)off,
+              (unsigned long long)size, (unsigned long long)got,
+              (unsigned long long)pos, tidx);
+  if (bad || n <= 4u) {
+    uint64_t ro = osp + 0x38;
+    uint64_t r[12] = {0};
+    if (nx365_readable(ro, 96)) {
+      for (int i = 0; i < 12; i++)
+        r[i] = *(volatile uint64_t *)(uintptr_t)(ro + 8 * i);
+    }
+    debugPrintf("[rd478] Q0 %llx %llx %llx %llx %llx %llx\n",
+                (unsigned long long)r[0], (unsigned long long)r[1],
+                (unsigned long long)r[2], (unsigned long long)r[3],
+                (unsigned long long)r[4], (unsigned long long)r[5]);
+    debugPrintf("[rd478] Q1 %llx %llx %llx %llx %llx %llx\n",
+                (unsigned long long)r[6], (unsigned long long)r[7],
+                (unsigned long long)r[8], (unsigned long long)r[9],
+                (unsigned long long)r[10], (unsigned long long)r[11]);
+  }
+}
+__attribute__((naked)) static void nx_tramp_rd478_pre(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "mov x0, x21\n"
+    "mov x1, x22\n"
+    "mov x2, x23\n"
+    "mov x3, x25\n"
+    "add x4, sp, #80\n"
+    "mov x5, x19\n"
+    "bl nx_rd478_pre\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "ldr x8, [x19]\n"
+    "add x1, sp, #0x50\n"
+    "mov x0, x19\n"
+    "ldr x8, [x8, #136]\n"
+    "adrp x16, nx_rd478_cont_a\n"
+    "ldr x16, [x16, :lo12:nx_rd478_cont_a]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_rd478_post(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "mov x1, x25\n"
+    "mov x2, x22\n"
+    "add x3, sp, #80\n"
+    "bl nx_rd478_post\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "ldr w1, [x22, #16]\n"
+    "sub x2, x0, x25\n"
+    "ldr x26, [sp, #16]\n"
+    "cmp x2, x1\n"
+    "adrp x16, nx_rd478_cont_b\n"
+    "ldr x16, [x16, :lo12:nx_rd478_cont_b]\n"
+    "br x16\n"
+  );
+}
+static void nx_rd478_install(uintptr_t ub) {
+  static const uint32_t exp_a[4] = { 0xf9400268u, 0x910143e1u, 0xaa1303e0u, 0xf9404508u };
+  static const uint32_t exp_b[4] = { 0xb94012c1u, 0xcb190002u, 0xf9400bfau, 0xeb01005fu };
+  nx_rd478_cont_a = ub + 0xf91b2cu;
+  nx_rd478_cont_b = ub + 0xf91b48u;
+  nx_rmw442_install_one(ub, 0xf91b1cu, exp_a, (void *)nx_tramp_rd478_pre, "rd478pre");
+  nx_rmw442_install_one(ub, 0xf91b38u, exp_b, (void *)nx_tramp_rd478_post, "rd478post");
 }
 
 /* ---------------------------------------------------------------------------
@@ -7416,6 +7587,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_r474_install(ub);       /* #474: restore archive-name / slots vectors lost on a moved grow */
   nx_str453_install(ub);     /* #453: garbage string length from a desynced stream */
   nx_st477_install(ub);      /* #477: garbage array count from a desynced stream */
+  nx_rd478_install(ub);      /* #478: log short object-data reads that desync the stream */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_lay467_install(ub);     /* #467: dump ObjectInfo at layout-mismatch warning */
