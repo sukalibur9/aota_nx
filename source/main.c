@@ -6006,6 +6006,212 @@ static void nx_fq451_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #474: same lost-copy-on-move family, now proven on the archive-name
+ * vector. #473 log: the 40-byte String vector at pm+520 (grow 0x594be4) moved
+ * 0x5918d82650 -> 0x5918d828c0 on its capfield 8 -> 16 grow via the Unity
+ * realloc 0x122c048; after that the 3 long-name entries (fid 1/2/3 = 
+ * "globalgamemanagers.assets", "Library/unity default resources",
+ * "Resources/unity_builtin_extra") were all zero at lookup ([lay470] #2..#7
+ * str=""), so every path fell back to the Data dir (fe463 w19=6), giving 358
+ * "serialization layout" + 732 "referenced script (Unknown)" + 366 handlers
+ * that never reach il2cpp ([api473] saw only UnityEngine classes). #471 (good
+ * run) grew the same vector with the same move but kept the data, so it is
+ * the same intermittent realloc-move loss #451 fixed for 0xcef2d8: snapshot
+ * count*elem bytes before the grow and restore them over the new buffer when
+ * it moved. Two instances are hooked (same 4-instruction grow template):
+ *   0x594be4/0x594c80  40-byte String vector (archive names, tab pm+520)
+ *   0x593de4/0x593e74   8-byte vector (map slots / pointer arrays)
+ * ------------------------------------------------------------------------- */
+#define NX_R474_SLOTS 4
+#define NX_R474_BYTES 8192u
+static uint64_t nx_r474_used[NX_R474_SLOTS];
+static uint64_t nx_r474_vec[NX_R474_SLOTS];
+static uint64_t nx_r474_old[NX_R474_SLOTS];
+static uint64_t nx_r474_bytes[NX_R474_SLOTS];
+static uint32_t nx_r474_elem[NX_R474_SLOTS];
+static uint8_t nx_r474_snap[NX_R474_SLOTS][NX_R474_BYTES];
+static volatile int nx_r474_lk;
+static void nx_r474_lock(void) {
+  while (__atomic_exchange_n(&nx_r474_lk, 1, __ATOMIC_ACQUIRE))
+    while (__atomic_load_n(&nx_r474_lk, __ATOMIC_RELAXED)) { }
+}
+static void nx_r474_unlock(void) { __atomic_store_n(&nx_r474_lk, 0, __ATOMIC_RELEASE); }
+__attribute__((used, noinline)) static void nx_r474_pre(uint64_t vec, uint64_t elem) {
+  static unsigned logged, skipped;
+  if (!vec || !nx365_readable(vec, 32)) return;
+  uint64_t base = *(volatile uint64_t *)(uintptr_t)vec;
+  uint64_t cnt  = *(volatile uint64_t *)(uintptr_t)(vec + 16);
+  if (!base || cnt == 0 || elem == 0 || cnt > NX_R474_BYTES / elem) return;
+  uint64_t bytes = cnt * elem;
+  if (!nx365_readable(base, (size_t)bytes)) return;
+  nx_r474_lock();
+  int slot = -1;
+  for (int i = 0; i < NX_R474_SLOTS; i++) if (!nx_r474_used[i]) { slot = i; break; }
+  if (slot < 0) { nx_r474_unlock(); if (skipped++ < 4) debugPrintf("[r474] pre grow vec=%p elem=%u cnt=%llu NO SLOT\n", (void *)(uintptr_t)vec, (unsigned)elem, (unsigned long long)cnt); return; }
+  const volatile uint8_t *s = (const volatile uint8_t *)(uintptr_t)base;
+  for (uint64_t i = 0; i < bytes; i++) nx_r474_snap[slot][i] = s[i];
+  nx_r474_used[slot] = 1;
+  nx_r474_vec[slot] = vec;
+  nx_r474_old[slot] = base;
+  nx_r474_bytes[slot] = bytes;
+  nx_r474_elem[slot] = (uint32_t)elem;
+  nx_r474_unlock();
+  if (logged < 8) {
+    logged++;
+    debugPrintf("[r474] pre grow #%u vec=%p elem=%u base=%p cnt=%llu bytes=%llu\n",
+                logged, (void *)(uintptr_t)vec, (unsigned)elem,
+                (void *)(uintptr_t)base, (unsigned long long)cnt,
+                (unsigned long long)bytes);
+  }
+}
+__attribute__((used, noinline)) static void nx_r474_post(uint64_t vec, uint64_t newbase) {
+  static unsigned restored, logged;
+  if (!vec) return;
+  nx_r474_lock();
+  int slot = -1;
+  for (int i = 0; i < NX_R474_SLOTS; i++)
+    if (nx_r474_used[i] && nx_r474_vec[i] == vec) { slot = i; break; }
+  if (slot < 0) {
+    nx_r474_unlock();
+    if (logged < 6) { logged++; debugPrintf("[r474] post grow vec=%p new=%p no-slot\n", (void *)(uintptr_t)vec, (void *)(uintptr_t)newbase); }
+    return;
+  }
+  uint64_t old = nx_r474_old[slot], bytes = nx_r474_bytes[slot];
+  uint32_t elem = nx_r474_elem[slot];
+  int did = 0; uint64_t diff = bytes;
+  if (old && newbase && old != newbase && bytes > 0 &&
+      nx365_readable(newbase, (size_t)bytes)) {
+    volatile uint8_t *d = (volatile uint8_t *)(uintptr_t)newbase;
+    for (uint64_t i = 0; i < bytes; i++)
+      if (nx_r474_snap[slot][i] != d[i]) { diff = i; break; }
+    if (diff < bytes) {
+      for (uint64_t i = 0; i < bytes; i++) d[i] = nx_r474_snap[slot][i];
+      did = 1;
+    }
+  }
+  nx_r474_used[slot] = 0;
+  nx_r474_unlock();
+  if (did) {
+    restored++;
+    if (restored <= 12)
+      debugPrintf("[r474] restored moved grow #%u vec=%p elem=%u old=%p new=%p bytes=%llu firstdiff=%llu\n",
+                  restored, (void *)(uintptr_t)vec, (unsigned)elem,
+                  (void *)(uintptr_t)old, (void *)(uintptr_t)newbase,
+                  (unsigned long long)bytes, (unsigned long long)diff);
+  } else if (logged < 10) {
+    logged++;
+    debugPrintf("[r474] post grow vec=%p elem=%u old=%p new=%p bytes=%llu same-or-ok\n",
+                (void *)(uintptr_t)vec, (unsigned)elem,
+                (void *)(uintptr_t)old, (void *)(uintptr_t)newbase,
+                (unsigned long long)bytes);
+  }
+}
+__attribute__((naked)) static void nx_tramp_r474_pre40(void) {
+  __asm__ volatile(
+    "sub sp, sp, #96\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "str x30, [sp, #80]\n"
+    "mov w1, #40\n"
+    "bl nx_r474_pre\n"
+    "ldr x30, [sp, #80]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #96\n"
+    "stp x30, x21, [sp, #-32]!\n"
+    "stp x20, x19, [sp, #16]\n"
+    "ldrb w8, [x0, #24]\n"
+    "mov x19, x0\n"
+    "adrp x16, nx_r474_cont40_pre\n"
+    "ldr x16, [x16, :lo12:nx_r474_cont40_pre]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_r474_post40(void) {
+  __asm__ volatile(
+    "sub sp, sp, #32\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "mov x0, x19\n"
+    "mov x1, x21\n"
+    "bl nx_r474_post\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #32\n"
+    "lsl x8, x20, #1\n"
+    "str x8, [x19, #24]\n"
+    "str x21, [x19]\n"
+    "ldp x20, x19, [sp, #16]\n"
+    "adrp x16, nx_r474_cont40_post\n"
+    "ldr x16, [x16, :lo12:nx_r474_cont40_post]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_r474_pre8(void) {
+  __asm__ volatile(
+    "sub sp, sp, #96\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "str x30, [sp, #80]\n"
+    "mov w1, #8\n"
+    "bl nx_r474_pre\n"
+    "ldr x30, [sp, #80]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #96\n"
+    "stp x30, x21, [sp, #-32]!\n"
+    "stp x20, x19, [sp, #16]\n"
+    "ldrb w8, [x0, #24]\n"
+    "mov x19, x0\n"
+    "adrp x16, nx_r474_cont8_pre\n"
+    "ldr x16, [x16, :lo12:nx_r474_cont8_pre]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_r474_post8(void) {
+  __asm__ volatile(
+    "sub sp, sp, #32\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "mov x0, x19\n"
+    "mov x1, x21\n"
+    "bl nx_r474_post\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #32\n"
+    "lsl x8, x20, #1\n"
+    "str x8, [x19, #24]\n"
+    "str x21, [x19]\n"
+    "ldp x20, x19, [sp, #16]\n"
+    "adrp x16, nx_r474_cont8_post\n"
+    "ldr x16, [x16, :lo12:nx_r474_cont8_post]\n"
+    "br x16\n"
+  );
+}
+volatile uint64_t nx_r474_cont40_pre, nx_r474_cont40_post;
+volatile uint64_t nx_r474_cont8_pre, nx_r474_cont8_post;
+static void nx_r474_install(uintptr_t ub) {
+  static const uint32_t exp_pre[4]  = { 0xa9be57feu, 0xa9014ff4u, 0x39406008u, 0xaa0003f3u };
+  static const uint32_t exp_post[4] = { 0xd37ffa88u, 0xf9000e68u, 0xf9000275u, 0xa9414ff4u };
+  nx_r474_cont40_pre  = ub + 0x594bf4u;
+  nx_r474_cont40_post = ub + 0x594c90u;
+  nx_r474_cont8_pre   = ub + 0x593df4u;
+  nx_r474_cont8_post  = ub + 0x593e84u;
+  nx_rmw442_install_one(ub, 0x594be4u, exp_pre, (void *)nx_tramp_r474_pre40, "r474-pre40");
+  nx_rmw442_install_one(ub, 0x594c80u, exp_post, (void *)nx_tramp_r474_post40, "r474-post40");
+  nx_rmw442_install_one(ub, 0x593de4u, exp_pre, (void *)nx_tramp_r474_pre8, "r474-pre8");
+  nx_rmw442_install_one(ub, 0x593e74u, exp_post, (void *)nx_tramp_r474_post8, "r474-post8");
+}
+
+/* ---------------------------------------------------------------------------
  * Build #453: string length read from a desynced asset stream (0x8054bc).
  *
  * runs/b452log (xdraw.log):
@@ -7058,6 +7264,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_ced437_install(ub);     /* #437: NULL head in the file-queue worker */
   nx_ced444_install(ub);     /* #444: dump queue vectors right after the splitter */
   nx_fq451_install(ub);      /* #451: restore file-queue vector entries lost on a moved grow */
+  nx_r474_install(ub);       /* #474: restore archive-name / slots vectors lost on a moved grow */
   nx_str453_install(ub);     /* #453: garbage string length from a desynced stream */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
