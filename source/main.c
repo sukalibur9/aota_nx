@@ -6477,7 +6477,7 @@ __attribute__((used)) static unsigned nx_rd478_bad_n;
 __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t obj,
     uint64_t fileobj, uint64_t off, uint64_t osp, uint64_t ctx) {
   unsigned n = ++nx_rd478_pre_n;
-  if (n > 48u) return;
+  if (n > 80u) return;
   uint64_t size = 0;
   uint32_t tidx = 0;
   if (obj && nx365_readable(obj + 8, 16)) {
@@ -6492,6 +6492,34 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
   if (nx365_readable(ro, 96)) {
     for (int i = 0; i < 12; i++)
       r[i] = *(volatile uint64_t *)(uintptr_t)(ro + 8 * i);
+  }
+  /* #483: dump the serialized type entry state for this object: e0 (file
+   * type descriptor), e6/e7 (+0x30 runtime layout ptr / +0x38 state) and the
+   * four hashes e1..e4.  Shows whether the failing types have no runtime
+   * layout (e6=false) while the good ones do. */
+  {
+    uint64_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0;
+    int er = 0;
+    uint64_t types = 0;
+    if (file && nx365_readable(file, 0x18))
+      types = *(volatile uint64_t *)(uintptr_t)file;
+    if (types && nx365_readable(types + (uint64_t)tidx * 0xe8u + 0x40, 8)) {
+      uint64_t e = types + (uint64_t)tidx * 0xe8u;
+      e0 = *(volatile uint64_t *)(uintptr_t)(e + 0);
+      e1 = *(volatile uint64_t *)(uintptr_t)(e + 8);
+      e2 = *(volatile uint64_t *)(uintptr_t)(e + 16);
+      e3 = *(volatile uint64_t *)(uintptr_t)(e + 24);
+      e4 = *(volatile uint64_t *)(uintptr_t)(e + 32);
+      e5 = *(volatile uint64_t *)(uintptr_t)(e + 40);
+      e6 = *(volatile uint64_t *)(uintptr_t)(e + 48);
+      e7 = *(volatile uint64_t *)(uintptr_t)(e + 56);
+      er = 1;
+    }
+    debugPrintf("[rd478] TE#%u tidx=%u er=%d e0=%llx e1=%llx e2=%llx e3=%llx e4=%llx e5=%llx e6=%llx e7=%llx\n",
+                n, tidx, er, (unsigned long long)e0, (unsigned long long)e1,
+                (unsigned long long)e2, (unsigned long long)e3,
+                (unsigned long long)e4, (unsigned long long)e5,
+                (unsigned long long)e6, (unsigned long long)e7);
   }
   debugPrintf("[rd478] pre#%u file=%p obj=%p off=0x%llx size=%llu tidx=%u fileobj=%p ctx=%p\n",
               n, (void *)(uintptr_t)file, (void *)(uintptr_t)obj,
@@ -6551,8 +6579,8 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
   }
   int bad = (got != size);
   if (bad) {
-    if (++nx_rd478_bad_n > 16u) return;
-  } else if (n > 24u) {
+    if (++nx_rd478_bad_n > 24u) return;
+  } else if (n > 64u) {
     return;
   }
   debugPrintf("[rd478] %s#%u off=0x%llx size=%llu got=%llu pos=0x%llx tidx=%u\n",

@@ -86,24 +86,29 @@ static void f482_fill_type(const void *t, int *tt, const char **tn, const char *
     if (ec && r_class_get_name) *ecn = r_class_get_name(ec);
   }
 }
-static const char *f482_cname(const Il2CppClass *k) {
+/* #483: caller-provided buffer (the old single static buffer made both
+ * arguments of one debugPrintf print the same class name). */
+static void f483_cname_buf(const Il2CppClass *k, char *buf, size_t cap) {
   res("il2cpp_class_get_namespace", (void **)&r_class_get_ns);
   res("il2cpp_class_get_name", (void **)&r_class_get_name);
-  static char buf[96];
   const char *n = (k && r_class_get_name) ? r_class_get_name(k) : 0;
   const char *ns = (k && r_class_get_ns) ? r_class_get_ns(k) : 0;
   size_t i = 0;
+  if (!cap) return;
   if (ns && ns[0]) {
-    while (ns[i] && i < sizeof(buf) - 2) { buf[i] = ns[i]; i++; }
-    if (i < sizeof(buf) - 2) buf[i++] = '.';
+    while (ns[i] && i < cap - 2) { buf[i] = ns[i]; i++; }
+    if (i < cap - 2) buf[i++] = '.';
   }
   if (n) {
     size_t j = 0;
-    while (n[j] && i < sizeof(buf) - 1) { buf[i++] = n[j++]; }
-  } else if (i < sizeof(buf) - 1) buf[i++] = '?';
+    while (n[j] && i < cap - 1) { buf[i++] = n[j++]; }
+  } else if (i < cap - 1) buf[i++] = '?';
   buf[i] = 0;
-  return buf;
 }
+static int g_f483_fields_budget = 220;
+static int g_f483_attr_budget = 260;
+static int (*r_field_has_attr)(const void *, const void *);
+static const void *g_f483_sf, *g_f483_nonser;
 
 /* #467: probe the runtime Rewired class layouts. */
 static void *res(const char *n, void **slot);
@@ -175,6 +180,38 @@ void nx_api467_probe(void) {
   g_r473_hjm = probe_class467(rewired, "Rewired.Data.Mapping", "HardwareJoystickMap");
   debugPrintf("[api473] field trace armed cdf=%p hjm=%p\n",
               (const void *)g_r473_cdf, (const void *)g_r473_hjm);
+  /* #483: prove attribute queries: find SerializeField /
+   * NonSerializedAttribute classes and test them on the Rewired fields. */
+  res("il2cpp_field_has_attribute", (void **)&r_field_has_attr);
+  res("il2cpp_field_get_flags", (void **)&r_field_flags);
+  for (size_t i = 0; i < n && (!g_f483_sf || !g_f483_nonser); i++) {
+    const Il2CppImage *im = r_asm_image(a[i]);
+    if (!im) continue;
+    if (!g_f483_sf)
+      g_f483_sf = r_class_from_name(im, "UnityEngine", "SerializeField");
+    if (!g_f483_nonser)
+      g_f483_nonser = r_class_from_name(im, "System", "NonSerializedAttribute");
+    if (!g_f483_nonser)
+      g_f483_nonser = r_class_from_name(im, "UnityEngine", "NonSerializedAttribute");
+  }
+  debugPrintf("[f483] probe attr SF=%p NONSER=%p has_attr=%p\n",
+              g_f483_sf, g_f483_nonser, (void *)r_field_has_attr);
+  if (r_field_has_attr && r_method_get_fields) {
+    const Il2CppClass *cls[2] = { g_r473_cdf, g_r473_hjm };
+    for (int c = 0; c < 2; c++) {
+      if (!cls[c]) continue;
+      void *it = 0; const void *f; unsigned k = 0;
+      while ((f = r_method_get_fields(cls[c], &it)) != 0 && k < 40) {
+        const char *fn = r_field_get_name ? r_field_get_name(f) : 0;
+        debugPrintf("[f483] probe %s field\"%s\" SF=%d NONSER=%d flags=0x%x\n",
+                    c ? "HJM" : "CDF", fn ? fn : "?",
+                    g_f483_sf ? r_field_has_attr(f, g_f483_sf) : -1,
+                    g_f483_nonser ? r_field_has_attr(f, g_f483_nonser) : -1,
+                    r_field_flags ? (unsigned)r_field_flags(f) : 0);
+        k++;
+      }
+    }
+  }
 }
 
 /* Total lines this file may add to debug.log. The scene load asks for hundreds
@@ -326,11 +363,14 @@ static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
       res("il2cpp_class_get_parent", (void **)&r_class_get_parent);
       res("il2cpp_class_get_name", (void **)&r_class_get_name);
       const void *par = r_class_get_parent ? r_class_get_parent(klass) : 0;
+      char b1[112], b2[112];
+      f483_cname_buf(klass, b1, sizeof(b1));
+      f483_cname_buf((const Il2CppClass *)par, b2, sizeof(b2));
       debugPrintf("[f482] %s class=%p name=\"%s\" fields=%u inst=%d parent=%p \"%s\" lr=%p\n",
-                  tag, (const void *)klass, f482_cname(klass),
+                  tag, (const void *)klass, b1,
                   (unsigned)(r_class_num_fields ? r_class_num_fields(klass) : 0),
                   r_class_instance_size ? (int)r_class_instance_size(klass) : -1,
-                  par, par ? f482_cname((const Il2CppClass *)par) : "?",
+                  par, par ? b2 : "?",
                   __builtin_return_address(0));
     }
     if (*bud > 0) {
@@ -352,7 +392,43 @@ static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
       }
     }
   }
+  /* #483: which classes does Unity enumerate at all (first call: *iter==0),
+   * and with what result. Shows whether the failing script classes ever get
+   * their runtime layout built. */
+  else if (klass && (!iter || !*iter) && g_f483_fields_budget > 0) {
+    g_f483_fields_budget--;
+    res("il2cpp_class_get_parent", (void **)&r_class_get_parent);
+    res("il2cpp_class_get_name", (void **)&r_class_get_name);
+    const void *par = r_class_get_parent ? r_class_get_parent(klass) : 0;
+    char b1[112], b2[112];
+    f483_cname_buf(klass, b1, sizeof(b1));
+    f483_cname_buf((const Il2CppClass *)par, b2, sizeof(b2));
+    debugPrintf("[f483] fields class=%p \"%s\" first=%p nf=%u inst=%d parent=\"%s\" lr=%p\n",
+                (const void *)klass, b1, f,
+                (unsigned)(r_class_num_fields ? r_class_num_fields(klass) : 0),
+                r_class_instance_size ? (int)r_class_instance_size(klass) : -1,
+                par ? b2 : "-", __builtin_return_address(0));
+  }
   return (void *)f;
+}
+
+static int w_field_has_attribute(const void *field, const void *attr) {
+  int ret = r_field_has_attr ? r_field_has_attr(field, attr) : 0;
+  if (field && g_f483_attr_budget > 0) {
+    g_f483_attr_budget--;
+    const void *par = r_field_parent ? r_field_parent(field) : 0;
+    const char *fn = r_field_get_name ? r_field_get_name(field) : 0;
+    res("il2cpp_class_get_name", (void **)&r_class_get_name);
+    char an[96];
+    f483_cname_buf((const Il2CppClass *)attr, an, sizeof(an));
+    const char *tag = "?";
+    if (attr && attr == g_f483_sf) tag = "SF";
+    else if (attr && attr == g_f483_nonser) tag = "NONSER";
+    debugPrintf("[f483] attr field=%p par=%p name=\"%s\" attr=%p \"%s\" tag=%s -> %d lr=%p\n",
+                field, par, fn ? fn : "?", attr, attr ? an : "(null)", tag,
+                ret, __builtin_return_address(0));
+  }
+  return ret;
 }
 
 static int w_field_get_flags(const void *field) {
@@ -443,6 +519,9 @@ void *nx_api418_track(const char *symbol, void *real) {
   }
   if (!strcmp(symbol, "il2cpp_field_get_type")) {
     return (void *)w_field_get_type;
+  }
+  if (!strcmp(symbol, "il2cpp_field_has_attribute")) {
+    r_field_has_attr = real; return (void *)w_field_has_attribute;
   }
   if (!strcmp(symbol, "il2cpp_field_get_parent")) {
     r_field_parent = real;
