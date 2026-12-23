@@ -632,6 +632,50 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
       if (v->data && xd_readable(v->data, 0x40)) xd_dump_range("D317", v->data, 0x40);
     }
   }
+  /* #480: snapshot from the #479/#480 object hooks (main.c), printed here
+   * because a fault beats the 50 ms debug.log flusher. */
+  {
+    typedef struct {
+      uintptr_t calls, bad, obj, klass, buckets, entries, count, freelist, freecount, ver;
+      uintptr_t l80, l88, l80_items, l88_items, l80_size, l88_size;
+      uintptr_t vt67, vt69, vt67m, vt69m;
+      uintptr_t cb_calls, cb_bad, cb_why;
+      char cls[64];
+    } Rec479;
+    extern const void *nx_rec479_ptr(void);
+    const Rec479 *r = (const Rec479 *)nx_rec479_ptr();
+    if (r && (r->calls || r->cb_calls)) {
+      bs("[xd] dc479 calls="); bdec((long long)r->calls, 0, '0', 0, 0);
+      bs(" bad="); bdec((long long)r->bad, 0, '0', 0, 0);
+      bs(" cb_calls="); bdec((long long)r->cb_calls, 0, '0', 0, 0);
+      bs(" cb_bad="); bdec((long long)r->cb_bad, 0, '0', 0, 0);
+      bs(" why="); bhex((u64)r->cb_why, 0);
+      bs("\n[xd] dc479 obj="); bhex((u64)r->obj, 16);
+      bs(" klass="); bhex((u64)r->klass, 16);
+      bs(" cls=\""); bs(r->cls); bs("\"\n");
+      bs("[xd] dc479 buckets="); bhex((u64)r->buckets, 16);
+      bs(" entries="); bhex((u64)r->entries, 16);
+      bs(" count="); bdec((long long)r->count, 0, '0', 0, 0);
+      bs(" freelist="); bhex((u64)r->freelist, 16);
+      bs(" freecnt="); bdec((long long)r->freecount, 0, '0', 0, 0);
+      bs(" ver="); bdec((long long)r->ver, 0, '0', 0, 0);
+      bs("\n");
+      bs("[xd] cb480 l80="); bhex((u64)r->l80, 16);
+      bs(" items="); bhex((u64)r->l80_items, 16);
+      bs(" n="); bdec((long long)r->l80_size, 0, '0', 0, 0);
+      bs(" l88="); bhex((u64)r->l88, 16);
+      bs(" items="); bhex((u64)r->l88_items, 16);
+      bs(" n="); bdec((long long)r->l88_size, 0, '0', 0, 0);
+      bs("\n");
+      bs("[xd] cb480 vt67="); bhex((u64)r->vt67, 16);
+      bs(" mt="); bhex((u64)r->vt67m, 16);
+      bs(" vt69="); bhex((u64)r->vt69, 16);
+      bs(" mt="); bhex((u64)r->vt69m, 16);
+      bs("\n");
+      if (r->obj && xd_readable(r->obj, 0xa0)) xd_dump_range("OBJ479", r->obj, 0xa0);
+      if (r->klass && xd_readable(r->klass, 0x40)) xd_dump_range("KLS479", r->klass, 0x40);
+    }
+  }
   bs("[xd] ============== END EXCEPTION DUMP ==============\n");
 
   xd_finish();

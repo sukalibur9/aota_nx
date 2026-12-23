@@ -6648,6 +6648,18 @@ static void nx_rd478_install(uintptr_t ub) {
 volatile uint64_t nx_dc479_cont;   /* -> ib+0x4355600 */
 __attribute__((used)) static unsigned nx_dc479_n;
 __attribute__((used)) static unsigned nx_dc479_bad;
+/* #480: snapshot of the last object seen by the #479/#480 hooks, kept in bss
+ * so xdraw.log can print it when a fault hits before the 50 ms log flusher
+ * writes the queued debug line (#479 lost its [dc479] line that way). */
+typedef struct {
+  uintptr_t calls, bad, obj, klass, buckets, entries, count, freelist, freecount, ver;
+  uintptr_t l80, l88, l80_items, l88_items, l80_size, l88_size;
+  uintptr_t vt67, vt69, vt67m, vt69m;
+  uintptr_t cb_calls, cb_bad, cb_why;
+  char cls[64];
+} nx_rec479_t;
+__attribute__((used)) static nx_rec479_t nx_rec479;
+const void *nx_rec479_ptr(void) { return (const void *)&nx_rec479; }
 static void nx_dc479_cstr(char *out, size_t cap, uint64_t p) {
   if (!out || cap == 0) return;
   out[0] = 0;
@@ -6702,6 +6714,18 @@ __attribute__((used, noinline)) static int nx_dc479_check(uint64_t obj) {
     if (ns[0]) snprintf(cls, sizeof cls, "%s.%s", ns, nm);
     else snprintf(cls, sizeof cls, "%s", nm);
   }
+  nx_rec479.calls = n;
+  nx_rec479.bad = nx_dc479_bad;
+  nx_rec479.obj = (uintptr_t)obj;
+  nx_rec479.klass = (uintptr_t)klass;
+  nx_rec479.buckets = (uintptr_t)buckets;
+  nx_rec479.entries = (uintptr_t)entries;
+  nx_rec479.count = count;
+  nx_rec479.freelist = (uintptr_t)(intptr_t)freelist;
+  nx_rec479.freecount = freecount;
+  nx_rec479.ver = ver;
+  for (int ci = 0; ci < 63; ci++) { nx_rec479.cls[ci] = cls[ci]; if (!cls[ci]) break; }
+  nx_rec479.cls[63] = 0;
   if (bad) {
     unsigned b = ++nx_dc479_bad;
     if (b <= 16u) {
@@ -6756,6 +6780,160 @@ static void nx_dc479_install(uintptr_t ib) {
   static const uint32_t exp[4] = { 0xf81e0ffeu, 0xa9014ff4u, 0xb9402014u, 0xaa0003f3u };
   nx_dc479_cont = ib + 0x4355600u;
   nx_rmw442_install_one(ib, 0x43555f0u, exp, (void *)nx_tramp_dc479, "dc479");
+}
+
+/* Build #480: guard the deserialization callback at libil2cpp+0x3d6afe0.
+ * Log 479: our #479 Clear hook ran (the leftover vsnprintf bytes on the stack
+ * hold our format tail "...freecnt=... ver=93"), the Clear call returned, and
+ * the crash moved one step into the caller: pc=libil2cpp+0x3d6b014
+ * `ldr w8,[x0,#24]` with x0=[x19+80]=0x89e0341900000074 far=+0x18, x19=this,
+ * x1=MethodInfo of Dictionary.Clear (X1 dump: +0x20 = libil2cpp+0x43555f0).
+ * Decoded 0x3d6afe0 (generic class, 0x40-byte frame): Clear(this); then
+ * loop i < [this+80].size: key = List(this+80)[i] (0x36e2b6c: List helper,
+ * rows are [list+16] items array, size [list+24], array length [items+24],
+ * data [items+32+i*8]); virtual slot 67(this, key); List(this+88)[i]
+ * (0x3592f90, 1-byte element list); virtual slot 69(this, bool); then
+ * 0x4355458(this, r1, r2, mt) = shared Dictionary set_Item
+ * (0x4355e98 reads +16 buckets/+24 entries/+44 version/+48 comparer).
+ * So `this` is a Dictionary<TKey,TValue> subclass with two List fields at
+ * +80/+88 that are not valid List pointers this run.
+ * This hook validates them before the stock body runs: if either list or its
+ * items array is not readable/sane it logs [cb480] BAD, saves the snapshot for
+ * xdraw.log, and returns from the void callback instead of faulting; normal
+ * calls replay the first 3 stock words and jump to 0x3d6aff0 (null this still
+ * goes to stock's 0x3d6b0b0 throw path). */
+volatile uint64_t nx_cb480_cont, nx_cb480_throw;
+__attribute__((used)) static unsigned nx_cb480_logged;
+static void nx_cb480_snapshot(uint64_t obj) {
+  if (!obj || !nx365_readable(obj, 0xa0)) return;
+  uint64_t klass = *(volatile uint64_t *)(uintptr_t)obj;
+  uint64_t l80 = *(volatile uint64_t *)(uintptr_t)(obj + 80);
+  uint64_t l88 = *(volatile uint64_t *)(uintptr_t)(obj + 88);
+  nx_rec479.obj = (uintptr_t)obj;
+  nx_rec479.klass = (uintptr_t)klass;
+  nx_rec479.buckets = *(volatile uint64_t *)(uintptr_t)(obj + 16);
+  nx_rec479.entries = *(volatile uint64_t *)(uintptr_t)(obj + 24);
+  nx_rec479.count = *(volatile uint32_t *)(uintptr_t)(obj + 32);
+  nx_rec479.freelist = (uintptr_t)(intptr_t)*(volatile int32_t *)(uintptr_t)(obj + 36);
+  nx_rec479.freecount = *(volatile uint32_t *)(uintptr_t)(obj + 40);
+  nx_rec479.ver = *(volatile uint32_t *)(uintptr_t)(obj + 44);
+  nx_rec479.l80 = (uintptr_t)l80;
+  nx_rec479.l88 = (uintptr_t)l88;
+  nx_rec479.l80_items = nx_rec479.l80_size = 0;
+  nx_rec479.l88_items = nx_rec479.l88_size = 0;
+  if (l80 && nx365_readable(l80, 0x28)) {
+    nx_rec479.l80_items = *(volatile uint64_t *)(uintptr_t)(l80 + 16);
+    nx_rec479.l80_size = *(volatile uint32_t *)(uintptr_t)(l80 + 24);
+  }
+  if (l88 && nx365_readable(l88, 0x28)) {
+    nx_rec479.l88_items = *(volatile uint64_t *)(uintptr_t)(l88 + 16);
+    nx_rec479.l88_size = *(volatile uint32_t *)(uintptr_t)(l88 + 24);
+  }
+  nx_rec479.vt67 = nx_rec479.vt69 = nx_rec479.vt67m = nx_rec479.vt69m = 0;
+  if (klass && nx365_readable(klass + 1112, 0x30)) {
+    nx_rec479.vt67 = *(volatile uint64_t *)(uintptr_t)(klass + 1112);
+    nx_rec479.vt67m = *(volatile uint64_t *)(uintptr_t)(klass + 1120);
+    nx_rec479.vt69 = *(volatile uint64_t *)(uintptr_t)(klass + 1128);
+    nx_rec479.vt69m = *(volatile uint64_t *)(uintptr_t)(klass + 1136);
+  }
+  char cls[64]; cls[0] = 0;
+  if (klass && nx365_readable(klass, 32)) {
+    char nm[24], ns[24];
+    nx_dc479_cstr(nm, sizeof nm, *(volatile uint64_t *)(uintptr_t)(klass + 16));
+    nx_dc479_cstr(ns, sizeof ns, *(volatile uint64_t *)(uintptr_t)(klass + 24));
+    if (ns[0]) snprintf(cls, sizeof cls, "%s.%s", ns, nm);
+    else snprintf(cls, sizeof cls, "%s", nm);
+  }
+  for (int ci = 0; ci < 63; ci++) { nx_rec479.cls[ci] = cls[ci]; if (!cls[ci]) break; }
+  nx_rec479.cls[63] = 0;
+}
+static int nx_cb480_list_ok(uint64_t p, unsigned elem, uint32_t *size_out) {
+  if (!p || (p & 7u) || !nx365_readable(p, 0x28)) return 0;
+  uint64_t items = *(volatile uint64_t *)(uintptr_t)(p + 16);
+  uint32_t size = *(volatile uint32_t *)(uintptr_t)(p + 24);
+  if (size > 0x00400000u) return 0;
+  if (!items || !nx365_readable(items, 0x28)) return 0;
+  uint64_t ik = *(volatile uint64_t *)(uintptr_t)items;
+  if (ik && !nx365_readable(ik, 0x40)) return 0;
+  uint32_t alen = *(volatile uint32_t *)(uintptr_t)(items + 24);
+  if (alen < size) return 0;
+  if (size) {
+    uint64_t bytes = (uint64_t)size * elem;
+    if (bytes > 0x04000000ull) return 0;
+    if (!nx365_readable(items + 32, (size_t)bytes)) return 0;
+  }
+  if (size_out) *size_out = size;
+  return 1;
+}
+__attribute__((used, noinline)) static int nx_cb480_check(uint64_t obj) {
+  unsigned n = ++nx_rec479.cb_calls;
+  nx_rec479.cb_why = 0;
+  if (!obj) return 0;                 /* stock throws NRE at 0x3d6b0b0 */
+  if (!nx365_readable(obj, 0xa0)) {
+    unsigned b = ++nx_rec479.cb_bad;
+    nx_rec479.cb_why = 8;
+    nx_rec479.obj = (uintptr_t)obj;
+    if (b <= 16u)
+      debugPrintf("[cb480] BAD#%u n=%u why=8 obj=%p unreadable\n", b, n, (void *)(uintptr_t)obj);
+    return 1;
+  }
+  nx_cb480_snapshot(obj);
+  uint64_t l80 = *(volatile uint64_t *)(uintptr_t)(obj + 80);
+  uint64_t l88 = *(volatile uint64_t *)(uintptr_t)(obj + 88);
+  uint32_t s1 = 0, s2 = 0;
+  int ok1 = nx_cb480_list_ok(l80, 8, &s1);
+  int ok2 = nx_cb480_list_ok(l88, 1, &s2);
+  if (!ok1 || !ok2) {
+    unsigned b = ++nx_rec479.cb_bad;
+    nx_rec479.cb_why = (uintptr_t)(ok1 ? 2 : 1) | (uintptr_t)(ok2 ? 0 : 4);
+    if (b <= 16u)
+      debugPrintf("[cb480] BAD#%u n=%u why=%lu obj=%p cls=\"%s\" l80=%p ok80=%d l88=%p ok88=%d\n",
+                  b, n, (unsigned long)nx_rec479.cb_why, (void *)(uintptr_t)obj,
+                  nx_rec479.cls, (void *)(uintptr_t)l80, ok1, (void *)(uintptr_t)l88, ok2);
+    return 1;
+  }
+  if (n <= 16u)
+    debugPrintf("[cb480] #%u obj=%p cls=\"%s\" l80=%p size=%u l88=%p size=%u\n",
+                n, (void *)(uintptr_t)obj, nx_rec479.cls,
+                (void *)(uintptr_t)l80, s1, (void *)(uintptr_t)l88, s2);
+  return 0;
+}
+__attribute__((naked)) static void nx_tramp_cb480(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "bl nx_cb480_check\n"
+    "mov w9, w0\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "cbnz w9, .Lcb480_skip\n"
+    "str x30, [sp, #-48]!\n"
+    "stp x22, x21, [sp, #16]\n"
+    "stp x20, x19, [sp, #32]\n"
+    "cbnz x0, .Lcb480_go\n"
+    "adrp x16, nx_cb480_throw\n"
+    "ldr x16, [x16, :lo12:nx_cb480_throw]\n"
+    "br x16\n"
+    ".Lcb480_go:\n"
+    "adrp x16, nx_cb480_cont\n"
+    "ldr x16, [x16, :lo12:nx_cb480_cont]\n"
+    "br x16\n"
+    ".Lcb480_skip:\n"
+    "ret\n"
+  );
+}
+static void nx_cb480_install(uintptr_t ib) {
+  static const uint32_t exp[4] = { 0xf81d0ffeu, 0xa90157f6u, 0xa9024ff4u, 0xb4000620u };
+  nx_cb480_cont = ib + 0x3d6aff0u;
+  nx_cb480_throw = ib + 0x3d6b0b0u;
+  nx_rmw442_install_one(ib, 0x3d6afe0u, exp, (void *)nx_tramp_cb480, "cb480");
 }
 
 /* ---------------------------------------------------------------------------
@@ -7717,6 +7895,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_st477_install(ub);      /* #477: garbage array count from a desynced stream */
   nx_rd478_install(ub);      /* #478: log short object-data reads that desync the stream */
   nx_dc479_install((uintptr_t)il2cpp_mod.load_virtbase); /* #479: Dictionary.Clear on a corrupt dict */
+  nx_cb480_install((uintptr_t)il2cpp_mod.load_virtbase); /* #480: guard the deserialization callback that owns the dict */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_lay467_install(ub);     /* #467: dump ObjectInfo at layout-mismatch warning */
