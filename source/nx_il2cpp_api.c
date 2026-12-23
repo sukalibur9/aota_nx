@@ -60,6 +60,7 @@ static int g_r473_fields_budget = 80;
 static int g_r473_flags_budget = 60;
 static int g_r473_type_budget = 40;
 static int g_r473_other_budget = 16;
+static int g_r481_fdet_budget = 240; /* #481: field detail for first classes */
 static int g_r473_cfn_budget = 40;
 static const void *(*r_get_fields)(const Il2CppClass *, void **);
 static int (*r_field_flags)(const void *);
@@ -297,6 +298,15 @@ static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
     const char *cn = r_class_get_name ? r_class_get_name(klass) : 0;
     debugPrintf("[api473] get_fields other class=%p name=\"%s\" -> %p\n",
                 (const void *)klass, cn ? cn : "?", (const void *)f);
+  }
+  if (f && klass && klass != g_r473_cdf && klass != g_r473_hjm &&
+      g_r481_fdet_budget-- > 0) {
+    const char *cn = r_class_get_name ? r_class_get_name(klass) : 0;
+    const char *fn = r_field_get_name ? r_field_get_name(f) : 0;
+    size_t off = r_field_get_offset ? r_field_get_offset(f) : 0;
+    int fl = r_field_flags ? r_field_flags(f) : -1;
+    debugPrintf("[api481] field cls=\"%s\" name=\"%s\" off=%zu flags=0x%x\n",
+                cn ? cn : "?", fn ? fn : "?", off, (unsigned)fl);
   }
   return (void *)f;
 }

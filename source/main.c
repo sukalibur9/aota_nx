@@ -6484,7 +6484,10 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
     size = *(volatile uint32_t *)(uintptr_t)(obj + 16);
     tidx = *(volatile uint32_t *)(uintptr_t)(obj + 20);
   }
-  uint64_t ro = osp + 0x38;
+  /* #481: the FileReadStream lives at sp+0x88 (= x24+0x38, x24=sp+0x50),
+   * fields: +0 cur, +8 block, +16 blocklen, +24 provider, +32 blockidx,
+   * +40 blockspan, +48 off, +56 end, +64 flag. */
+  uint64_t ro = osp + 0x88;
   uint64_t r[12] = {0};
   if (nx365_readable(ro, 96)) {
     for (int i = 0; i < 12; i++)
@@ -6494,14 +6497,21 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
               n, (void *)(uintptr_t)file, (void *)(uintptr_t)obj,
               (unsigned long long)off, (unsigned long long)size, tidx,
               (void *)(uintptr_t)fileobj, (void *)(uintptr_t)ctx);
-  debugPrintf("[rd478] R0 %llx %llx %llx %llx %llx %llx\n",
+  debugPrintf("[rd478] FR cur=%llx blk=%llx blen=%llx prov=%llx idx=%llx span=%llx off=%llx end=%llx f64=%llx r9=%llx r10=%llx r11=%llx\n",
               (unsigned long long)r[0], (unsigned long long)r[1],
               (unsigned long long)r[2], (unsigned long long)r[3],
-              (unsigned long long)r[4], (unsigned long long)r[5]);
-  debugPrintf("[rd478] R1 %llx %llx %llx %llx %llx %llx\n",
+              (unsigned long long)r[4], (unsigned long long)r[5],
               (unsigned long long)r[6], (unsigned long long)r[7],
               (unsigned long long)r[8], (unsigned long long)r[9],
               (unsigned long long)r[10], (unsigned long long)r[11]);
+  if (r[3] && nx365_readable(r[3], 64)) {
+    volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)r[3];
+    debugPrintf("[rd478] PV %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                (unsigned long long)q[0], (unsigned long long)q[1],
+                (unsigned long long)q[2], (unsigned long long)q[3],
+                (unsigned long long)q[4], (unsigned long long)q[5],
+                (unsigned long long)q[6], (unsigned long long)q[7]);
+  }
   if (n <= 4u) {
     if (fileobj && nx365_readable(fileobj, 64)) {
       volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)fileobj;
@@ -6550,20 +6560,27 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
               (unsigned long long)size, (unsigned long long)got,
               (unsigned long long)pos, tidx);
   if (bad || n <= 4u) {
-    uint64_t ro = osp + 0x38;
+    uint64_t ro = osp + 0x88;
     uint64_t r[12] = {0};
     if (nx365_readable(ro, 96)) {
       for (int i = 0; i < 12; i++)
         r[i] = *(volatile uint64_t *)(uintptr_t)(ro + 8 * i);
     }
-    debugPrintf("[rd478] Q0 %llx %llx %llx %llx %llx %llx\n",
+    debugPrintf("[rd478] QR cur=%llx blk=%llx blen=%llx prov=%llx idx=%llx span=%llx off=%llx end=%llx f64=%llx r9=%llx r10=%llx r11=%llx\n",
                 (unsigned long long)r[0], (unsigned long long)r[1],
                 (unsigned long long)r[2], (unsigned long long)r[3],
-                (unsigned long long)r[4], (unsigned long long)r[5]);
-    debugPrintf("[rd478] Q1 %llx %llx %llx %llx %llx %llx\n",
+                (unsigned long long)r[4], (unsigned long long)r[5],
                 (unsigned long long)r[6], (unsigned long long)r[7],
                 (unsigned long long)r[8], (unsigned long long)r[9],
                 (unsigned long long)r[10], (unsigned long long)r[11]);
+    if (r[3] && nx365_readable(r[3], 64)) {
+      volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)r[3];
+      debugPrintf("[rd478] QV %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                  (unsigned long long)q[0], (unsigned long long)q[1],
+                  (unsigned long long)q[2], (unsigned long long)q[3],
+                  (unsigned long long)q[4], (unsigned long long)q[5],
+                  (unsigned long long)q[6], (unsigned long long)q[7]);
+    }
   }
 }
 __attribute__((naked)) static void nx_tramp_rd478_pre(void) {
