@@ -6581,6 +6581,18 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
                   (unsigned long long)q[4], (unsigned long long)q[5],
                   (unsigned long long)q[6], (unsigned long long)q[7]);
     }
+    /* #482: is the object data actually there, or are the stream bytes zero?
+     * After e4a898 the stream cur points at the read end; start = cur - got. */
+    if (r[0] && got && got < 0x100000u && r[0] >= got) {
+      uint64_t dp = r[0] - got;
+      if (nx365_readable(dp, 48)) {
+        volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)dp;
+        debugPrintf("[rd478] DATA ptr=%p got=%llu [%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x]\n",
+                    (void *)(uintptr_t)dp, (unsigned long long)got,
+                    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
+                    w[8], w[9], w[10], w[11]);
+      }
+    }
   }
 }
 __attribute__((naked)) static void nx_tramp_rd478_pre(void) {

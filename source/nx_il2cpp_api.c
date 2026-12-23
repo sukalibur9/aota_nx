@@ -56,16 +56,54 @@ static const Il2CppImage *(*r_asm_image)(const Il2CppAssembly *);
  * rejected) is visible in the next log. */
 static const Il2CppImage *g_rewired_img;
 static const Il2CppClass *g_r473_cdf, *g_r473_hjm;
-static int g_r473_fields_budget = 80;
-static int g_r473_flags_budget = 60;
-static int g_r473_type_budget = 40;
-static int g_r473_other_budget = 16;
-static int g_r481_fdet_budget = 240; /* #481: field detail for first classes */
 static int g_r473_cfn_budget = 40;
 static const void *(*r_get_fields)(const Il2CppClass *, void **);
 static int (*r_field_flags)(const void *);
 static const void *(*r_field_parent)(const void *);
 static const char *(*r_type_name)(const void *);
+/* #482: the #473/#481 traces spent their line budget before CDF/HJM were
+ * reached, so no field type/flags call was ever logged for them.  These
+ * counters only decrement for CDF/HJM, and each field names its caller lr. */
+static int g_f482_cdf_budget = 120;
+static int g_f482_hjm_budget = 160;
+static int g_f482_flags_budget = 160;
+static int g_f482_type_budget = 160;
+static int (*r_type_get_type)(const void *);
+static const void *(*r_type_eclass)(const void *);
+static const char *(*r_class_get_ns)(const Il2CppClass *);
+static const Il2CppClass *(*r_class_get_parent)(const Il2CppClass *);
+static void *res(const char *n, void **slot);
+static void f482_fill_type(const void *t, int *tt, const char **tn, const char **ecn) {
+  res("il2cpp_type_get_type", (void **)&r_type_get_type);
+  res("il2cpp_type_get_name", (void **)&r_type_name);
+  res("il2cpp_type_get_class_or_element_class", (void **)&r_type_eclass);
+  res("il2cpp_class_get_name", (void **)&r_class_get_name);
+  *tt = (t && r_type_get_type) ? r_type_get_type(t) : -1;
+  *tn = (t && r_type_name) ? r_type_name(t) : 0;
+  *ecn = 0;
+  if (t && r_type_eclass) {
+    const void *ec = r_type_eclass(t);
+    if (ec && r_class_get_name) *ecn = r_class_get_name(ec);
+  }
+}
+static const char *f482_cname(const Il2CppClass *k) {
+  res("il2cpp_class_get_namespace", (void **)&r_class_get_ns);
+  res("il2cpp_class_get_name", (void **)&r_class_get_name);
+  static char buf[96];
+  const char *n = (k && r_class_get_name) ? r_class_get_name(k) : 0;
+  const char *ns = (k && r_class_get_ns) ? r_class_get_ns(k) : 0;
+  size_t i = 0;
+  if (ns && ns[0]) {
+    while (ns[i] && i < sizeof(buf) - 2) { buf[i] = ns[i]; i++; }
+    if (i < sizeof(buf) - 2) buf[i++] = '.';
+  }
+  if (n) {
+    size_t j = 0;
+    while (n[j] && i < sizeof(buf) - 1) { buf[i++] = n[j++]; }
+  } else if (i < sizeof(buf) - 1) buf[i++] = '?';
+  buf[i] = 0;
+  return buf;
+}
 
 /* #467: probe the runtime Rewired class layouts. */
 static void *res(const char *n, void **slot);
@@ -282,44 +320,51 @@ static const Il2CppImage *w_asm_image(const Il2CppAssembly *as) {
 static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
   const void *f = r_get_fields ? r_get_fields(klass, iter) : NULL;
   if (klass && (klass == g_r473_cdf || klass == g_r473_hjm)) {
-    if (g_r473_fields_budget-- > 0) {
-      const char *tag = klass == g_r473_cdf ? "CDF" : "HJM";
+    int *bud = klass == g_r473_cdf ? &g_f482_cdf_budget : &g_f482_hjm_budget;
+    const char *tag = klass == g_r473_cdf ? "CDF" : "HJM";
+    if (*bud == (klass == g_r473_cdf ? 120 : 160)) {
+      res("il2cpp_class_get_parent", (void **)&r_class_get_parent);
+      res("il2cpp_class_get_name", (void **)&r_class_get_name);
+      const void *par = r_class_get_parent ? r_class_get_parent(klass) : 0;
+      debugPrintf("[f482] %s class=%p name=\"%s\" fields=%u inst=%d parent=%p \"%s\" lr=%p\n",
+                  tag, (const void *)klass, f482_cname(klass),
+                  (unsigned)(r_class_num_fields ? r_class_num_fields(klass) : 0),
+                  r_class_instance_size ? (int)r_class_instance_size(klass) : -1,
+                  par, par ? f482_cname((const Il2CppClass *)par) : "?",
+                  __builtin_return_address(0));
+    }
+    if (*bud > 0) {
+      (*bud)--;
       if (f) {
         const char *fn = r_field_get_name ? r_field_get_name(f) : 0;
         size_t off = r_field_get_offset ? r_field_get_offset(f) : 0;
         int fl = r_field_flags ? r_field_flags(f) : -1;
-        debugPrintf("[api473] get_fields %s field=%p off=%zu flags=0x%x name=\"%s\"\n",
-                    tag, f, off, (unsigned)fl, fn ? fn : "?");
+        static const void *(*ft)(const void *);
+        if (!ft) res("il2cpp_field_get_type", (void **)&ft);
+        const void *t = ft ? ft(f) : 0;
+        int tt = -1; const char *tn = 0, *ecn = 0;
+        f482_fill_type(t, &tt, &tn, &ecn);
+        debugPrintf("[f482] %s field=%p off=%zu flags=0x%x name=\"%s\" t=%p tt=%d tn=\"%s\" ecn=\"%s\" lr=%p\n",
+                    tag, f, off, (unsigned)fl, fn ? fn : "?", t, tt,
+                    tn ? tn : "?", ecn ? ecn : "?", __builtin_return_address(0));
       } else {
-        debugPrintf("[api473] get_fields %s END\n", tag);
+        debugPrintf("[f482] %s END lr=%p\n", tag, __builtin_return_address(0));
       }
     }
-  } else if (g_r473_other_budget-- > 0) {
-    const char *cn = r_class_get_name ? r_class_get_name(klass) : 0;
-    debugPrintf("[api473] get_fields other class=%p name=\"%s\" -> %p\n",
-                (const void *)klass, cn ? cn : "?", (const void *)f);
-  }
-  if (f && klass && klass != g_r473_cdf && klass != g_r473_hjm &&
-      g_r481_fdet_budget-- > 0) {
-    const char *cn = r_class_get_name ? r_class_get_name(klass) : 0;
-    const char *fn = r_field_get_name ? r_field_get_name(f) : 0;
-    size_t off = r_field_get_offset ? r_field_get_offset(f) : 0;
-    int fl = r_field_flags ? r_field_flags(f) : -1;
-    debugPrintf("[api481] field cls=\"%s\" name=\"%s\" off=%zu flags=0x%x\n",
-                cn ? cn : "?", fn ? fn : "?", off, (unsigned)fl);
   }
   return (void *)f;
 }
 
 static int w_field_get_flags(const void *field) {
   int fl = r_field_flags ? r_field_flags(field) : 0;
-  if (field && g_r473_flags_budget-- > 0) {
+  if (field && g_f482_flags_budget > 0) {
     const void *par = r_field_parent ? r_field_parent(field) : 0;
     if (par && (par == g_r473_cdf || par == g_r473_hjm)) {
+      g_f482_flags_budget--;
       const char *fn = r_field_get_name ? r_field_get_name(field) : 0;
-      debugPrintf("[api473] field_flags %s field=%p flags=0x%x name=\"%s\"\n",
+      debugPrintf("[f482] flags %s field=%p = 0x%x name=\"%s\" lr=%p\n",
                   par == g_r473_cdf ? "CDF" : "HJM", field, (unsigned)fl,
-                  fn ? fn : "?");
+                  fn ? fn : "?", __builtin_return_address(0));
     }
   }
   return fl;
@@ -332,14 +377,17 @@ static const void *w_field_get_type(const void *field) {
     if (!real) res("il2cpp_field_get_type", (void **)&real);
     if (real) t = real(field);
   }
-  if (field && t && g_r473_type_budget-- > 0) {
+  if (field && t && g_f482_type_budget > 0) {
     const void *par = r_field_parent ? r_field_parent(field) : 0;
     if (par && (par == g_r473_cdf || par == g_r473_hjm)) {
+      g_f482_type_budget--;
       const char *fn = r_field_get_name ? r_field_get_name(field) : 0;
-      const char *tn = r_type_name ? r_type_name(t) : 0;
-      debugPrintf("[api473] field_type %s name=\"%s\" type=\"%s\"\n",
-                  par == g_r473_cdf ? "CDF" : "HJM", fn ? fn : "?",
-                  tn ? tn : "?");
+      int tt = -1; const char *tn = 0, *ecn = 0;
+      f482_fill_type(t, &tt, &tn, &ecn);
+      debugPrintf("[f482] type %s field=%p name=\"%s\" t=%p tt=%d tn=\"%s\" ecn=\"%s\" lr=%p\n",
+                  par == g_r473_cdf ? "CDF" : "HJM", field, fn ? fn : "?",
+                  t, tt, tn ? tn : "?", ecn ? ecn : "?",
+                  __builtin_return_address(0));
     }
   }
   return t;
