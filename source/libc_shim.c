@@ -3633,12 +3633,15 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
      * NULL-derefs a few instructions later, so name the size and the heap
      * state in one line. */
     unsigned hu = 0, hf = 0, hob = 0, hkc = 0;
+    static unsigned fb_fail_n = 0;
+    unsigned fi = ++fb_fail_n;
     mem287_heap_mb(&hu, &hf);
     mem340_heap_detail(&hob, &hkc);
-    debugPrintf("[fb316] memalign FAILED: %u KB (alloc %u KB) heap %u/%u MB, free-chunks %u "
-                "top-chunk %u KB, blocks %d/%u MB\n",
-                (unsigned)(length >> 10), (unsigned)(alloc >> 10), hu, hf, hob, hkc,
-                g_fb_n, (unsigned)(g_fb_bytes >> 20));
+    if (fi <= 12u || (fi & 63u) == 0u)
+      debugPrintf("[fb316] memalign FAILED: %u KB (alloc %u KB) heap %u/%u MB, free-chunks %u "
+                  "top-chunk %u KB, blocks %d/%u MB (#%u)\n",
+                  (unsigned)(length >> 10), (unsigned)(alloc >> 10), hu, hf, hob, hkc,
+                  g_fb_n, (unsigned)(g_fb_bytes >> 20), fi);
     return NULL;
   }
   /* #363: refuse a block that sits on VA a live fallback block or a phantom
@@ -3805,9 +3808,16 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
   if (t404 && t404_n <= 24)
     debugPrintf("[mm404] done %u KB -> %p got=%ld\n",
                 (unsigned)(length >> 10), q, got);
-  debugPrintf("[mmap] fallback %u KB -> %p  anon=%d fd=%d off=0x%lx got=%ld aligned=%d (blocks %d, total %u MB, free=%u MB)\n",
-              (unsigned)(length >> 10), q, !!(flags & BIONIC_MAP_ANONYMOUS), fd, offset, got, aligned,
-              nblk, (unsigned)(total >> 20), fm);
+    {
+    static unsigned fb_small_n = 0, fb_all_n = 0;
+    unsigned ai = ++fb_all_n;
+    int small = (length < ((size_t)512 << 10));
+    if (small) fb_small_n++;
+    if (!small || fb_small_n <= 8u || (fb_small_n & 127u) == 0u)
+      debugPrintf("[mmap] fallback %u KB -> %p  anon=%d fd=%d off=0x%lx got=%ld aligned=%d (blocks %d, total %u MB, free=%u MB) #%u/%u\n",
+                  (unsigned)(length >> 10), q, !!(flags & BIONIC_MAP_ANONYMOUS), fd, offset, got, aligned,
+                  nblk, (unsigned)(total >> 20), fm, fb_small_n, ai);
+  }
   return q;
 }
 
@@ -4140,8 +4150,13 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
                   __atomic_load_n(&g_oc413_fb_mb, __ATOMIC_RELAXED),
                   (unsigned)OC413_FALLBACK_MAX_MB);
     }
-    debugPrintf("[mmap] arena FULL and newlib fallback FAILED for %u MB (out of RAM)\n",
-                (unsigned)(length >> 20));
+    {
+      static unsigned af_n = 0;
+      unsigned an = ++af_n;
+      if (an <= 12u || (an & 63u) == 0u)
+        debugPrintf("[mmap] arena FULL and newlib fallback FAILED for %u MB (out of RAM) (#%u)\n",
+                    (unsigned)(length >> 20), an);
+    }
     errno = ENOMEM; return (void *)-1;
   }
 

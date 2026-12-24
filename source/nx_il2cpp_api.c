@@ -109,6 +109,14 @@ static int g_f483_fields_budget = 220;
 static int g_f483_attr_budget = 260;
 static int (*r_field_has_attr)(const void *, const void *);
 static const void *g_f483_sf, *g_f483_nonser;
+/* #485: trace the layout builder's class-attribute gate and every class whose
+ * fields it enumerates (dedupe per class, no iter==0 restriction). */
+static int (*r_class_has_attr)(const Il2CppClass *, const void *);
+static int g_f485_chattr_budget = 400;
+static int g_f485_fields_budget = 400;
+static const void *g_f485_seen[512];
+static int g_f485_nseen;
+static int g_probe467_done;
 
 /* #467: probe the runtime Rewired class layouts. */
 static void *res(const char *n, void **slot);
@@ -152,6 +160,8 @@ static const Il2CppClass *probe_class467(const Il2CppImage *img, const char *ns,
 }
 
 void nx_api467_probe(void) {
+  if (g_probe467_done) return;
+  g_probe467_done = 1;
   res("il2cpp_domain_get", (void **)&r_domain_get);
   res("il2cpp_domain_get_assemblies", (void **)&r_domain_asm);
   res("il2cpp_assembly_get_image", (void **)&r_asm_image);
@@ -196,6 +206,28 @@ void nx_api467_probe(void) {
   }
   debugPrintf("[f483] probe attr SF=%p NONSER=%p has_attr=%p\n",
               g_f483_sf, g_f483_nonser, (void *)r_field_has_attr);
+  /* #485: does il2cpp_class_has_attribute answer for a [Serializable] type? */
+  res("il2cpp_class_has_attribute", (void **)&r_class_has_attr);
+  {
+    const void *ser_attr = 0;
+    const Il2CppClass *v3 = 0, *rc = 0, *col = 0;
+    for (size_t i = 0; i < n; i++) {
+      const Il2CppImage *im = r_asm_image(a[i]);
+      if (!im) continue;
+      if (!ser_attr) ser_attr = r_class_from_name(im, "System", "SerializableAttribute");
+      if (!v3) v3 = (const Il2CppClass *)r_class_from_name(im, "UnityEngine", "Vector3");
+      if (!rc) rc = (const Il2CppClass *)r_class_from_name(im, "UnityEngine", "Rect");
+      if (!col) col = (const Il2CppClass *)r_class_from_name(im, "UnityEngine", "Color");
+    }
+    debugPrintf("[f485] probe SerializableAttribute=%p Vector3=%p Rect=%p Color=%p chattr=%p\n",
+                ser_attr, (const void *)v3, (const void *)rc, (const void *)col,
+                (void *)r_class_has_attr);
+    if (r_class_has_attr && ser_attr)
+      debugPrintf("[f485] probe class_has_attribute V3=%d Rect=%d Color=%d\n",
+                  v3 ? r_class_has_attr(v3, ser_attr) : -1,
+                  rc ? r_class_has_attr(rc, ser_attr) : -1,
+                  col ? r_class_has_attr(col, ser_attr) : -1);
+  }
   if (r_field_has_attr && r_method_get_fields) {
     const Il2CppClass *cls[2] = { g_r473_cdf, g_r473_hjm };
     for (int c = 0; c < 2; c++) {
@@ -356,6 +388,7 @@ static const Il2CppImage *w_asm_image(const Il2CppAssembly *as) {
 
 static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
   const void *f = r_get_fields ? r_get_fields(klass, iter) : NULL;
+  if (!g_probe467_done) nx_api467_probe();
   if (klass && (klass == g_r473_cdf || klass == g_r473_hjm)) {
     int *bud = klass == g_r473_cdf ? &g_f482_cdf_budget : &g_f482_hjm_budget;
     const char *tag = klass == g_r473_cdf ? "CDF" : "HJM";
@@ -395,25 +428,33 @@ static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
   /* #483: which classes does Unity enumerate at all (first call: *iter==0),
    * and with what result. Shows whether the failing script classes ever get
    * their runtime layout built. */
-  else if (klass && (!iter || !*iter) && g_f483_fields_budget > 0) {
-    g_f483_fields_budget--;
-    res("il2cpp_class_get_parent", (void **)&r_class_get_parent);
-    res("il2cpp_class_get_name", (void **)&r_class_get_name);
-    const void *par = r_class_get_parent ? r_class_get_parent(klass) : 0;
-    char b1[112], b2[112];
-    f483_cname_buf(klass, b1, sizeof(b1));
-    f483_cname_buf((const Il2CppClass *)par, b2, sizeof(b2));
-    debugPrintf("[f483] fields class=%p \"%s\" first=%p nf=%u inst=%d parent=\"%s\" lr=%p\n",
-                (const void *)klass, b1, f,
-                (unsigned)(r_class_num_fields ? r_class_num_fields(klass) : 0),
-                r_class_instance_size ? (int)r_class_instance_size(klass) : -1,
-                par ? b2 : "-", __builtin_return_address(0));
+  else if (klass && g_f485_fields_budget > 0) {
+    int seen = 0;
+    for (int i = 0; i < g_f485_nseen; i++)
+      if (g_f485_seen[i] == (const void *)klass) { seen = 1; break; }
+    if (!seen) {
+      if (g_f485_nseen < 512) g_f485_seen[g_f485_nseen++] = (const void *)klass;
+      g_f485_fields_budget--;
+      res("il2cpp_class_get_parent", (void **)&r_class_get_parent);
+      res("il2cpp_class_get_name", (void **)&r_class_get_name);
+      const void *par = r_class_get_parent ? r_class_get_parent(klass) : 0;
+      char b1[112], b2[112];
+      f483_cname_buf(klass, b1, sizeof(b1));
+      f483_cname_buf((const Il2CppClass *)par, b2, sizeof(b2));
+      debugPrintf("[f485] fields class=%p \"%s\" iter=%p first=%p nf=%u inst=%d parent=\"%s\" lr=%p\n",
+                  (const void *)klass, b1, iter ? *iter : (void *)1, f,
+                  (unsigned)(r_class_num_fields ? r_class_num_fields(klass) : 0),
+                  r_class_instance_size ? (int)r_class_instance_size(klass) : -1,
+                  par ? b2 : "-", __builtin_return_address(0));
+    }
   }
   return (void *)f;
 }
 
 static int w_field_has_attribute(const void *field, const void *attr) {
   int ret = r_field_has_attr ? r_field_has_attr(field, attr) : 0;
+  if (field && !g_probe467_done) nx_api467_probe();
+  if (field && !r_field_get_name) res("il2cpp_field_get_name", (void **)&r_field_get_name);
   if (field && g_f483_attr_budget > 0) {
     g_f483_attr_budget--;
     const void *par = r_field_parent ? r_field_parent(field) : 0;
@@ -427,6 +468,21 @@ static int w_field_has_attribute(const void *field, const void *attr) {
     debugPrintf("[f483] attr field=%p par=%p name=\"%s\" attr=%p \"%s\" tag=%s -> %d lr=%p\n",
                 field, par, fn ? fn : "?", attr, attr ? an : "(null)", tag,
                 ret, __builtin_return_address(0));
+  }
+  return ret;
+}
+
+static int w_class_has_attribute(const Il2CppClass *klass, const void *attr) {
+  int ret = r_class_has_attr ? r_class_has_attr(klass, attr) : 0;
+  if (!g_probe467_done) nx_api467_probe();
+  if (klass && g_f485_chattr_budget > 0) {
+    g_f485_chattr_budget--;
+    char b1[112], b2[112];
+    res("il2cpp_class_get_name", (void **)&r_class_get_name);
+    f483_cname_buf(klass, b1, sizeof(b1));
+    f483_cname_buf((const Il2CppClass *)attr, b2, sizeof(b2));
+    debugPrintf("[f485] chattr class=\"%s\" attr=\"%s\" -> %d lr=%p\n",
+                b1, b2, ret, __builtin_return_address(0));
   }
   return ret;
 }
@@ -522,6 +578,9 @@ void *nx_api418_track(const char *symbol, void *real) {
   }
   if (!strcmp(symbol, "il2cpp_field_has_attribute")) {
     r_field_has_attr = real; return (void *)w_field_has_attribute;
+  }
+  if (!strcmp(symbol, "il2cpp_class_has_attribute")) {
+    r_class_has_attr = real; return (void *)w_class_has_attribute;
   }
   if (!strcmp(symbol, "il2cpp_field_get_parent")) {
     r_field_parent = real;

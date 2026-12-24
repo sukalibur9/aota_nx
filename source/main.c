@@ -7503,6 +7503,20 @@ __attribute__((used, noinline)) static void nx_lay467_pre(uint64_t ty, uint64_t 
     for (int i = 0; i < 8; i++) d2[i] = *(volatile uint32_t *)(uintptr_t)(p2 + i * 4);
   }
   int full = p1 && size && nx365_readable(p1, (size_t)size);
+  /* #485: name the type entry's runtime-layout pointer (+0x30) and dump the
+   * layout object's first 4 qwords, so a fallback can be told from a short
+   * layout. */
+  uint64_t ent30 = 0, ent38 = 0, l0 = 0, l1 = 0, l2 = 0, l3 = 0;
+  if (types && tidx < 65536u && nx365_readable(types + (uint64_t)tidx * 0xe8u + 0x30u, 16)) {
+    ent30 = *(volatile uint64_t *)(uintptr_t)(types + (uint64_t)tidx * 0xe8u + 0x30u);
+    ent38 = *(volatile uint64_t *)(uintptr_t)(types + (uint64_t)tidx * 0xe8u + 0x38u);
+    if (ent30 && nx365_readable(ent30, 32)) {
+      l0 = *(volatile uint64_t *)(uintptr_t)ent30;
+      l1 = *(volatile uint64_t *)(uintptr_t)(ent30 + 8);
+      l2 = *(volatile uint64_t *)(uintptr_t)(ent30 + 16);
+      l3 = *(volatile uint64_t *)(uintptr_t)(ent30 + 24);
+    }
+  }
   /* #473: name the type descriptor that the reader fell back to. */
   char tname[40] = "?";
   if (ty && t1 && nx365_readable(t1, 1)) {
@@ -7514,12 +7528,15 @@ __attribute__((used, noinline)) static void nx_lay467_pre(uint64_t ty, uint64_t 
     }
     tname[j] = 0;
   }
-  debugPrintf("[lay4672] #%u ty=%p tname=\"%s\" t=[%llx,%llx,%llx,%llx,%llx,%llx,%llx] exp=%llu read=%llu tidx=%u off=%llu size=%llu ftypes=%p f+50=%llx f+10=%llx x25=%llx x23=%llx p1=%p r1=%d full=%d d1=[%08x %08x %08x %08x %08x %08x %08x %08x] p2=%p r2=%d d2=[%08x %08x %08x %08x]\n",
+  debugPrintf("[lay4672] #%u ty=%p tname=\"%s\" t=[%llx,%llx,%llx,%llx,%llx,%llx,%llx] ent30=%llx ent38=%llx lay=[%llx,%llx,%llx,%llx] exp=%llu read=%llu tidx=%u off=%llu size=%llu ftypes=%p f+50=%llx f+10=%llx x25=%llx x23=%llx p1=%p r1=%d full=%d d1=[%08x %08x %08x %08x %08x %08x %08x %08x] p2=%p r2=%d d2=[%08x %08x %08x %08x]\n",
               k, (void *)(uintptr_t)ty, tname,
               (unsigned long long)t0, (unsigned long long)t1,
               (unsigned long long)t2, (unsigned long long)t3,
               (unsigned long long)t4, (unsigned long long)t5,
               (unsigned long long)t6,
+              (unsigned long long)ent30, (unsigned long long)ent38,
+              (unsigned long long)l0, (unsigned long long)l1,
+              (unsigned long long)l2, (unsigned long long)l3,
               (unsigned long long)expect, (unsigned long long)read, tidx,
               (unsigned long long)off, (unsigned long long)size,
               (void *)(uintptr_t)types, (unsigned long long)f5,
