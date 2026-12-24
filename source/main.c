@@ -1723,7 +1723,12 @@ static void *nx_jobsnoop_thread(void *arg) {
            * whole dump when the pause path stopped mid-way; this order keeps
            * the thread list and stacks even if the pause does not return. */
           { extern void diag432_dump_all(FILE *); diag432_dump_all(sf); }
-          { extern void diag434_live_pc(FILE *); diag434_live_pc(sf); }
+          /* #484: #483's snoop.log ends right after this dump, with no [d434]
+           * lines and no creport: diag434_live_pc (pauses main thread and the
+           * PreloadManager thread) never returned.  Fault directly here so the
+           * creport always lands; the pause-based live pc is not worth losing
+           * the fault. */
+          fprintf(sf, "[d432] faulting now (live_pc pause skipped, #484)\n");
           fflush(sf);
         }
         { extern void diag432_fault(unsigned long);
@@ -2586,7 +2591,7 @@ __attribute__((used, noinline)) static int nx_as420_guard(uint64_t dst, uint64_t
   if (!count || (dst && src)) return 0;
   uint64_t n = ++nx_as420_hits;
   if (obj) *(volatile uint32_t *)(obj + 8) = 0;   /* leave the array empty */
-  if (n <= 8 || (n & 63u) == 0u)
+  if (n <= 8 || (n & 1015u) == 0u)
     debugPrintf("[as420] NULL array copy #%llu count=0x%x (%u elems, %u MB) dst=0x%llx "
                 "src=0x%llx obj=0x%llx -> empty\n",
                 (unsigned long long)n, (unsigned)count, (unsigned)count,
@@ -2602,6 +2607,12 @@ __attribute__((naked)) static void nx_tramp_as420(void) {
     "str x30, [sp, #32]\n"
     "ldr w3, [x19, #8]\n"                 /* count the stock instruction loads */
     "mov x2, x19\n"                       /* obj */
+    /* #484: stock memcpy src is the caller's [sp] (loaded by displaced
+     * 0xf3b898), NOT the stale x1 left by il2cpp_array_element_addr (x1 was
+     * set to 0 at 0xf3b888 and never touched).  #483 showed src=0x0 on every
+     * one of 1700+ hits.  Caller sp = our sp + 48 after the push below. */
+    "ldr x9, [sp, #48]\n"
+    "mov x1, x9\n"
     "adrp x16, nx_as420_guard\n"
     "add x16, x16, :lo12:nx_as420_guard\n"
     "blr x16\n"
@@ -7268,6 +7279,9 @@ __attribute__((used, noinline)) static void nx_arc460_pre(uint64_t pm, uint64_t 
               (void *)(uintptr_t)vt, (void *)(uintptr_t)m48);
 }
 __attribute__((used, noinline)) static void nx_arc460_ret(uint64_t slot) {
+  static unsigned rn;
+  unsigned rk = ++rn;
+  if (rk > 160u && (rk & 1023u) != 0u) return;
   uint64_t a = 0, x = 0; uint32_t st = 0; int rok = 0;
   if (slot && nx365_readable(slot, 32)) {
     rok = 1;
