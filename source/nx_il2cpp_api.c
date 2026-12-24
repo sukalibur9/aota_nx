@@ -112,11 +112,46 @@ static const void *g_f483_sf, *g_f483_nonser;
 /* #485: trace the layout builder's class-attribute gate and every class whose
  * fields it enumerates (dedupe per class, no iter==0 restriction). */
 static int (*r_class_has_attr)(const Il2CppClass *, const void *);
-static int g_f485_chattr_budget = 400;
-static int g_f485_fields_budget = 400;
+static int g_f485_chattr_budget = 24;
+static int g_f485_fields_budget = 200;
 static const void *g_f485_seen[512];
 static int g_f485_nseen;
 static int g_probe467_done;
+
+/* #486: #485 showed Unity enumerates the fields of the failing script classes
+ * (Bloom, LimitlessGlitch*, ArtifactsVolume, InputActionAsset, Rewired
+ * HardwareJoystickMap) without dropping any, and that the only class-attribute
+ * query is SharedBetweenAnimatorsAttribute -- but the runtime layout it ends
+ * up with is still short (e.g. ArtifactsVolume: 48 of 308 bytes).  So the
+ * short layout comes from how the layout builder classifies the field TYPES.
+ * This trace wraps the metadata queries the layout builder makes and logs
+ * them for those classes: class flags (TypeAttributes, bit 0x2000 =
+ * Serializable), valuetype/enum/generic/abstract, parent/declaring/element
+ * class, type kind, assignable/subclass checks, field offset/type.  It turns
+ * on at the first query that names one of the failing classes and stops after
+ * 700 lines, so the debug ring (128 KB) keeps the data. */
+static int g_tr486_on;
+static int g_tr486_left = 700;
+static uint32_t (*r_class_get_flags)(const Il2CppClass *);
+static int32_t (*r_class_is_valuetype)(const Il2CppClass *);
+static int32_t (*r_class_is_abstract)(const Il2CppClass *);
+static int32_t (*r_class_is_interface)(const Il2CppClass *);
+static int32_t (*r_class_is_enum)(const Il2CppClass *);
+static int32_t (*r_class_is_generic)(const Il2CppClass *);
+static int32_t (*r_class_is_inflated)(const Il2CppClass *);
+static const Il2CppClass *(*r_class_get_parent486)(const Il2CppClass *);
+static const Il2CppClass *(*r_class_get_element_class)(const Il2CppClass *);
+static const Il2CppClass *(*r_class_from_il2cpp_type)(const void *);
+static const Il2CppClass *(*r_class_from_type)(const void *);
+static const Il2CppClass *(*r_class_get_declaring_type)(const Il2CppClass *);
+static uint32_t (*r_class_get_rank)(const Il2CppClass *);
+static uint32_t (*r_class_get_type_token)(const Il2CppClass *);
+static const void *(*r_class_get_type_fn)(const Il2CppClass *);
+static uint32_t (*r_type_get_attrs)(const void *);
+static int32_t (*r_class_is_assignable_from)(const Il2CppClass *, const Il2CppClass *);
+static int32_t (*r_class_is_subclass_of)(const Il2CppClass *, const Il2CppClass *, int32_t);
+static int32_t (*r_class_has_parent)(const Il2CppClass *, const Il2CppClass *);
+static const void *(*r_field_get_type486)(const void *);
 
 /* #467: probe the runtime Rewired class layouts. */
 static void *res(const char *n, void **slot);
@@ -249,6 +284,218 @@ void nx_api467_probe(void) {
 /* Total lines this file may add to debug.log. The scene load asks for hundreds
  * of classes; a flood would push the useful first hits out of the ring. */
 static int g_budget = 500;
+
+/* ---- #486 layout-type query trace -------------------------------------- */
+static int f486_target(const Il2CppClass *k) {
+  if (!k) return 0;
+  char b[112];
+  f483_cname_buf(k, b, sizeof(b));
+  static const char *keys[] = {
+    "Universal.Bloom", "Limitless", "Glitch", "FronkonGames",
+    "Artifacts", "HardwareJoystickMap", "InputActionAsset",
+    "ControllerDataFiles", NULL };
+  for (int i = 0; keys[i]; i++)
+    if (strstr(b, keys[i])) return 1;
+  return 0;
+}
+static int f486_on(const char *fn, const Il2CppClass *k) {
+  if (!g_tr486_on && k && f486_target(k)) {
+    char b[112];
+    f483_cname_buf(k, b, sizeof(b));
+    g_tr486_on = 1;
+    debugPrintf("[a486] trace ON via %s class=\"%s\"\n", fn, b);
+  }
+  if (g_tr486_on && g_tr486_left > 0) { g_tr486_left--; return 1; }
+  return 0;
+}
+static void f486_cls(const Il2CppClass *k, char *buf, size_t cap) {
+  if (!k) { strcpy(buf, "NULL"); return; }
+  f483_cname_buf(k, buf, cap);
+}
+static void f486_type(const void *t, char *buf, size_t cap) {
+  if (!t) { strcpy(buf, "NULL"); return; }
+  int tt = -1;
+  const char *tn = 0;
+  res("il2cpp_type_get_type", (void **)&r_type_get_type);
+  res("il2cpp_type_get_name", (void **)&r_type_name);
+  if (r_type_get_type) tt = r_type_get_type(t);
+  if (r_type_name) tn = r_type_name(t);
+  if (tn) { strncpy(buf, tn, cap - 1); buf[cap - 1] = 0; }
+  else strcpy(buf, "?");
+  size_t l = strlen(buf);
+  if (l + 12 < cap) {
+    buf[l++] = ' '; buf[l++] = '('; buf[l++] = 't'; buf[l++] = 't';
+    buf[l++] = '='; buf[l++] = '0' + (char)(tt / 10);
+    buf[l++] = '0' + (char)(tt % 10); buf[l++] = ')';
+    buf[l] = 0;
+  }
+}
+#define F486_T(fn, call) \
+  do { \
+    if (f486_on(fn, k)) { \
+      char a[112], b[112]; f486_cls(k, a, sizeof(a)); f486_cls(r, b, sizeof(b)); \
+      debugPrintf("[a486] %s(\"%s\") -> %s\n", fn, a, r ? b : "NULL"); \
+    } \
+  } while (0)
+static const Il2CppClass *w486_get_parent(const Il2CppClass *k) {
+  const Il2CppClass *r = r_class_get_parent486 ? r_class_get_parent486(k) : 0;
+  F486_T("class_get_parent", r);
+  return r;
+}
+static const Il2CppClass *w486_get_element(const Il2CppClass *k) {
+  const Il2CppClass *r = r_class_get_element_class ? r_class_get_element_class(k) : 0;
+  F486_T("class_get_element_class", r);
+  return r;
+}
+static const Il2CppClass *w486_get_declaring(const Il2CppClass *k) {
+  const Il2CppClass *r = r_class_get_declaring_type ? r_class_get_declaring_type(k) : 0;
+  F486_T("class_get_declaring_type", r);
+  return r;
+}
+static const Il2CppClass *w486_from_type(const void *t) {
+  const Il2CppClass *r = r_class_from_il2cpp_type ? r_class_from_il2cpp_type(t) : 0;
+  if (r && f486_on("class_from_il2cpp_type", r)) {
+    char a[112], b[112]; f486_cls(r, a, sizeof(a)); f486_type(t, b, sizeof(b));
+    debugPrintf("[a486] class_from_il2cpp_type(%s) -> %s\n", b, a);
+  } else if (!r && g_tr486_on && g_tr486_left > 0) {
+    char b[112]; f486_type(t, b, sizeof(b)); g_tr486_left--;
+    debugPrintf("[a486] class_from_il2cpp_type(%s) -> NULL\n", b);
+  }
+  return r;
+}
+static const Il2CppClass *w486_class_from_type(const void *t) {
+  const Il2CppClass *r = r_class_from_type ? r_class_from_type(t) : 0;
+  if (g_tr486_on && g_tr486_left > 0) {
+    char a[112], b[112]; g_tr486_left--;
+    f486_cls(r, a, sizeof(a)); f486_type(t, b, sizeof(b));
+    debugPrintf("[a486] class_from_type(%s) -> %s\n", b, r ? a : "NULL");
+  }
+  return r;
+}
+static uint32_t w486_get_flags(const Il2CppClass *k) {
+  uint32_t r = r_class_get_flags ? r_class_get_flags(k) : 0;
+  if (f486_on("class_get_flags", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_get_flags(\"%s\") -> 0x%x (serializable=%d)\n",
+                a, r, (r & 0x2000u) ? 1 : 0);
+  }
+  return r;
+}
+static int32_t w486_is_valuetype(const Il2CppClass *k) {
+  int32_t r = r_class_is_valuetype ? r_class_is_valuetype(k) : 0;
+  if (f486_on("class_is_valuetype", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_is_valuetype(\"%s\") -> %d\n", a, r);
+  }
+  return r;
+}
+static int32_t w486_is_abstract(const Il2CppClass *k) {
+  int32_t r = r_class_is_abstract ? r_class_is_abstract(k) : 0;
+  if (f486_on("class_is_abstract", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_is_abstract(\"%s\") -> %d\n", a, r);
+  }
+  return r;
+}
+static int32_t w486_is_interface(const Il2CppClass *k) {
+  int32_t r = r_class_is_interface ? r_class_is_interface(k) : 0;
+  if (f486_on("class_is_interface", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_is_interface(\"%s\") -> %d\n", a, r);
+  }
+  return r;
+}
+static int32_t w486_is_enum(const Il2CppClass *k) {
+  int32_t r = r_class_is_enum ? r_class_is_enum(k) : 0;
+  if (f486_on("class_is_enum", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_is_enum(\"%s\") -> %d\n", a, r);
+  }
+  return r;
+}
+static int32_t w486_is_generic(const Il2CppClass *k) {
+  int32_t r = r_class_is_generic ? r_class_is_generic(k) : 0;
+  if (f486_on("class_is_generic", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_is_generic(\"%s\") -> %d\n", a, r);
+  }
+  return r;
+}
+static int32_t w486_is_inflated(const Il2CppClass *k) {
+  int32_t r = r_class_is_inflated ? r_class_is_inflated(k) : 0;
+  if (f486_on("class_is_inflated", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_is_inflated(\"%s\") -> %d\n", a, r);
+  }
+  return r;
+}
+static uint32_t w486_get_rank(const Il2CppClass *k) {
+  uint32_t r = r_class_get_rank ? r_class_get_rank(k) : 0;
+  if (f486_on("class_get_rank", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_get_rank(\"%s\") -> %u\n", a, r);
+  }
+  return r;
+}
+static uint32_t w486_get_token(const Il2CppClass *k) {
+  uint32_t r = r_class_get_type_token ? r_class_get_type_token(k) : 0;
+  if (f486_on("class_get_type_token", k)) {
+    char a[112]; f486_cls(k, a, sizeof(a));
+    debugPrintf("[a486] class_get_type_token(\"%s\") -> 0x%x\n", a, r);
+  }
+  return r;
+}
+static const void *w486_get_type(const Il2CppClass *k) {
+  const void *r = r_class_get_type_fn ? r_class_get_type_fn(k) : 0;
+  if (f486_on("class_get_type", k)) {
+    char a[112], b[112]; f486_cls(k, a, sizeof(a)); f486_type(r, b, sizeof(b));
+    debugPrintf("[a486] class_get_type(\"%s\") -> %s\n", a, b);
+  }
+  return r;
+}
+static int32_t w486_type_get_type(const void *t) {
+  int32_t r = r_type_get_type ? r_type_get_type(t) : -1;
+  if (g_tr486_on && g_tr486_left > 0) {
+    char b[112]; g_tr486_left--; f486_type(t, b, sizeof(b));
+    debugPrintf("[a486] type_get_type(%s) -> %d\n", b, r);
+  }
+  return r;
+}
+static uint32_t w486_type_get_attrs(const void *t) {
+  uint32_t r = r_type_get_attrs ? r_type_get_attrs(t) : 0;
+  if (g_tr486_on && g_tr486_left > 0) {
+    char b[112]; g_tr486_left--; f486_type(t, b, sizeof(b));
+    debugPrintf("[a486] type_get_attrs(%s) -> 0x%x\n", b, r);
+  }
+  return r;
+}
+static int32_t w486_is_assignable(const Il2CppClass *a, const Il2CppClass *b) {
+  int32_t r = r_class_is_assignable_from ? r_class_is_assignable_from(a, b) : 0;
+  if (g_tr486_on && g_tr486_left > 0) {
+    char x[112], y[112]; g_tr486_left--;
+    f486_cls(a, x, sizeof(x)); f486_cls(b, y, sizeof(y));
+    debugPrintf("[a486] class_is_assignable_from(\"%s\",\"%s\") -> %d\n", x, y, r);
+  }
+  return r;
+}
+static int32_t w486_is_subclass(const Il2CppClass *a, const Il2CppClass *b, int32_t chk) {
+  int32_t r = r_class_is_subclass_of ? r_class_is_subclass_of(a, b, chk) : 0;
+  if (g_tr486_on && g_tr486_left > 0) {
+    char x[112], y[112]; g_tr486_left--;
+    f486_cls(a, x, sizeof(x)); f486_cls(b, y, sizeof(y));
+    debugPrintf("[a486] class_is_subclass_of(\"%s\",\"%s\",%d) -> %d\n", x, y, chk, r);
+  }
+  return r;
+}
+static int32_t w486_has_parent(const Il2CppClass *a, const Il2CppClass *b) {
+  int32_t r = r_class_has_parent ? r_class_has_parent(a, b) : 0;
+  if (g_tr486_on && g_tr486_left > 0) {
+    char x[112], y[112]; g_tr486_left--;
+    f486_cls(a, x, sizeof(x)); f486_cls(b, y, sizeof(y));
+    debugPrintf("[a486] class_has_parent(\"%s\",\"%s\") -> %d\n", x, y, r);
+  }
+  return r;
+}
 
 /* ---- #424: keep watching after the scene load starts -------------------
  * Why: #423's log has exactly 500 [api418] lines and the LAST one is at line
@@ -446,6 +693,36 @@ static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
                   (unsigned)(r_class_num_fields ? r_class_num_fields(klass) : 0),
                   r_class_instance_size ? (int)r_class_instance_size(klass) : -1,
                   par ? b2 : "-", __builtin_return_address(0));
+      /* #486: while the layout trace is on, dump every field Unity sees for
+       * this class: name, offset, flags, and the field type kind/name. */
+      if ((g_tr486_on || f486_target(klass)) && g_tr486_left > 0) {
+        if (!g_tr486_on) g_tr486_on = 1;
+        res("il2cpp_field_get_type", (void **)&r_field_get_type486);
+        res("il2cpp_field_get_flags", (void **)&r_field_flags);
+        res("il2cpp_field_get_name", (void **)&r_field_get_name);
+        res("il2cpp_field_get_offset", (void **)&r_field_get_offset);
+        res("il2cpp_class_get_flags", (void **)&r_class_get_flags);
+        debugPrintf("[a486] class=\"%s\" flags=0x%x nf=%u inst=%d par=\"%s\"\n",
+                    b1, r_class_get_flags ? r_class_get_flags(klass) : 0,
+                    (unsigned)(r_class_num_fields ? r_class_num_fields(klass) : 0),
+                    r_class_instance_size ? (int)r_class_instance_size(klass) : -1,
+                    par ? b2 : "-");
+        void *it = 0;
+        const void *ff;
+        unsigned k = 0;
+        while (g_tr486_left > 0 && (ff = r_get_fields ? r_get_fields(klass, &it) : 0) != 0 && k < 40) {
+          const char *fn = r_field_get_name ? r_field_get_name(ff) : 0;
+          const void *ft = r_field_get_type486 ? r_field_get_type486(ff) : 0;
+          char tb[112];
+          f486_type(ft, tb, sizeof(tb));
+          g_tr486_left--;
+          debugPrintf("[a486]   f#%u +%u flags=0x%x name=\"%s\" type=\"%s\"\n",
+                      k, (unsigned)(r_field_get_offset ? r_field_get_offset(ff) : 0),
+                      r_field_flags ? (unsigned)r_field_flags(ff) : 0,
+                      fn ? fn : "?", tb);
+          k++;
+        }
+      }
     }
   }
   return (void *)f;
@@ -504,10 +781,11 @@ static int w_field_get_flags(const void *field) {
 
 static const void *w_field_get_type(const void *field) {
   const void *t = 0;
-  {
-    static void *(*real)(const void *);
-    if (!real) res("il2cpp_field_get_type", (void **)&real);
-    if (real) t = real(field);
+  if (!r_field_get_type486) res("il2cpp_field_get_type", (void **)&r_field_get_type486);
+  if (r_field_get_type486) t = r_field_get_type486(field);
+  if (g_tr486_on && g_tr486_left > 0 && field) {
+    char tb[112]; g_tr486_left--; f486_type(t, tb, sizeof(tb));
+    debugPrintf("[a486] field_get_type(%p) -> %s\n", field, tb);
   }
   if (field && t && g_f482_type_budget > 0) {
     const void *par = r_field_parent ? r_field_parent(field) : 0;
@@ -574,13 +852,74 @@ void *nx_api418_track(const char *symbol, void *real) {
     r_field_flags = real; return (void *)w_field_get_flags;
   }
   if (!strcmp(symbol, "il2cpp_field_get_type")) {
-    return (void *)w_field_get_type;
+    r_field_get_type486 = real; return (void *)w_field_get_type;
   }
   if (!strcmp(symbol, "il2cpp_field_has_attribute")) {
     r_field_has_attr = real; return (void *)w_field_has_attribute;
   }
   if (!strcmp(symbol, "il2cpp_class_has_attribute")) {
     r_class_has_attr = real; return (void *)w_class_has_attribute;
+  }
+  /* #486 layout-type query trace (see the g_tr486 block above). */
+  if (!strcmp(symbol, "il2cpp_class_get_flags")) {
+    r_class_get_flags = real; return (void *)w486_get_flags;
+  }
+  if (!strcmp(symbol, "il2cpp_class_is_valuetype")) {
+    r_class_is_valuetype = real; return (void *)w486_is_valuetype;
+  }
+  if (!strcmp(symbol, "il2cpp_class_is_abstract")) {
+    r_class_is_abstract = real; return (void *)w486_is_abstract;
+  }
+  if (!strcmp(symbol, "il2cpp_class_is_interface")) {
+    r_class_is_interface = real; return (void *)w486_is_interface;
+  }
+  if (!strcmp(symbol, "il2cpp_class_is_enum")) {
+    r_class_is_enum = real; return (void *)w486_is_enum;
+  }
+  if (!strcmp(symbol, "il2cpp_class_is_generic")) {
+    r_class_is_generic = real; return (void *)w486_is_generic;
+  }
+  if (!strcmp(symbol, "il2cpp_class_is_inflated")) {
+    r_class_is_inflated = real; return (void *)w486_is_inflated;
+  }
+  if (!strcmp(symbol, "il2cpp_class_get_parent")) {
+    r_class_get_parent486 = real; return (void *)w486_get_parent;
+  }
+  if (!strcmp(symbol, "il2cpp_class_get_element_class")) {
+    r_class_get_element_class = real; return (void *)w486_get_element;
+  }
+  if (!strcmp(symbol, "il2cpp_class_get_declaring_type")) {
+    r_class_get_declaring_type = real; return (void *)w486_get_declaring;
+  }
+  if (!strcmp(symbol, "il2cpp_class_from_il2cpp_type")) {
+    r_class_from_il2cpp_type = real; return (void *)w486_from_type;
+  }
+  if (!strcmp(symbol, "il2cpp_class_from_type")) {
+    r_class_from_type = real; return (void *)w486_class_from_type;
+  }
+  if (!strcmp(symbol, "il2cpp_class_get_rank")) {
+    r_class_get_rank = real; return (void *)w486_get_rank;
+  }
+  if (!strcmp(symbol, "il2cpp_class_get_type_token")) {
+    r_class_get_type_token = real; return (void *)w486_get_token;
+  }
+  if (!strcmp(symbol, "il2cpp_class_get_type")) {
+    r_class_get_type_fn = real; return (void *)w486_get_type;
+  }
+  if (!strcmp(symbol, "il2cpp_type_get_type")) {
+    r_type_get_type = real; return (void *)w486_type_get_type;
+  }
+  if (!strcmp(symbol, "il2cpp_type_get_attrs")) {
+    r_type_get_attrs = real; return (void *)w486_type_get_attrs;
+  }
+  if (!strcmp(symbol, "il2cpp_class_is_assignable_from")) {
+    r_class_is_assignable_from = real; return (void *)w486_is_assignable;
+  }
+  if (!strcmp(symbol, "il2cpp_class_is_subclass_of")) {
+    r_class_is_subclass_of = real; return (void *)w486_is_subclass;
+  }
+  if (!strcmp(symbol, "il2cpp_class_has_parent")) {
+    r_class_has_parent = real; return (void *)w486_has_parent;
   }
   if (!strcmp(symbol, "il2cpp_field_get_parent")) {
     r_field_parent = real;
