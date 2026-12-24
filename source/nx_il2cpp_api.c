@@ -131,7 +131,7 @@ static int g_probe467_done;
  * on at the first query that names one of the failing classes and stops after
  * 700 lines, so the debug ring (128 KB) keeps the data. */
 static int g_tr486_on;
-static int g_tr486_left = 700;
+static int g_tr486_left = 600;
 static uint32_t (*r_class_get_flags)(const Il2CppClass *);
 static int32_t (*r_class_is_valuetype)(const Il2CppClass *);
 static int32_t (*r_class_is_abstract)(const Il2CppClass *);
@@ -293,20 +293,22 @@ static int f486_target(const Il2CppClass *k) {
   static const char *keys[] = {
     "Universal.Bloom", "Limitless", "Glitch", "FronkonGames",
     "Artifacts", "HardwareJoystickMap", "InputActionAsset",
-    "ControllerDataFiles", NULL };
+    "SplitToning", "Tonemapping", "ColorAdjustments",
+    "ChromaticAberration", "LiftGammaGain", "ShadowsMidtonesHighlights",
+    "DepthOfField", NULL };
   for (int i = 0; keys[i]; i++)
     if (strstr(b, keys[i])) return 1;
   return 0;
 }
+/* #487: the trace is armed ONLY from w_class_get_fields for a failing
+ * class (the layout builder's field enumeration), not from metadata queries:
+ * #486 armed during Rewired class init (ControllerDataFiles) and spent the
+ * whole budget there.  Returns 1 when this line should be logged. */
 static int f486_on(const char *fn, const Il2CppClass *k) {
-  if (!g_tr486_on && k && f486_target(k)) {
-    char b[112];
-    f483_cname_buf(k, b, sizeof(b));
-    g_tr486_on = 1;
-    debugPrintf("[a486] trace ON via %s class=\"%s\"\n", fn, b);
-  }
-  if (g_tr486_on && g_tr486_left > 0) { g_tr486_left--; return 1; }
-  return 0;
+  (void)fn; (void)k;
+  if (!g_tr486_on || g_tr486_left <= 0) return 0;
+  g_tr486_left--;
+  return 1;
 }
 static void f486_cls(const Il2CppClass *k, char *buf, size_t cap) {
   if (!k) { strcpy(buf, "NULL"); return; }
@@ -447,9 +449,14 @@ static uint32_t w486_get_token(const Il2CppClass *k) {
 }
 static const void *w486_get_type(const Il2CppClass *k) {
   const void *r = r_class_get_type_fn ? r_class_get_type_fn(k) : 0;
-  if (f486_on("class_get_type", k)) {
+  /* #487: Unity calls this in tight repeats on the same class; log the
+   * first 2 per class only so the budget reaches the layout builder queries. */
+  static const void *last_k; static int rep;
+  if (k == last_k) { rep++; } else { last_k = k; rep = 1; }
+  if (rep <= 2 && f486_on("class_get_type", k)) {
     char a[112], b[112]; f486_cls(k, a, sizeof(a)); f486_type(r, b, sizeof(b));
-    debugPrintf("[a486] class_get_type(\"%s\") -> %s\n", a, b);
+    debugPrintf("[a486] class_get_type(\"%s\") -> %s lr=%p\n", a, b,
+                __builtin_return_address(0));
   }
   return r;
 }
@@ -693,10 +700,15 @@ static void *w_class_get_fields(const Il2CppClass *klass, void **iter) {
                   (unsigned)(r_class_num_fields ? r_class_num_fields(klass) : 0),
                   r_class_instance_size ? (int)r_class_instance_size(klass) : -1,
                   par ? b2 : "-", __builtin_return_address(0));
-      /* #486: while the layout trace is on, dump every field Unity sees for
-       * this class: name, offset, flags, and the field type kind/name. */
+      /* #486/#487: dump every field Unity sees for this class: name, offset,
+       * flags, and the field type kind/name.  #487: arming happens HERE (the
+       * layout builder's field enumeration of a failing class), not on any
+       * metadata query. */
       if ((g_tr486_on || f486_target(klass)) && g_tr486_left > 0) {
-        if (!g_tr486_on) g_tr486_on = 1;
+        if (!g_tr486_on) {
+          g_tr486_on = 1;
+          debugPrintf("[a486] trace ON via class_get_fields class=\"%s\"\n", b1);
+        }
         res("il2cpp_field_get_type", (void **)&r_field_get_type486);
         res("il2cpp_field_get_flags", (void **)&r_field_flags);
         res("il2cpp_field_get_name", (void **)&r_field_get_name);
