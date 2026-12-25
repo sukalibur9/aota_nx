@@ -4345,6 +4345,43 @@ int mprotect_fake(void *addr, size_t len, int prot) {
                   addr, len >> 10, prot, in_arena, rw_n, rw_b >> 20, none_n, none_b >> 20, oth_n,
                   (ssize_t)(rw_b - none_b) >> 20);
   }
+  /* #492: mprotect on a heap-backed fallback block. #491: the four 320 MB
+   * reserves that did not fit the OC windows became 256 MB newlib blocks
+   * (1024 MB of heap), while every OC-hosted reserve only ever received one
+   * 64 MB mprotect-rw at its base ([oc371] #5..#18). mprotect on fallback
+   * blocks was a silent no-op, so log the real commit pattern here: if these
+   * blocks also only get their first 64 MB protected, #493 can stop spending
+   * the full 256 MB heap on each of them. */
+  {
+    size_t off = 0, blen = 0;
+    int bi = -1;
+    {
+      int nfb = __atomic_load_n(&g_fb_n, __ATOMIC_ACQUIRE);
+      for (int i = 0; i < nfb && i < MMAP_FALLBACK_MAX; i++) {
+        uint8_t *b = g_fb[i].ptr;
+        size_t l = __atomic_load_n(&g_fb[i].len, __ATOMIC_ACQUIRE);
+        if (b && l && (uint8_t *)addr >= b && (uint8_t *)addr < b + l) {
+          bi = i; off = (size_t)((uint8_t *)addr - b); blen = l; break;
+        }
+      }
+    }
+    if (bi >= 0) {
+      static unsigned mp492_n = 0;
+      static size_t mp492_max[MMAP_FALLBACK_MAX];
+      unsigned n = ++mp492_n;
+      int show = (n <= 48u || (n & 127u) == 0u);
+      if (show)
+        debugPrintf("[mp492] #%u block=%d +%u KB len=%u KB prot=0x%x (block %u MB) lr=%p\n",
+                    n, bi, (unsigned)(off >> 10), (unsigned)(len >> 10), (unsigned)prot,
+                    (unsigned)(blen >> 20), __builtin_return_address(0));
+      if (bi < MMAP_FALLBACK_MAX && off + len > mp492_max[bi]) {
+        mp492_max[bi] = off + len;
+        if (show)
+          debugPrintf("[mp492] block=%d highest protected now %u KB of %u KB\n",
+                      bi, (unsigned)(mp492_max[bi] >> 10), (unsigned)(blen >> 10));
+      }
+    }
+  }
   /* Build #126: protection changes inside a phantom tail are no-ops --
    * nothing is bitmap-reserved there, and committing would alias pool
    * pages over whatever reservation later reused the slack. */
