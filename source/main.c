@@ -2562,6 +2562,111 @@ static void nx_as401_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #491: the same desynced-stream garbage count, at the 24-byte vector
+ * reader (libunity+0xf3f85c).
+ *
+ * runs/b490log (xdraw.log):
+ *   [xd] faulting thread tid=1864 (Loading.PreloadManager)
+ *   [xd] desc=0x101 pc=aota_nx+0x943bc8 far=0 esr=92000045
+ *   [xd] lr=libunity.so+0xf3f8b4
+ *   [xd] x0=0 x1=0 x2=0x5e8000000
+ * pc = aota_nx+0x943bc8 = memset+0x88 (`str q0,[x0]` with x0=0); lr is right
+ * after `bl 0x73bb28` at 0xf3f8b0. 0xf3f85c reads a 4-byte count from its
+ * stream (`ldr w8,[x8]` / `ldr w8,[sp,#12]`) then:
+ *   0xf3f8a4: sxtw x1,w8; mov x0,x20; mov w2,#1; bl 0x73bb28
+ * 0x73bb28 is the grow helper for 24-byte-element vectors. It stores the new
+ * count, then tail-calls memset(base+old*24, 0, (new-old)*24). With the count
+ * read as 0x3f000000 (1.06e9 elements -> 25 GB, x2=0x5e8000000), the grow fails
+ * (base stays NULL) and memset(NULL) faults. Same trigger as #400/#401: a
+ * `different serialization layout` object leaves the stream one object out of
+ * step (248 such warnings in #490, plus 1 corrupted sharedassets0.assets).
+ * #401's 0xf3b900 hook cannot see this site (different helper, 0x73bb28 vs
+ * 0x5a31a8). Guard: counts >= 16M elements (384 MB of 24-byte items) are
+ * treated as garbage -- log stream/dst/count, store 0 into the vector count
+ * [x20+16] so the stock loop at 0xf3f8b4 (ldr x8,[x20,#16]; cbz) returns, and
+ * skip the resize. Ordinary counts replay the four displaced words unchanged.
+ * Verify-first: the four words at 0xf3f8a4 are compared before patching.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_as491_cont;   /* -> libunity+0xf3f8b4 */
+volatile uint64_t nx_as491_resize;     /* -> libunity+0x73bb28 */
+__attribute__((used)) static uint64_t nx_as491_hits;
+__attribute__((used, noinline)) static void nx_as491_bad(uint64_t stream, uint64_t dst,
+                                                         uint32_t count, uint64_t lr) {
+  uint64_t n = ++nx_as491_hits;
+  if (n > 8 && (n & 63u) != 0u) return;
+  uint64_t f0 = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 0;
+  nx_as401_rd(stream + 0x00, &f0); nx_as401_rd(stream + 0x08, &f1);
+  nx_as401_rd(stream + 0x10, &f2); nx_as401_rd(stream + 0x18, &f3);
+  nx_as401_rd(stream + 0x20, &f4); nx_as401_rd(stream + 0x28, &f5);
+  nx_as401_rd(stream + 0x30, &f6); nx_as401_rd(stream + 0x38, &f7);
+  debugPrintf("[as491] implausible 24B-vector count #%llu count=0x%x (%u elems, %u MB) "
+              "stream=0x%llx dst=0x%llx lr=0x%llx -> empty\n",
+              (unsigned long long)n, (unsigned)count, (unsigned)count,
+              (unsigned)(((uint64_t)count * 24u) >> 20),
+              (unsigned long long)stream, (unsigned long long)dst,
+              (unsigned long long)lr);
+  debugPrintf("[as491] stream+00=0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
+              (unsigned long long)f0, (unsigned long long)f1, (unsigned long long)f2,
+              (unsigned long long)f3, (unsigned long long)f4, (unsigned long long)f5,
+              (unsigned long long)f6, (unsigned long long)f7);
+}
+__attribute__((naked)) static void nx_tramp_as491(void) {
+  __asm__ volatile(
+    "mov w9, #0x01000000\n"              /* 16M elements = 384 MB of 24-byte items */
+    "cmp w8, w9\n"
+    "b.hs 2f\n"                           /* implausible count: do not resize */
+    "sxtw x1, w8\n"                       /* displaced stock 0xf3f8a4 */
+    "mov x0, x20\n"                       /* displaced stock 0xf3f8a8 */
+    "mov w2, #1\n"                        /* displaced stock 0xf3f8ac */
+    "stp x30, x0, [sp, #-16]!\n"
+    "adrp x16, nx_as491_resize\n"
+    "ldr x16, [x16, :lo12:nx_as491_resize]\n"
+    "blr x16\n"                           /* displaced stock 0xf3f8b0 */
+    "ldp x30, x0, [sp], #16\n"
+    "b 3f\n"
+    "2:\n"
+    "str wzr, [x20, #16]\n"               /* vector stays empty; stock cbz returns */
+    "stp x19, x30, [sp, #-16]!\n"
+    "mov x0, x19\n"                       /* stream */
+    "mov x1, x20\n"                       /* destination vector */
+    "mov w2, w8\n"                        /* count */
+    "mov x3, x30\n"                       /* caller lr */
+    "adrp x16, nx_as491_bad\n"
+    "add x16, x16, :lo12:nx_as491_bad\n"
+    "blr x16\n"
+    "ldp x19, x30, [sp], #16\n"
+    "3:\n"
+    "adrp x16, nx_ret_as491_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_as491_cont]\n"
+    "br x16\n"                            /* -> 0xf3f8b4, ldr x8,[x20,#16]; cbz */
+  );
+}
+#define NX_AS491_VA 0xf3f8a4u
+static void nx_as491_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x93407d01u, 0xaa1403e0u, 0x52800022u, 0x97dff09eu };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_AS491_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[as491] SKIP: 24B-vector count read mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_as491_cont = ub + 0xf3f8b4u;
+  nx_as491_resize = ub + 0x73bb28u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_as491,
+    (uint32_t)((uintptr_t)nx_tramp_as491 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_AS491_VA), patch, sizeof patch);
+  debugPrintf("[as491] hooked 24B-vector count read @ %p -> tramp %p cont %p resize %p\n",
+              (void *)(ub + NX_AS491_VA), (void *)nx_tramp_as491,
+              (void *)nx_ret_as491_cont, (void *)nx_as491_resize);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #420: a NULL array copy inside the stream reader (0xf3b7f0).
  *
  * runs/b419 (xdraw.log):
@@ -7974,6 +8079,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_bs366_install(ub);      /* Build #366: NULL behaviour object is not dereferenced */
   nx_bs399_install(ub);      /* #399: negative script index in the layout bitmap */
   nx_as401_install(ub);      /* #401: 7 GB array count from a desynced stream */
+  nx_as491_install(ub);      /* #491: 25 GB 24-byte-vector count from a desynced stream */
   nx_as420_install(ub);      /* #420: memcpy from a NULL array in 0xf3b7f0 */
   nx_sc421_install(ub);      /* #421: who asks for a class and gets NULL */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
