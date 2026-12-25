@@ -192,7 +192,12 @@ static void log_flusher_main(void *arg) {
   (void)arg;
   int ticks = 0;
   for (;;) {
+    /* #489: stages 5/6 around the loop: 6 = about to drain, 5 = drain done /
+     * sleeping.  If fl= stays 2 after a short write, the flusher stopped
+     * between write() returning and the next loop iteration. */
+    g_log_stage = 6;
     log_drain_once();
+    g_log_stage = 5;
     /* #329: a write into the fs devoptab is NOT on the SD card. Test #328's log
      * tail is therefore ambiguous: lines written a second before the freeze can
      * still be sitting in the FAT cache, so "last line" may be far behind "last
@@ -261,6 +266,51 @@ unsigned long log_dropped_lines(void) {
   return (unsigned long)g_log_dropped;
 #else
   return 0;
+#endif
+}
+
+unsigned long log_ring_pending(void) {
+#if DEBUG_LOG
+  u32 h = g_ring_head, t = g_ring_tail;
+  return (unsigned long)(u32)(h - t);
+#else
+  return 0;
+#endif
+}
+
+void log_dump_pending(FILE *sf) {
+#if DEBUG_LOG
+  if (!sf) return;
+  static char pend[LOGRING_SIZE];
+  u32 t = 0, h = 0, n = 0;
+  unsigned stage = g_log_stage;
+  long last = g_log_last_write;
+  int got = 0;
+  for (int i = 0; i < 100 && !got; i++) {
+    if (cas_trylock(&g_log_lock)) { got = 1; break; }
+    svcSleepThread(0);
+  }
+  if (!got) {
+    fprintf(sf, "[logpend] lock busy -- pending tail not dumped\n");
+    fflush(sf);
+    return;
+  }
+  t = g_ring_tail; h = g_ring_head; n = h - t;
+  if (n > LOGRING_SIZE) n = LOGRING_SIZE;
+  if (n) {
+    u32 off = t % LOGRING_SIZE, first = LOGRING_SIZE - off;
+    if (first > n) first = n;
+    memcpy(pend, g_ring + off, first);
+    if (n > first) memcpy(pend + first, g_ring, n - first);
+  }
+  cas_unlock(&g_log_lock);
+  fprintf(sf, "[logpend] head=%u tail=%u pending=%u fl_stage=%u fl_last=%ld -- begin\n",
+          h, t, n, stage, last);
+  if (n) fwrite(pend, 1, n, sf);
+  fprintf(sf, "\n[logpend] ---- end pending %u bytes ----\n", n);
+  fflush(sf);
+#else
+  (void)sf;
 #endif
 }
 

@@ -10,6 +10,7 @@
 #define __UTIL_H__
 
 #include <stdint.h>
+#include <stdio.h>
 
 int debugPrintf(char *text, ...);
 
@@ -49,6 +50,13 @@ int retm1(void);
 unsigned long log_flush_seq(void);
 unsigned long log_ring_queued(void);
 unsigned long log_dropped_lines(void);
+/* #489: bytes still queued in the ring (head - tail). #486-#488 all froze
+ * with 20-36 KB queued and fl=2,<short> frozen: debug.log on the SD card is
+ * missing the tail of the run where the freeze actually happened. */
+unsigned long log_ring_pending(void);
+/* #489: dump the queued tail to an already-open stream (snoop.log, written by
+ * the d432 thread that survives the freeze) so the lost lines are recovered. */
+void log_dump_pending(FILE *sf);
 
 /* #431: flusher stage + last write() return, read by the snoop thread (the one
  * channel that survives a wedged debug.log). */

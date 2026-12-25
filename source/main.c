@@ -1723,6 +1723,11 @@ static void *nx_jobsnoop_thread(void *arg) {
                   (unsigned long long)nx_push_count,
                   (unsigned long long)nx_complete_count, heap_used, heap_free,
                   log_ring_queued(), log_flush_seq(), log_dropped_lines());
+          /* #489: the debug.log flusher stopped before the freeze in #486-#488
+           * (fl=2,<short> frozen, 20-36 KB queued, drop=0), so the tail of the
+           * run is still in the RAM ring.  Copy it to snoop.log, which this
+           * thread can still write. */
+          { extern void log_dump_pending(FILE *); log_dump_pending(sf); }
           /* #472: write the pause-free dump FIRST (pure RAM reads, cannot
            * wedge), then the live pc sample (pauses main).  #437 lost the
            * whole dump when the pause path stopped mid-way; this order keeps
@@ -1748,7 +1753,7 @@ static void *nx_jobsnoop_thread(void *arg) {
     extern unsigned long fx433_poll_iterations(void);
     extern unsigned long fx433_slow_iterations(void);
     if (sf) {
-      fprintf(sf, "[snoop] qptr=%p flag=%u count=%d js2=%p q0=%llx pools=%p/%p/%p impl=%p stop=%d s128=%llx s192=%llx push=%llu sched=%llu compl=%llu wunlock=%u start251=%u w183=%u lspin=%u lmtx=%p ltid=%u l274id=%u l274tp=%u u277tp=%u n280=%u lrsmp=%s pcs=%s audst=%d audq=%u heap=%u/%u marena=%u/%u/%u cpumask=%x %s fl=%u,%ld poll=%lu slow=%lu drop=%lu\n",
+      fprintf(sf, "[snoop] qptr=%p flag=%u count=%d js2=%p q0=%llx pools=%p/%p/%p impl=%p stop=%d s128=%llx s192=%llx push=%llu sched=%llu compl=%llu wunlock=%u start251=%u w183=%u lspin=%u lmtx=%p ltid=%u l274id=%u l274tp=%u u277tp=%u n280=%u lrsmp=%s pcs=%s audst=%d audq=%u heap=%u/%u marena=%u/%u/%u cpumask=%x %s fl=%u,%ld poll=%lu slow=%lu drop=%lu pend=%lu\n",
               qptr, flag, (int)count, js2,
               (unsigned long long)q0, pool0, pool1, pool2, impl, stop,
               (unsigned long long)s128, (unsigned long long)s192,
@@ -1756,7 +1761,8 @@ static void *nx_jobsnoop_thread(void *arg) {
               (unsigned long long)nx_sched_count,
               (unsigned long long)nx_complete_count,
               waiter188_unlock_n, start251_n, worker183_n, waiter220_n, (void *)waiter220_last_mtx, waiter220_last_tid, lock274_fires_id, lock274_fires_tp, unlock277_fires_tp, lock280_null_n, lrsmp, pcs, audst, (unsigned)audq, heap_used, heap_free, marena_used, marena_free, marena_spill,               (unsigned)cpumask, lb431, fl431st, fl431last,
-              fx433_poll_iterations(), fx433_slow_iterations(), log_dropped_lines());
+              fx433_poll_iterations(), fx433_slow_iterations(), log_dropped_lines(),
+              log_ring_pending());
       fflush(sf);
       /* #310: failed svcArbitrateLock records (bss, written by the lock
        * tramp without any I/O) are printed here, on this thread, which has
