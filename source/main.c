@@ -1708,16 +1708,21 @@ static void *nx_jobsnoop_thread(void *arg) {
        * no creport were written.  same432 >= 3 (~15 s of TOTAL producer
        * silence, not just an unmoving frame) is already the wall; fire there
        * so the dump + live pc + creport land while the freeze still holds. */
-      if (!fired432 && ((fr == 1 && (same432 >= 3 || framelo432 >= 4)) ||
+      /* #488: #486/#487 were killed at frame=1 after only ~20 s (4 snoop
+       * cycles) while the main thread was still loading (last logged work:
+       * InputSystem.InputActionState; creport main PC libunity+0xe344c4).
+       * #485 reached the layout-mismatch warnings only after ~20 s.  Give
+       * frame 1 up to 40 s (8 cycles) before the freeze dump/fault. */
+      if (!fired432 && ((fr == 1 && (same432 >= 6 || framelo432 >= 8)) ||
                         (fr <= 0 && (same432 >= 4 || framelo432 >= 4)))) {
         fired432 = 1;
         if (sf) {
           fprintf(sf, "[d432] FROZEN: frame=%d same_sig=%d frame_still=%d "
-                      "count=%d push=%llu compl=%llu heap=%u/%u ring=%lu flush=%lu\n",
+                      "count=%d push=%llu compl=%llu heap=%u/%u ring=%lu flush=%lu drop=%lu\n",
                   fr, same432, framelo432, (int)count,
                   (unsigned long long)nx_push_count,
                   (unsigned long long)nx_complete_count, heap_used, heap_free,
-                  log_ring_queued(), log_flush_seq());
+                  log_ring_queued(), log_flush_seq(), log_dropped_lines());
           /* #472: write the pause-free dump FIRST (pure RAM reads, cannot
            * wedge), then the live pc sample (pauses main).  #437 lost the
            * whole dump when the pause path stopped mid-way; this order keeps
@@ -1743,7 +1748,7 @@ static void *nx_jobsnoop_thread(void *arg) {
     extern unsigned long fx433_poll_iterations(void);
     extern unsigned long fx433_slow_iterations(void);
     if (sf) {
-      fprintf(sf, "[snoop] qptr=%p flag=%u count=%d js2=%p q0=%llx pools=%p/%p/%p impl=%p stop=%d s128=%llx s192=%llx push=%llu sched=%llu compl=%llu wunlock=%u start251=%u w183=%u lspin=%u lmtx=%p ltid=%u l274id=%u l274tp=%u u277tp=%u n280=%u lrsmp=%s pcs=%s audst=%d audq=%u heap=%u/%u marena=%u/%u/%u cpumask=%x %s fl=%u,%ld poll=%lu slow=%lu\n",
+      fprintf(sf, "[snoop] qptr=%p flag=%u count=%d js2=%p q0=%llx pools=%p/%p/%p impl=%p stop=%d s128=%llx s192=%llx push=%llu sched=%llu compl=%llu wunlock=%u start251=%u w183=%u lspin=%u lmtx=%p ltid=%u l274id=%u l274tp=%u u277tp=%u n280=%u lrsmp=%s pcs=%s audst=%d audq=%u heap=%u/%u marena=%u/%u/%u cpumask=%x %s fl=%u,%ld poll=%lu slow=%lu drop=%lu\n",
               qptr, flag, (int)count, js2,
               (unsigned long long)q0, pool0, pool1, pool2, impl, stop,
               (unsigned long long)s128, (unsigned long long)s192,
@@ -1751,7 +1756,7 @@ static void *nx_jobsnoop_thread(void *arg) {
               (unsigned long long)nx_sched_count,
               (unsigned long long)nx_complete_count,
               waiter188_unlock_n, start251_n, worker183_n, waiter220_n, (void *)waiter220_last_mtx, waiter220_last_tid, lock274_fires_id, lock274_fires_tp, unlock277_fires_tp, lock280_null_n, lrsmp, pcs, audst, (unsigned)audq, heap_used, heap_free, marena_used, marena_free, marena_spill,               (unsigned)cpumask, lb431, fl431st, fl431last,
-              fx433_poll_iterations(), fx433_slow_iterations());
+              fx433_poll_iterations(), fx433_slow_iterations(), log_dropped_lines());
       fflush(sf);
       /* #310: failed svcArbitrateLock records (bss, written by the lock
        * tramp without any I/O) are printed here, on this thread, which has

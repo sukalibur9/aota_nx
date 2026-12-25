@@ -108,7 +108,10 @@ int debugLogFd(void) { return log_fd_open(); }
  * memcpy (a few microseconds, no fs request inside), and never blocks on it:
  * a lock that cannot be taken within 100 yields just counts a dropped line. */
 #if DEBUG_LOG
-#define LOGRING_SIZE (1u << 17)   /* 128 KB of queued lines */
+/* #488: #487 lost the [a486] layout trace, the 27 serialization-layout
+ * warnings and all SHORT#/lay4672 lines during the load burst; the 128 KB
+ * ring was full (drops are silent).  512 KB keeps a full trace burst. */
+#define LOGRING_SIZE (1u << 19)   /* 512 KB of queued lines */
 
 static char g_ring[LOGRING_SIZE];
 static u32  g_ring_head;          /* bytes ever queued (mod LOGRING_SIZE) */
