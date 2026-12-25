@@ -3561,7 +3561,7 @@ int mva_aliases(const void *p, size_t len) {
   return 0;
 }
 
-static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offset) {
+static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offset, const void *caller) {
   const size_t len = (length + MMAP_PAGE - 1) & ~(size_t)(MMAP_PAGE - 1);
   /* #404: stage trace for the maps that fail/stall. #403 ended inside this
    * function for the 105 MB libil2cpp.so map without printing any of its later
@@ -3639,9 +3639,9 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     mem340_heap_detail(&hob, &hkc);
     if (fi <= 12u || (fi & 63u) == 0u)
       debugPrintf("[fb316] memalign FAILED: %u KB (alloc %u KB) heap %u/%u MB, free-chunks %u "
-                  "top-chunk %u KB, blocks %d/%u MB (#%u)\n",
+                  "top-chunk %u KB, blocks %d/%u MB, lr=%p (#%u)\n",
                   (unsigned)(length >> 10), (unsigned)(alloc >> 10), hu, hf, hob, hkc,
-                  g_fb_n, (unsigned)(g_fb_bytes >> 20), fi);
+                  g_fb_n, (unsigned)(g_fb_bytes >> 20), caller, fi);
     return NULL;
   }
   /* #363: refuse a block that sits on VA a live fallback block or a phantom
@@ -3686,11 +3686,20 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     for (int i = 0; i < nheld; i++) free(held[i]);   /* only after `best` is held */
     if (best != q) free(q);
     q = best; alloc = best_alloc; aligned = best_aligned;
-    static unsigned mva_n = 0;
-    if (mva_n++ < 12)
-      debugPrintf("[mva369] fallback %u KB was on an aliased range -- %s at %p (%u KB)\n",
-                  (unsigned)(length >> 10), placed ? "re-placed" : "LAST RESORT still aliased",
-                  q, (unsigned)(alloc >> 10));
+    static unsigned mva_n = 0, mva_last_n = 0;
+    if (placed) {
+      if (mva_n++ < 12)
+        debugPrintf("[mva369] fallback %u KB was on an aliased range -- re-placed at %p (%u KB) lr=%p\n",
+                    (unsigned)(length >> 10), q, (unsigned)(alloc >> 10), caller);
+    } else {
+      /* #489: this LAST RESORT line was hidden behind the 12-line cap whenever
+       * many re-placements had already happened, yet it is the one that says an
+       * OVERLAP is coming. Always name the first 32 and every 64th. */
+      unsigned n = ++mva_last_n;
+      if (n <= 32u || (n & 63u) == 0u)
+        debugPrintf("[mva369] fallback %u KB LAST RESORT still aliased at %p (%u KB) lr=%p (n=%u)\n",
+                    (unsigned)(length >> 10), q, (unsigned)(alloc >> 10), caller, n);
+    }
   }
   if (t404 && t404_n <= 24)
     debugPrintf("[mm404] alloc asked %u KB -> %u KB @ %p (align %d)\n",
@@ -3961,6 +3970,36 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
   (void)addr; (void)prot;
   if (length == 0) length = 1;
 
+  /* #490: name the call site of big RW anonymous maps. #489 showed a 16 MB RW
+   * anon map repeated 23040 times (13 served, then `[fb316] memalign FAILED`)
+   * right before the allocation-NULL crash, and nothing said whether the loop
+   * lives in libunity (asset retry / dynamic heap) or libil2cpp (GC expand).
+   * `lr` is the return address inside the caller library. */
+  if (!(flags & BIONIC_MAP_FIXED) && prot != BIONIC_PROT_NONE &&
+      (flags & BIONIC_MAP_ANONYMOUS) && length >= ((size_t)4 << 20)) {
+    static struct { void *lr; unsigned n; } rwt[8];
+    static unsigned rw_more;
+    const void *lr = __builtin_return_address(0);
+    int i, slot = -1;
+    for (i = 0; i < 8; i++) {
+      if (rwt[i].lr == lr) { slot = i; break; }
+      if (!rwt[i].lr && slot < 0) slot = i;
+    }
+    if (slot >= 0) {
+      unsigned n = ++rwt[slot].n;
+      if (n == 1u)
+        rwt[slot].lr = (void *)lr;
+      if (n <= 2u || (n & 63u) == 0u)
+        debugPrintf("[rwmap490] %u KB anon RW lr=%p n=%u\n",
+                    (unsigned)(length >> 10), lr, n);
+    } else {
+      unsigned n = ++rw_more;
+      if (n <= 8u || (n & 63u) == 0u)
+        debugPrintf("[rwmap490] %u KB anon RW lr=%p other n=%u\n",
+                    (unsigned)(length >> 10), lr, n);
+    }
+  }
+
   /* #331: name a large file map BEFORE any arena work or the file read, so the
    * last line of a run that dies inside the map (global-metadata.dat is 15 MB
    * and is mapped right after its open+dup) says whether it was attempted. */
@@ -4133,7 +4172,7 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
     // heap regardless of size -- il2cpp's resource-extraction maps can exceed 64MB,
     // and rejecting them is what NULL-derefs the engine. Only a genuinely huge map
     // (> newlib free) will fail, and we log that distinctly.
-    void *q = mmap_fallback(length, prot, flags, fd, offset);
+    void *q = mmap_fallback(length, prot, flags, fd, offset, __builtin_return_address(0));
     if (q) {
       if (c288q) __atomic_add_fetch(&g_c288_fb, 1, __ATOMIC_RELAXED);   /* #288 census */
       ledger_add(q, length, "fallback");

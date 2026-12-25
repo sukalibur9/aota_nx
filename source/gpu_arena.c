@@ -428,18 +428,34 @@ int mva_aliases(const void *p, size_t len);
 static void *mva_guard(void *p, size_t al, size_t sz, int use_memalign) {
   if (!p || sz < ((size_t)1 << 20) || !mva_aliases(p, sz)) return p;
   void *best = p;
+  int clean = 0;
+  /* #490: test the whole grown block (want), not just `sz`: the old check let a
+   * grown candidate pass while its tail still sat on a live reserve. */
   for (int k = 1; k <= 6; k++) {
+    size_t want = sz + ((size_t)k << 21) + 8;
     void *nq = use_memalign
-      ? __real_memalign(al ? al : 8, sz + ((size_t)k << 21) + 8)
-      : __real_malloc(sz + ((size_t)k << 21) + 8);
+      ? __real_memalign(al ? al : 8, want)
+      : __real_malloc(want);
     if (!nq) break;
     if (best != p) __real_free(best);
     best = nq;
-    if (!mva_aliases(best, sz)) break;
+    if (!mva_aliases(best, want)) { clean = 1; break; }
   }
   if (best != p) __real_free(p);
-  debugPrintf("[mva363] %s %u KB was on an aliased range -- moved to %p\n",
-              use_memalign ? "memalign" : "malloc", (unsigned)(sz >> 10), best);
+  if (clean) {
+    debugPrintf("[mva363] %s %u KB was on an aliased range -- moved to %p\n",
+                use_memalign ? "memalign" : "malloc", (unsigned)(sz >> 10), best);
+  } else {
+    /* #489: when every retry was aliased too (or none could be allocated) the
+     * old code still said "moved to" and returned that aliased chunk silently.
+     * That is what produced the 3 `[mmap] !!! OVERLAP` fallbacks at the end of
+     * #489. Keep returning `best` (failing here is worse) but say LAST RESORT. */
+    static unsigned last_n = 0;
+    unsigned n = ++last_n;
+    if (n <= 24u || (n & 63u) == 0u)
+      debugPrintf("[mva363] %s %u KB STILL ALIASED after retries -- LAST RESORT at %p (n=%u)\n",
+                  use_memalign ? "memalign" : "malloc", (unsigned)(sz >> 10), best, n);
+  }
   return best;
 }
 
