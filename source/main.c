@@ -1650,6 +1650,10 @@ static void *nx_jobsnoop_thread(void *arg) {
      * silent death could not be tied to heap exhaustion. */
     unsigned heap_used = 0, heap_free = 0;
     mem287_heap_mb(&heap_used, &heap_free);
+    /* #494: main-thread il2cpp API counters (progress even when heap is flat). */
+    unsigned a424_scene = 0, a424_img = 0;
+    { extern void nx_api424_counts(unsigned *, unsigned *);
+      nx_api424_counts(&a424_scene, &a424_img); }
     /* Build #290: mmap-arena usage on the lossless snoop line (see
      * mem290_arena_snap). Test #289 lost all [mem150] lines, so the
      * arena used/free/spill numbers were unanswerable. */
@@ -1671,12 +1675,17 @@ static void *nx_jobsnoop_thread(void *arg) {
      * heap + produced/flushed bytes are read from RAM only, so this test keeps
      * working after the fs path dies. */
     {
-      uint64_t s = ((uint64_t)(unsigned)diag_frame_now() << 56) ^
-                   ((uint64_t)(unsigned)count << 44) ^
-                   (nx_push_count << 36) ^ (nx_complete_count << 28) ^
-                   ((uint64_t)heap_used << 12) ^
-                   (uint64_t)(log_ring_queued() & 0xfffull) ^
-                   ((uint64_t)(log_flush_seq() & 0x7ffull) << 1);
+      /* #494: ring/flush were in this signature and the shim's own futex log
+       * spam changed them every cycle, so same_sig was always 0 in #493 and
+       * only frame_still fired. The signature is now frame / job counters /
+       * heap / main-thread il2cpp API counters only. */
+      uint64_t s = (uint64_t)(unsigned)diag_frame_now() * 0x9e3779b97f4a7c15ull;
+      s ^= (uint64_t)(unsigned)count * 0xc2b2ae3d27d4eb4full;
+      s ^= (nx_push_count & 0xffffffffull) * 0x165667b19e3779f9ull;
+      s ^= (nx_complete_count & 0xffffffffull) * 0x85ebca77c2b2ae63ull;
+      s ^= (uint64_t)heap_used * 0x27d4eb2f165667c5ull;
+      s ^= (uint64_t)a424_scene * 0x94d049bb133111ebull;
+      s ^= (uint64_t)a424_img * 0xbf58476d1ce4e5b9ull;
       int fr = diag_frame_now();
       if (fr == last_frame432) framelo432++; else { framelo432 = 0; last_frame432 = fr; }
       if (s == sig432) same432++; else { same432 = 0; sig432 = s; }
@@ -1713,7 +1722,12 @@ static void *nx_jobsnoop_thread(void *arg) {
        * InputSystem.InputActionState; creport main PC libunity+0xe344c4).
        * #485 reached the layout-mismatch warnings only after ~20 s.  Give
        * frame 1 up to 40 s (8 cycles) before the freeze dump/fault. */
-      if (!fired432 && ((fr == 1 && (same432 >= 6 || framelo432 >= 8)) ||
+      /* #494: #493 showed the main thread was still resolving classes during
+       * frame 1 (#99..#112 in the ring) when #488's 40 s frame_still killed it;
+       * same_sig was useless because ring/flush churned. Frame 1 now gets 60 s
+       * of truly flat progress (same432 >= 12) or 120 s of unmoving frame
+       * (framelo432 >= 24); the 45 s stall catcher stays as a backstop. */
+      if (!fired432 && ((fr == 1 && (same432 >= 12 || framelo432 >= 24)) ||
                         (fr <= 0 && (same432 >= 4 || framelo432 >= 4)))) {
         fired432 = 1;
         if (sf) {
@@ -1763,6 +1777,10 @@ static void *nx_jobsnoop_thread(void *arg) {
               waiter188_unlock_n, start251_n, worker183_n, waiter220_n, (void *)waiter220_last_mtx, waiter220_last_tid, lock274_fires_id, lock274_fires_tp, unlock277_fires_tp, lock280_null_n, lrsmp, pcs, audst, (unsigned)audq, heap_used, heap_free, marena_used, marena_free, marena_spill,               (unsigned)cpumask, lb431, fl431st, fl431last,
               fx433_poll_iterations(), fx433_slow_iterations(), log_dropped_lines(),
               log_ring_pending());
+      fprintf(sf, "[d494] api424 scene=%u img=%u frame=%d count=%d push=%llu compl=%llu heap=%u/%u\n",
+              a424_scene, a424_img, (int)diag_frame_now(), (int)count,
+              (unsigned long long)nx_push_count,
+              (unsigned long long)nx_complete_count, heap_used, heap_free);
       fflush(sf);
       /* #310: failed svcArbitrateLock records (bss, written by the lock
        * tramp without any I/O) are printed here, on this thread, which has

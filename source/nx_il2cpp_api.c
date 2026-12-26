@@ -528,6 +528,14 @@ void nx_api424_arm(void) {
               g_scene_budget);
 }
 
+/* #494: main-thread progress counters for the snoop line and the #432 freeze
+ * signature. A frame-1 load that keeps resolving classes is moving even when
+ * heap/job counters do not change. */
+void nx_api424_counts(unsigned *scene, unsigned *img) {
+  if (scene) *scene = g_scene_calls;
+  if (img) *img = g_image_class_calls;
+}
+
 static void api_tally(const char *iname, int hit) {
   for (int i = 0; i < g_tally_n; i++) {
     if (g_tally[i].name == iname || (g_tally[i].name && iname &&

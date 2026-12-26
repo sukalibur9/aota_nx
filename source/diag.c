@@ -1189,9 +1189,13 @@ void nx_diag_exit_fault(unsigned long why, unsigned long code,
  * diag_watchdog_start(), which runs ON that thread, and stk402_scan() walks the
  * range for words that point at code whose preceding instruction is a real
  * bl/blr -- the same filter dump_thread_context uses, so jump-table pointers
- * and stale data do not flood the log. Candidates are collected low address ->
- * high; the stack grows down, so the LAST ones are the outermost (certainly
- * live) frames of the call chain the thread is running right now.
+ * and stale data do not flood the log. Candidates are collected HIGH address
+ * -> low (#494). Test #493 showed why: the old low->high scan filled its
+ * 64-candidate cap with leftover stack words BELOW the current SP (creport
+ * main SP was at d=0x1430, every printed candidate at d>=0x17f8), so the live
+ * frames near the top were never reached. Walking from the stack top down
+ * hits the outermost (certainly live) frames first and only reaches stale
+ * data after the current SP, which is past the cap for any normal chain.
  */
 typedef struct { uint64_t v; uint64_t at; } diag402_cand;
 #define DIAG402_MAX 64
@@ -1219,7 +1223,10 @@ static int stk402_scan(void) {
    * thread never sleeps deeper than that (every frame-1 chain seen so far is
    * within a few hundred KB of the stack top). */
   if (hi - lo > 0x100000ull) lo = hi - 0x100000ull;
-  for (uint64_t a = lo; a + 8 <= hi && g_stk402_n < DIAG402_MAX; a += 8) {
+  /* #494: stack grows down, so walk from the top (hi) downward: the first
+   * candidates are the live outermost frames above the current SP. */
+  for (uint64_t a = hi; a > lo && g_stk402_n < DIAG402_MAX; ) {
+    a -= 8;
     uint64_t v = *(const uint64_t *)(uintptr_t)a;
     if (v < 0x1000 || (v & 3)) continue;
     if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
@@ -1416,8 +1423,9 @@ static void wedge330_main(void *unused) {
     if (trigger) {
       g_st431_cat = 13;          /* #431: faulting now */
       int sn = stk402_scan();
+      /* #494: scan is top-down, so g_stk402[0..3] are the 4 outermost LIVE frames. */
       for (int k = 0; k < 4; k++)
-        g_wedge402[k] = (sn - 1 - k >= 0) ? g_stk402[sn - 1 - k].v : 0;
+        g_wedge402[k] = (k < sn) ? g_stk402[k].v : 0;
       g_wedge402[4] = (uint64_t)sn;
       g_wedge_break = 1;             /* handler: no fs dump, break now */
       wedge330_fault(0x30333321ul | ((unsigned long)trigger << 8),
