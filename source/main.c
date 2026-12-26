@@ -6616,11 +6616,39 @@ static void nx_st477_install(uintptr_t ub) {
  * state before/after the read to see the block size / available bytes. */
 volatile uint64_t nx_rd478_cont_a;
 volatile uint64_t nx_rd478_cont_b;
+extern volatile unsigned nx495_build_seq;
+extern volatile int nx495_build_tid;
+extern int gettid_fake(void);
 __attribute__((used)) static unsigned nx_rd478_pre_n;
 __attribute__((used)) static unsigned nx_rd478_post_n;
 __attribute__((used)) static unsigned nx_rd478_bad_n;
 __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t obj,
     uint64_t fileobj, uint64_t off, uint64_t osp, uint64_t ctx) {
+  /* #495: #494 showed Loading.AsyncRead reading scripted objects while the
+   * main thread was still building their runtime layouts (52 of 164 bytes).
+   * If the layout-builder progress counter moved since our last read and the
+   * builder is on another thread, wait for it to go quiet, bounded. */
+  {
+    static unsigned s_last;
+    static unsigned s_wait_n;
+    unsigned s = nx495_build_seq;
+    if (s != s_last) {
+      s_last = s;
+      if (gettid_fake() != nx495_build_tid) {
+        int quiet = 0, waited = 0;
+        unsigned prev = s;
+        while (quiet < 20 && waited < 600) {
+          svcSleepThread(1000000ULL);
+          waited++;
+          s = nx495_build_seq;
+          if (s != prev) { prev = s; quiet = 0; } else quiet++;
+        }
+        if (s_wait_n++ < 16u)
+          debugPrintf("[rd495] #%u waited %d ms for layout pass (seq=%u)\n",
+                      s_wait_n, waited, s);
+      }
+    }
+  }
   unsigned n = ++nx_rd478_pre_n;
   if (n > 80u) return;
   uint64_t size = 0;
@@ -6728,10 +6756,10 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
   } else if (n > 64u) {
     return;
   }
-  debugPrintf("[rd478] %s#%u off=0x%llx size=%llu got=%llu pos=0x%llx tidx=%u\n",
+  debugPrintf("[rd478] %s#%u off=0x%llx size=%llu got=%llu pos=0x%llx tidx=%u tid=%d\n",
               bad ? "SHORT" : "ok", n, (unsigned long long)off,
               (unsigned long long)size, (unsigned long long)got,
-              (unsigned long long)pos, tidx);
+              (unsigned long long)pos, tidx, bad ? gettid_fake() : 0);
   if (bad || n <= 4u) {
     uint64_t ro = osp + 0x88;
     uint64_t r[12] = {0};

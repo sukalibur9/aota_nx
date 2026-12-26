@@ -33,6 +33,21 @@
 
 extern int debugPrintf(char *text, ...);
 extern void *so_resolve_external(const char *name);
+extern int gettid_fake(void);
+
+/* #495: the #483-#487 layout-builder trace wrapped ~20 hot il2cpp metadata
+ * queries and logged ~1000 lines per script class.  #494's log shows the
+ * main thread still enumerating Bloom's fields while Loading.AsyncRead
+ * already read the Bloom object (52 of 164 bytes): the trace had slowed the
+ * layout pass enough for the async reader to win the race.  The heavy hooks
+ * are pass-throughs again; only a cheap progress counter remains so the
+ * object reader can wait for an in-flight layout pass to go quiet. */
+volatile unsigned nx495_build_seq;
+volatile int nx495_build_tid;
+static inline void nx495_bump(void) {
+  nx495_build_seq++;
+  nx495_build_tid = gettid_fake();
+}
 
 typedef struct Il2CppImage Il2CppImage;
 typedef struct Il2CppClass Il2CppClass;
@@ -823,6 +838,22 @@ static const void *w_field_get_type(const void *field) {
   return t;
 }
 
+/* #495 light wrappers: no logging, just bump the layout-pass progress. */
+static void *w_class_get_fields495(const Il2CppClass *klass, void **iter) {
+  if (!g_probe467_done) nx_api467_probe();
+  nx495_bump();
+  return r_get_fields ? r_get_fields(klass, iter) : NULL;
+}
+static int w_field_has_attribute495(const void *field, const void *attr) {
+  nx495_bump();
+  return r_field_has_attr ? r_field_has_attr(field, attr) : 0;
+}
+static const void *w_field_get_type495(const void *field) {
+  nx495_bump();
+  if (!r_field_get_type486) res("il2cpp_field_get_type", (void **)&r_field_get_type486);
+  return r_field_get_type486 ? r_field_get_type486(field) : 0;
+}
+
 /* ---- dlsym side ------------------------------------------------------- */
 
 #define TRACK_MAX 256
@@ -863,89 +894,18 @@ void *nx_api418_track(const char *symbol, void *real) {
     r_asm_image = real; return (void *)w_asm_image;
   }
   if (!strcmp(symbol, "il2cpp_class_get_name")) {
-    r_class_get_name = real;
+    r_class_get_name = real; return real;
   }
+  /* #495: the heavy #483-#487 trace hooks are gone; only these three hot
+   * layout-builder queries keep a thin pass-through that bumps nx495_build_seq. */
   if (!strcmp(symbol, "il2cpp_class_get_fields")) {
-    r_get_fields = real; return (void *)w_class_get_fields;
-  }
-  if (!strcmp(symbol, "il2cpp_field_get_flags")) {
-    r_field_flags = real; return (void *)w_field_get_flags;
-  }
-  if (!strcmp(symbol, "il2cpp_field_get_type")) {
-    r_field_get_type486 = real; return (void *)w_field_get_type;
+    r_get_fields = real; return (void *)w_class_get_fields495;
   }
   if (!strcmp(symbol, "il2cpp_field_has_attribute")) {
-    r_field_has_attr = real; return (void *)w_field_has_attribute;
+    r_field_has_attr = real; return (void *)w_field_has_attribute495;
   }
-  if (!strcmp(symbol, "il2cpp_class_has_attribute")) {
-    r_class_has_attr = real; return (void *)w_class_has_attribute;
-  }
-  /* #486 layout-type query trace (see the g_tr486 block above). */
-  if (!strcmp(symbol, "il2cpp_class_get_flags")) {
-    r_class_get_flags = real; return (void *)w486_get_flags;
-  }
-  if (!strcmp(symbol, "il2cpp_class_is_valuetype")) {
-    r_class_is_valuetype = real; return (void *)w486_is_valuetype;
-  }
-  if (!strcmp(symbol, "il2cpp_class_is_abstract")) {
-    r_class_is_abstract = real; return (void *)w486_is_abstract;
-  }
-  if (!strcmp(symbol, "il2cpp_class_is_interface")) {
-    r_class_is_interface = real; return (void *)w486_is_interface;
-  }
-  if (!strcmp(symbol, "il2cpp_class_is_enum")) {
-    r_class_is_enum = real; return (void *)w486_is_enum;
-  }
-  if (!strcmp(symbol, "il2cpp_class_is_generic")) {
-    r_class_is_generic = real; return (void *)w486_is_generic;
-  }
-  if (!strcmp(symbol, "il2cpp_class_is_inflated")) {
-    r_class_is_inflated = real; return (void *)w486_is_inflated;
-  }
-  if (!strcmp(symbol, "il2cpp_class_get_parent")) {
-    r_class_get_parent486 = real; return (void *)w486_get_parent;
-  }
-  if (!strcmp(symbol, "il2cpp_class_get_element_class")) {
-    r_class_get_element_class = real; return (void *)w486_get_element;
-  }
-  if (!strcmp(symbol, "il2cpp_class_get_declaring_type")) {
-    r_class_get_declaring_type = real; return (void *)w486_get_declaring;
-  }
-  if (!strcmp(symbol, "il2cpp_class_from_il2cpp_type")) {
-    r_class_from_il2cpp_type = real; return (void *)w486_from_type;
-  }
-  if (!strcmp(symbol, "il2cpp_class_from_type")) {
-    r_class_from_type = real; return (void *)w486_class_from_type;
-  }
-  if (!strcmp(symbol, "il2cpp_class_get_rank")) {
-    r_class_get_rank = real; return (void *)w486_get_rank;
-  }
-  if (!strcmp(symbol, "il2cpp_class_get_type_token")) {
-    r_class_get_type_token = real; return (void *)w486_get_token;
-  }
-  if (!strcmp(symbol, "il2cpp_class_get_type")) {
-    r_class_get_type_fn = real; return (void *)w486_get_type;
-  }
-  if (!strcmp(symbol, "il2cpp_type_get_type")) {
-    r_type_get_type = real; return (void *)w486_type_get_type;
-  }
-  if (!strcmp(symbol, "il2cpp_type_get_attrs")) {
-    r_type_get_attrs = real; return (void *)w486_type_get_attrs;
-  }
-  if (!strcmp(symbol, "il2cpp_class_is_assignable_from")) {
-    r_class_is_assignable_from = real; return (void *)w486_is_assignable;
-  }
-  if (!strcmp(symbol, "il2cpp_class_is_subclass_of")) {
-    r_class_is_subclass_of = real; return (void *)w486_is_subclass;
-  }
-  if (!strcmp(symbol, "il2cpp_class_has_parent")) {
-    r_class_has_parent = real; return (void *)w486_has_parent;
-  }
-  if (!strcmp(symbol, "il2cpp_field_get_parent")) {
-    r_field_parent = real;
-  }
-  if (!strcmp(symbol, "il2cpp_type_get_name")) {
-    r_type_name = real;
+  if (!strcmp(symbol, "il2cpp_field_get_type")) {
+    r_field_get_type486 = real; return (void *)w_field_get_type495;
   }
   return real;
 }
