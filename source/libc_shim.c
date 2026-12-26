@@ -3578,10 +3578,35 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
    * phantom table above). PROT_NONE anon reserves only -- RW maps and file
    * maps may use their full length and are unchanged. */
   size_t alloc = len;
+  size_t kept_block = 0;   /* #493: real block Unity keeps (0 = not an over-map) */
   if (prot == BIONIC_PROT_NONE && (flags & BIONIC_MAP_ANONYMOUS) && fd < 0) {
     size_t needp = (length + MMAP_PAGE - 1) / MMAP_PAGE;
     size_t keptp = mmap_overmap_kept_pages(needp, length);
-    if (keptp < needp) alloc = keptp * MMAP_PAGE;
+    if (keptp < needp) {
+      const size_t onep = MMAP_UNITY_ALIGN / MMAP_PAGE;
+      kept_block = keptp * MMAP_PAGE;
+      /* #493: [mp492] in test #492 showed every heap-fallback over-map block
+       * only ever gets ONE mprotect-rw of 64 MB at its base (blocks 1,2,9,12,14:
+       * `highest protected now 65536 KB of 262144 KB`), and the OC-hosted
+       * 256 MB blocks commit the same 64 MB at base. Backing the full 256 MB
+       * engine block from newlib burned 192 MB of heap per fallback block
+       * (5 x 192 = 960 MB in #492), leaving heap 2777/21 MB; then a 16 MB
+       * malloc retry loop from libil2cpp+0x2c5b438 could not be served and
+       * il2cpp returned NULL (crash +0x2c3ee80). Keep one alignment unit
+       * (64 MB) of real heap and turn the rest of the engine block plus the
+       * wrapper slack into guarded phantom spans (see fb_phantom_add below). */
+      if (keptp > onep) {
+        alloc = onep * MMAP_PAGE;
+        static unsigned fb493_n = 0;
+        if (fb493_n++ < 16u)
+          debugPrintf("[fb493] fallback over-map %u KB: keep 64 MB of the %u MB block "
+                      "(phantom %u MB guarded) lr=%p\n",
+                      (unsigned)(length >> 10), (unsigned)(kept_block >> 20),
+                      (unsigned)((len - alloc) >> 20), caller);
+      } else {
+        alloc = kept_block;
+      }
+    }
   }
   /* #339: an identical read-only file map gets the same pages (see g_share).
    * #395: "identical" now needs the same recorded PATH as well, because
@@ -3705,7 +3730,19 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     debugPrintf("[mm404] alloc asked %u KB -> %u KB @ %p (align %d)\n",
                 (unsigned)(length >> 10), (unsigned)(alloc >> 10), q, aligned);
   if (alloc < len) {
-    if (fb_phantom_add((uint8_t *)q + alloc, len - alloc))
+    int pok;
+    if (kept_block > alloc) {
+      /* #493: two guarded spans: the unused tail of the engine's real block
+       * [q+alloc, q+kept_block) (never trimmed, must stay off-limits until the
+       * block is freed) and the alignment slack [q+kept_block, q+len) (Unity
+       * trims it right away; fb_phantom_match keeps it recorded anyway). */
+      pok = fb_phantom_add((uint8_t *)q + alloc, kept_block - alloc);
+      if (pok && kept_block < len)
+        pok = fb_phantom_add((uint8_t *)q + kept_block, len - kept_block);
+    } else {
+      pok = fb_phantom_add((uint8_t *)q + alloc, len - alloc);
+    }
+    if (pok)
       debugPrintf("[fb129] kept-only fallback: %u KB request -> %u KB allocated (+%u MB phantom)\n",
                   (unsigned)(length >> 10), (unsigned)(alloc >> 10),
                   (unsigned)((len - alloc) >> 20));
@@ -4112,11 +4149,14 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
     if (((length + MMAP_PAGE) % MMAP_UNITY_ALIGN) == 0 &&
         length + MMAP_PAGE >= 2 * MMAP_UNITY_ALIGN) {
       unsigned mb413 = (unsigned)(length >> 20);
-      /* #414: the heap really holds `length + PAGE - MMAP_UNITY_ALIGN` bytes
-       * ([fb129] kept-only fallback 327676 KB -> 262144 KB), i.e. 256 MB. */
-      unsigned mb413_real = (unsigned)
+      /* #414: the engine block is `length + PAGE - MMAP_UNITY_ALIGN` bytes
+       * ([fb129] 327676 KB request -> 256 MB block). #493: the heap-fallback
+       * path now keeps only 64 MB of each over-map block ([mp492] pattern), so
+       * charge the budget the kept size (5 blocks = 320 MB, not 1280 MB). */
+      unsigned mb413_block = (unsigned)
           ((length + MMAP_PAGE - MMAP_UNITY_ALIGN + ((size_t)1 << 20) - 1) >> 20);
-      if (mb413_real < 1u) mb413_real = 1u;
+      if (mb413_block < 1u) mb413_block = 1u;
+      unsigned mb413_real = mb413_block > 64u ? 64u : mb413_block;
       unsigned used413 = __atomic_load_n(&g_oc413_fb_mb, __ATOMIC_RELAXED);
       if (used413 + mb413_real > (unsigned)OC413_FALLBACK_MAX_MB) {
         debugPrintf("[oc413] over-map %u MB over heap-fallback budget (%u/%u MB) -> MAP_FAILED lr=%p\n",
@@ -4132,9 +4172,9 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
         const unsigned long room425 = (fake_heap_end && brk425)
             ? (unsigned long)(((uintptr_t)fake_heap_end - brk425) >> 20) : 0ul;
         debugPrintf("[oc413] no window slot for %u MB over-map -> heap fallback #%u "
-                    "(budget %u/%u MB, block %u MB, brk-room %lu MB) lr=%p\n", mb413, n413,
+                    "(budget %u/%u MB, kept %u of %u MB block, brk-room %lu MB) lr=%p\n", mb413, n413,
                     used413 + mb413_real, (unsigned)OC413_FALLBACK_MAX_MB, mb413_real,
-                    room425, __builtin_return_address(0));
+                    mb413_block, room425, __builtin_return_address(0));
       }
       c413q = mb413_real;
     } else {
@@ -4380,6 +4420,14 @@ int mprotect_fake(void *addr, size_t len, int prot) {
           debugPrintf("[mp492] block=%d highest protected now %u KB of %u KB\n",
                       bi, (unsigned)(mp492_max[bi] >> 10), (unsigned)(blen >> 10));
       }
+    } else if (fb_phantom_match(addr, len, 0)) {
+      /* #493: a mprotect beyond the 64 MB kept part of a fallback over-map
+       * block lands in the guarded phantom span -- log it so the next run
+       * shows if Unity ever needs more than the first 64 MB of a block. */
+      static unsigned mp493_n = 0;
+      if (mp493_n++ < 16u)
+        debugPrintf("[mp493] mprotect inside fallback PHANTOM tail %p len=%zu KB prot=0x%x lr=%p\n",
+                    addr, len >> 10, (unsigned)prot, __builtin_return_address(0));
     }
   }
   /* Build #126: protection changes inside a phantom tail are no-ops --
