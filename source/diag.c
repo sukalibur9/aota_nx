@@ -698,81 +698,80 @@ void diag434_live_pc(FILE *f) {
   }
   if (idx < 0) { fprintf(f, "[d434] no Main thread in the registry\n"); return; }
   DiagThread *t = &g_threads[idx];
-  fprintf(f, "[d434] ---- live pc of %s: pause/read/resume x3 ----\n",
-          t->name[0] ? t->name : "?");
-  for (int s = 0; s < 3; s++) {
-    /* #435: the fs check used to abort the whole dump on the first busy
-     * sample. The log flusher writes every 1 s, so a 25 ms wait almost always
-     * clears it; give it 40 tries (1 s) before giving up. */
-    int busy = 0;
-    for (int tries = 0; tries < 40; tries++) {
-      busy = d434_fs_busy();
-      if (!busy) break;
-      svcSleepThread(25000000ull);
-    }
-    if (busy) {
-      fprintf(f, "[d434] sample %d SKIPPED: '%s' is inside an fs request "
-                 "(in_fs=%d depth=%d) -- a pause there wedges fsdev (#304)\n",
-              s, g_threads[busy - 1].name, g_threads[busy - 1].in_fs,
-              g_threads[busy - 1].fs_depth);
-      return;
-    }
-    uint64_t pc = 0, lr = 0, sp = 0, fp = 0;
-    uint64_t g0 = 0, g1 = 0, g19 = 0, g20 = 0;
-    uint64_t fchain[12]; int fcn = 0;
-    ThreadContext c;
-    Result pr = svcSetThreadActivity(t->handle, ThreadActivity_Paused);
-    Result gr = R_SUCCEEDED(pr) ? svcGetThreadContext3(&c, t->handle) : pr;
-    if (R_SUCCEEDED(gr)) {
-      pc = c.pc.x; lr = c.lr; sp = c.sp; fp = c.fp;
-      g0 = c.cpu_gprs[0].x; g1 = c.cpu_gprs[1].x;
-      g19 = c.cpu_gprs[19].x; g20 = c.cpu_gprs[20].x;
-      /* #435: the stack SCAN can only show return addresses that are still
-       * parked on the stack, and a thread spinning inside one function for
-       * seconds leaves the same 64 words every time. The live x29 chain names
-       * the exact caller of the pc, so walk it now (memory reads only, no I/O
-       * while paused, #303) and print it after the resume. */
-      uint64_t fpv = fp;
-      while (fcn < 12 && fpv && (fpv & 7u) == 0) {
-        MemoryInfo mi; u32 pi;
-        if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)(fpv + 8))) || !(mi.perm & Perm_R)) break;
-        uint64_t prev = ((const uint64_t *)(uintptr_t)fpv)[0];
-        uint64_t ret  = ((const uint64_t *)(uintptr_t)fpv)[1];
-        fchain[fcn++] = ret;
-        if (prev <= fpv) break;
-        fpv = prev;
-      }
-    }
-    if (R_SUCCEEDED(pr)) svcSetThreadActivity(t->handle, ThreadActivity_Runnable);
-    if (R_FAILED(gr)) {
-      fprintf(f, "[d434] sample %d pause/read failed pause=0x%x read=0x%x\n",
-              s, pr, gr);
-      return;
-    }
-    for (int i = 0; i < fcn; i++) {
-      char r[48];
-      resolve_addr(r, sizeof r, fchain[i]);
-      fprintf(f, "[d434] #%d   fpchain %d lr=%s\n", s, i, r);
-    }
-    { char a[48], b[48];
-      resolve_addr(a, sizeof a, pc);
-      resolve_addr(b, sizeof b, lr);
-      fprintf(f, "[d434] #%d pc=%s lr=%s sp=%llx fp=%llx x0=%llx x1=%llx "
-                 "x19=%llx x20=%llx\n",
-              s, a, b, (unsigned long long)sp, (unsigned long long)fp,
-              (unsigned long long)g0, (unsigned long long)g1,
-              (unsigned long long)g19, (unsigned long long)g20); }
-    /* First 8 stack words: the caller's saved registers / live locals. */
-    { int shown = 0;
-      for (uint64_t a = sp & ~7ull; shown < 8; a += 8, shown++) {
-        { MemoryInfo mi; u32 pi;
-          if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R)) break; }
-        fprintf(f, "[d434] #%d   stk+0x%02llx = %016llx\n", s,
-                (unsigned long long)(a - (sp & ~7ull)),
-                (unsigned long long)(((const uint64_t *)(uintptr_t)a)[0]));
-      } }
-    if (s < 2) svcSleepThread(150ull * 1000ull * 1000ull);
+  /* #496: check fs BEFORE any write or pause: a pause inside an fs IPC wedges
+   * fsdev (#304).  #495's freeze dump had every thread fs=00('') at FROZEN,
+   * so this check passes there.  One sample only (the thread has been frozen
+   * for 60 s already; a second pause adds risk without adding information). */
+  int busy = 0;
+  for (int tries = 0; tries < 40; tries++) {
+    busy = d434_fs_busy();
+    if (!busy) break;
+    svcSleepThread(25000000ull);
   }
+  if (busy) {
+    fprintf(f, "[d434] live sample SKIPPED: '%s' is inside an fs request "
+               "(in_fs=%d depth=%d) -- a pause there wedges fsdev (#304)\n",
+            g_threads[busy - 1].name, g_threads[busy - 1].in_fs,
+            g_threads[busy - 1].fs_depth);
+    fflush(f);
+    return;
+  }
+  fflush(f);   /* prior lines on disk before the thread is stopped */
+  uint64_t pc = 0, lr = 0, sp = 0, fp = 0;
+  uint64_t rg[8] = {0};
+  uint64_t cand[32]; uint64_t cat[32]; int cn = 0;
+  ThreadContext c;
+  Result pr = svcSetThreadActivity(t->handle, ThreadActivity_Paused);
+  Result gr = R_SUCCEEDED(pr) ? svcGetThreadContext3(&c, t->handle) : pr;
+  if (R_SUCCEEDED(gr)) {
+    pc = c.pc.x; lr = c.lr; sp = c.sp; fp = c.fp;
+    rg[0] = c.cpu_gprs[0].x; rg[1] = c.cpu_gprs[1].x;
+    rg[2] = c.cpu_gprs[2].x; rg[3] = c.cpu_gprs[3].x;
+    rg[4] = c.cpu_gprs[4].x; rg[5] = c.cpu_gprs[5].x;
+    rg[6] = c.cpu_gprs[8].x; rg[7] = c.cpu_gprs[19].x;
+    /* #496: with the thread stopped, SP is exact, so scan the live stack
+     * upward from SP for return addresses (bl/blr filter) into locals while
+     * paused (memory reads only, no I/O, #303). */
+    uint64_t a0 = (sp + 7) & ~7ull;
+    for (uint64_t a = a0; a < a0 + 0x4000ull && cn < 32; a += 8) {
+      MemoryInfo mi; u32 pi;
+      if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)a)) || !(mi.perm & Perm_R)) break;
+      uint64_t v = *(const uint64_t *)(uintptr_t)a;
+      if (v < 0x1000 || (v & 3)) continue;
+      if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
+      { MemoryInfo pmi; u32 ppi;
+        if (R_FAILED(svcQueryMemory(&pmi, &ppi, v - 4)) || !(pmi.perm & Perm_R)) continue; }
+      uint32_t prev = *(const uint32_t *)(uintptr_t)(v - 4);
+      int is_bl  = (prev & 0xFC000000u) == 0x94000000u;
+      int is_blr = (prev & 0xFFFFFC1Fu) == 0xD63F0000u;
+      if (!is_bl && !is_blr) continue;
+      cand[cn] = v; cat[cn] = a - a0; cn++;
+    }
+  }
+  if (R_SUCCEEDED(pr)) svcSetThreadActivity(t->handle, ThreadActivity_Runnable);
+  fprintf(f, "[d434] ---- live sample of %s ----\n", t->name[0] ? t->name : "?");
+  if (R_FAILED(gr)) {
+    fprintf(f, "[d434] live pause/read failed pause=0x%x read=0x%x\n", pr, gr);
+    fflush(f);
+    return;
+  }
+  { char a[48], b[48];
+    resolve_addr(a, sizeof a, pc);
+    resolve_addr(b, sizeof b, lr);
+    fprintf(f, "[d434] live pc=%s lr=%s sp=%llx fp=%llx\n",
+            a, b, (unsigned long long)sp, (unsigned long long)fp); }
+  fprintf(f, "[d434] live x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x8=%llx x19=%llx\n",
+          (unsigned long long)rg[0], (unsigned long long)rg[1],
+          (unsigned long long)rg[2], (unsigned long long)rg[3],
+          (unsigned long long)rg[4], (unsigned long long)rg[5],
+          (unsigned long long)rg[6], (unsigned long long)rg[7]);
+  { for (int i = 0; i < cn; i++) {
+      char r[48];
+      resolve_addr(r, sizeof r, cand[i]);
+      fprintf(f, "[d434] live stk+0x%05llx %s\n",
+              (unsigned long long)cat[i], r);
+    } }
+  fflush(f);
   /* #435: one single-shot sample for the managed loader thread, with its fp
    * chain. It runs the same managed code path as the main thread, so the pair
    * tells whether the wall is one thread or the whole engine. */

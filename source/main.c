@@ -1752,7 +1752,14 @@ static void *nx_jobsnoop_thread(void *arg) {
            * PreloadManager thread) never returned.  Fault directly here so the
            * creport always lands; the pause-based live pc is not worth losing
            * the fault. */
-          fprintf(sf, "[d432] faulting now (live_pc pause skipped, #484)\n");
+          /* #496: #495's freeze dump shows every thread fs=00('') at FROZEN
+           * (nothing inside an fs request), and the pause-free stack scan
+           * cannot tell live from stale frames (the creport SP is stale).
+           * diag434_live_pc now checks fs first, stops the main thread ONCE,
+           * copies pc/lr/sp/regs + the live stack words into locals, resumes,
+           * and only then writes them; keep the fault right after it. */
+          { extern void diag434_live_pc(FILE *); diag434_live_pc(sf); }
+          fprintf(sf, "[d432] faulting now (live pc sampled, #496)\n");
           fflush(sf);
         }
         { extern void diag432_fault(unsigned long);
@@ -1777,10 +1784,11 @@ static void *nx_jobsnoop_thread(void *arg) {
               waiter188_unlock_n, start251_n, worker183_n, waiter220_n, (void *)waiter220_last_mtx, waiter220_last_tid, lock274_fires_id, lock274_fires_tp, unlock277_fires_tp, lock280_null_n, lrsmp, pcs, audst, (unsigned)audq, heap_used, heap_free, marena_used, marena_free, marena_spill,               (unsigned)cpumask, lb431, fl431st, fl431last,
               fx433_poll_iterations(), fx433_slow_iterations(), log_dropped_lines(),
               log_ring_pending());
-      fprintf(sf, "[d494] api424 scene=%u img=%u frame=%d count=%d push=%llu compl=%llu heap=%u/%u\n",
+      fprintf(sf, "[d494] api424 scene=%u img=%u frame=%d count=%d push=%llu compl=%llu heap=%u/%u fsq=%lu fl=%u,%ld drop=%lu\n",
               a424_scene, a424_img, (int)diag_frame_now(), (int)count,
               (unsigned long long)nx_push_count,
-              (unsigned long long)nx_complete_count, heap_used, heap_free);
+              (unsigned long long)nx_complete_count, heap_used, heap_free,
+              log_flush_seq(), fl431st, fl431last, log_dropped_lines());
       fflush(sf);
       /* #310: failed svcArbitrateLock records (bss, written by the lock
        * tramp without any I/O) are printed here, on this thread, which has
