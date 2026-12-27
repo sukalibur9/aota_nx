@@ -1410,6 +1410,12 @@ static void wedge330_main(void *unused) {
     else if (tick_to_ns(frame_idle) >= 45000000000ull &&
              tick_to_ns(idle) >= 30000000000ull) trigger = 1;
     else if (tick_to_ns(idle) >= 120000000000ull) trigger = 3;
+    /* #497: #496 stayed in frame 1 for 30 min while producers kept logging
+     * (futex/alloc spam), so idle never grew and this catcher never fired --
+     * and the snoop thread wedged mid-write, so its own detector never
+     * fired either.  A frame-1 state that lasts 90 s is a wall whatever the
+     * producers do; fault so Atmosphere's creport shows every thread. */
+    else if (tick_to_ns(frame_idle) >= 90000000000ull && fr <= 1) trigger = 4;
     /* #402: the old "still busy" debugPrintf is GONE. Test #401 produced no
      * creport at all, and the only I/O this catcher ever did was that line:
      * once the stdio/fs path wedges (#289) the write never returns, so the

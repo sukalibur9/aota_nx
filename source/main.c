@@ -6632,17 +6632,58 @@ __attribute__((used)) static unsigned nx_rd478_post_n;
 __attribute__((used)) static unsigned nx_rd478_bad_n;
 __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t obj,
     uint64_t fileobj, uint64_t off, uint64_t osp, uint64_t ctx) {
-  /* #495: #494 showed Loading.AsyncRead reading scripted objects while the
-   * main thread was still building their runtime layouts (52 of 164 bytes).
-   * If the layout-builder progress counter moved since our last read and the
-   * builder is on another thread, wait for it to go quiet, bounded. */
+  uint64_t size = 0;
+  uint32_t tidx = 0;
+  uint64_t off_early = 0;
+  if (obj && nx365_readable(obj + 8, 16)) {
+    off_early = *(volatile uint64_t *)(uintptr_t)(obj + 8);
+    size = *(volatile uint32_t *)(uintptr_t)(obj + 16);
+    tidx = *(volatile uint32_t *)(uintptr_t)(obj + 20);
+  }
+  /* #497: #496 read Bloom/Limitless/... (globalgamemanagers.assets, tidx 6..)
+   * while their type entry still pointed at the base MonoBehaviour fallback
+   * descriptor (libunity+0x16ef240) -> 52 of 164 bytes read, same desync as
+   * #484-#492.  The #495 wait only fired when the builder had bumped since
+   * the previous read, which back-to-back reads never see.  Now the read
+   * checks the type entry's descriptor first and waits until it leaves the
+   * fallback (bounded 1500 ms, once per file+tidx), and the #495 wait reacts
+   * to any builder progress since the last wait (bounded total 8 s). */
   {
-    static unsigned s_last;
+    uint64_t types = 0, e0 = 0;
+    if (file && nx365_readable(file, 8))
+      types = *(volatile uint64_t *)(uintptr_t)file;
+    if (types && tidx < 65536u && nx365_readable(types + (uint64_t)tidx * 0xe8u + 8, 8))
+      e0 = *(volatile uint64_t *)(uintptr_t)(types + (uint64_t)tidx * 0xe8u);
+    uintptr_t fb = (uintptr_t)unity_mod.load_virtbase + 0x16ef240u;
+    if (e0 && e0 == (uint64_t)fb) {
+      static struct { uint64_t file; uint32_t tidx; } wseen[64];
+      static unsigned wn;
+      int seen = 0;
+      for (unsigned i = 0; i < wn; i++)
+        if (wseen[i].file == file && wseen[i].tidx == tidx) { seen = 1; break; }
+      if (!seen && wn < 64u) {
+        wseen[wn].file = file; wseen[wn].tidx = tidx; wn++;
+        int waited = 0;
+        while (waited < 1500) {
+          svcSleepThread(5000000ULL);
+          waited += 5;
+          if (!nx365_readable(types + (uint64_t)tidx * 0xe8u, 8)) break;
+          e0 = *(volatile uint64_t *)(uintptr_t)(types + (uint64_t)tidx * 0xe8u);
+          if (e0 != (uint64_t)fb) break;
+        }
+        if (wn <= 24u || (wn & 7u) == 0u)
+          debugPrintf("[rd497] #%u fallback desc tidx=%u off=0x%llx tid=%d seq=%u btid=%d waited %d ms -> desc=0x%llx\n",
+                      wn, tidx, (unsigned long long)off_early, gettid_fake(),
+                      nx495_build_seq, nx495_build_tid, waited,
+                      (unsigned long long)e0);
+      }
+    }
+    static unsigned s_done;
     static unsigned s_wait_n;
+    static int wait_ms_total;
     unsigned s = nx495_build_seq;
-    if (s != s_last) {
-      s_last = s;
-      if (gettid_fake() != nx495_build_tid) {
+    if (s != s_done && s != 0) {
+      if (gettid_fake() != nx495_build_tid && wait_ms_total < 8000) {
         int quiet = 0, waited = 0;
         unsigned prev = s;
         while (quiet < 20 && waited < 600) {
@@ -6651,20 +6692,18 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
           s = nx495_build_seq;
           if (s != prev) { prev = s; quiet = 0; } else quiet++;
         }
+        wait_ms_total += waited;
+        s_done = s;
         if (s_wait_n++ < 16u)
-          debugPrintf("[rd495] #%u waited %d ms for layout pass (seq=%u)\n",
-                      s_wait_n, waited, s);
+          debugPrintf("[rd495] #%u waited %d ms for layout pass (seq=%u tid=%d btid=%d)\n",
+                      s_wait_n, waited, s, gettid_fake(), nx495_build_tid);
+      } else {
+        s_done = s;
       }
     }
   }
   unsigned n = ++nx_rd478_pre_n;
   if (n > 80u) return;
-  uint64_t size = 0;
-  uint32_t tidx = 0;
-  if (obj && nx365_readable(obj + 8, 16)) {
-    size = *(volatile uint32_t *)(uintptr_t)(obj + 16);
-    tidx = *(volatile uint32_t *)(uintptr_t)(obj + 20);
-  }
   /* #481: the FileReadStream lives at sp+0x88 (= x24+0x38, x24=sp+0x50),
    * fields: +0 cur, +8 block, +16 blocklen, +24 provider, +32 blockidx,
    * +40 blockspan, +48 off, +56 end, +64 flag. */
@@ -6768,6 +6807,11 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
               bad ? "SHORT" : "ok", n, (unsigned long long)off,
               (unsigned long long)size, (unsigned long long)got,
               (unsigned long long)pos, tidx, bad ? gettid_fake() : 0);
+  if (bad) {
+    /* #497: builder state at the moment the short read was detected. */
+    debugPrintf("[rd497] SHORT tidx=%u tid=%d seq=%u btid=%d\n",
+                tidx, gettid_fake(), nx495_build_seq, nx495_build_tid);
+  }
   if (bad || n <= 4u) {
     uint64_t ro = osp + 0x88;
     uint64_t r[12] = {0};
