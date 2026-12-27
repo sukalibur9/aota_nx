@@ -1735,16 +1735,27 @@ static void *nx_jobsnoop_thread(void *arg) {
        * same_sig was useless because ring/flush churned. Frame 1 now gets 60 s
        * of truly flat progress (same432 >= 12) or 120 s of unmoving frame
        * (framelo432 >= 24); the 45 s stall catcher stays as a backstop. */
-      if (!fired432 && ((fr == 1 && (same432 >= 12 || framelo432 >= 24)) ||
+      /* #500: #499 reached frame 1 and made real progress the whole time
+       * (all 198 object reads complete, 0 SHORT, 0 layout warnings) but the
+       * frame-1 timer `framelo432 >= 24` (120 s) fired anyway while
+       * same_sig was only 1 — the 1.5 s fallback waits make frame 1 load
+       * simply take longer.  Frame 1 now also needs the progress signature to
+       * be flat (same432 >= 6, ~30 s) before the frame timer can fire; 60 s of
+       * total flatness (same432 >= 12) still fires on its own, and the wedge
+       * trigger 4 (frame idle 90 s + progress flat 30 s) is the backstop. */
+      if (!fired432 && ((fr == 1 && (same432 >= 12 ||
+                                     (framelo432 >= 24 && same432 >= 6))) ||
                         (fr <= 0 && same432 >= 4 && framelo432 >= 4))) {
         fired432 = 1;
         if (sf) {
           fprintf(sf, "[d432] FROZEN: frame=%d same_sig=%d frame_still=%d "
-                      "count=%d push=%llu compl=%llu heap=%u/%u ring=%lu flush=%lu drop=%lu\n",
+                      "count=%d push=%llu compl=%llu heap=%u/%u ring=%lu flush=%lu drop=%lu "
+                      "prog=%u seq=%u\n",
                   fr, same432, framelo432, (int)count,
                   (unsigned long long)nx_push_count,
                   (unsigned long long)nx_complete_count, heap_used, heap_free,
-                  log_ring_queued(), log_flush_seq(), log_dropped_lines());
+                  log_ring_queued(), log_flush_seq(), log_dropped_lines(),
+                  (unsigned)nx_rd498_prog, (unsigned)nx495_build_seq);
           /* #489: the debug.log flusher stopped before the freeze in #486-#488
            * (fl=2,<short> frozen, 20-36 KB queued, drop=0), so the tail of the
            * run is still in the RAM ring.  Copy it to snoop.log, which this
@@ -1766,8 +1777,11 @@ static void *nx_jobsnoop_thread(void *arg) {
            * diag434_live_pc now checks fs first, stops the main thread ONCE,
            * copies pc/lr/sp/regs + the live stack words into locals, resumes,
            * and only then writes them; keep the fault right after it. */
-          { extern void diag434_live_pc(FILE *); diag434_live_pc(sf); }
-          fprintf(sf, "[d432] faulting now (live pc sampled, #496)\n");
+          /* #500: #499 re-tested diag434_live_pc (which pauses the main
+           * thread) and the log stopped right after the thread list with no
+           * [d434] line and no creport — the pause wedged the process again,
+           * exactly like #483.  Never pause here: dump, flush, fault. */
+          fprintf(sf, "[d432] faulting now (live pc skipped, #500)\n");
           fflush(sf);
         }
         { extern void diag432_fault(unsigned long);
