@@ -1321,6 +1321,8 @@ void diag426_dump(FILE *f) {
   fflush(f);
 }
 
+extern volatile unsigned nx495_build_seq;
+extern volatile unsigned nx_rd498_prog;
 static void wedge330_main(void *unused) {
   (void)unused;
   uint64_t last_change = now_tick();
@@ -1337,6 +1339,9 @@ static void wedge330_main(void *unused) {
   uint64_t last_frame_change = now_tick();
   unsigned long long last_flush = log_flush_seq();
   uint64_t last_flush_change = now_tick();
+  unsigned long long last_prog498 = (unsigned long long)nx495_build_seq |
+                                    ((unsigned long long)nx_rd498_prog << 32);
+  uint64_t last_prog498_change = now_tick();
   for (;;) {
     svcSleepThread(250ull * 1000ull * 1000ull);
     g_lb_catcher++;
@@ -1368,9 +1373,15 @@ static void wedge330_main(void *unused) {
         last_flush_change = now_tick();
       }
     }
+    { /* #498: main-thread progress = il2cpp layout calls + object reads. */
+      unsigned long long pg = (unsigned long long)nx495_build_seq |
+                              ((unsigned long long)nx_rd498_prog << 32);
+      if (pg != last_prog498) { last_prog498 = pg; last_prog498_change = now_tick(); }
+    }
     uint64_t idle = now_tick() - last_change;
     uint64_t frame_idle = now_tick() - last_frame_change;
     uint64_t flush_idle = now_tick() - last_flush_change;
+    uint64_t prog_idle = now_tick() - last_prog498_change;
     /* #333: 45 s -> 15 s. Tests #329-#332 all produced NO crash report even
      * though this catcher fires after 45 s of complete silence: the frames
      * that would have told us where every thread sits never existed because
@@ -1415,7 +1426,11 @@ static void wedge330_main(void *unused) {
      * and the snoop thread wedged mid-write, so its own detector never
      * fired either.  A frame-1 state that lasts 90 s is a wall whatever the
      * producers do; fault so Atmosphere's creport shows every thread. */
-    else if (tick_to_ns(frame_idle) >= 90000000000ull && fr <= 1) trigger = 4;
+    /* #498: #497's 90 s trigger-4 did not fire because the snoop freeze
+     * detector faulted first while main was still doing layout/read work.
+     * Require the main-thread progress counters to be flat for 30 s too. */
+    else if (tick_to_ns(frame_idle) >= 90000000000ull && fr <= 1 &&
+             tick_to_ns(prog_idle) >= 30000000000ull) trigger = 4;
     /* #402: the old "still busy" debugPrintf is GONE. Test #401 produced no
      * creport at all, and the only I/O this catcher ever did was that line:
      * once the stdio/fs path wedges (#289) the write never returns, so the

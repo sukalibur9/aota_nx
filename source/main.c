@@ -1557,6 +1557,12 @@ static void js428_dump(FILE *f, void *qptr, int32_t count, void *impl, void *js2
   fflush(f);
 }
 
+/* #498: main-thread progress counters (object reads + il2cpp layout calls).
+ * Used by the snoop freeze signature and wedge330 trigger 4 so a slow frame 0
+ * that is still doing work is not killed. */
+volatile unsigned nx_rd498_prog;
+extern volatile unsigned nx495_build_seq;
+
 static void *nx_jobsnoop_thread(void *arg) {
   (void)arg;
   while (!unity_mod.load_virtbase) sleep(1);
@@ -1686,6 +1692,8 @@ static void *nx_jobsnoop_thread(void *arg) {
       s ^= (uint64_t)heap_used * 0x27d4eb2f165667c5ull;
       s ^= (uint64_t)a424_scene * 0x94d049bb133111ebull;
       s ^= (uint64_t)a424_img * 0xbf58476d1ce4e5b9ull;
+      s ^= (uint64_t)nx495_build_seq * 0xd6e8feb86659fd93ull;
+      s ^= (uint64_t)nx_rd498_prog * 0xa0761d6478bd642full;
       int fr = diag_frame_now();
       if (fr == last_frame432) framelo432++; else { framelo432 = 0; last_frame432 = fr; }
       if (s == sig432) same432++; else { same432 = 0; sig432 = s; }
@@ -1728,7 +1736,7 @@ static void *nx_jobsnoop_thread(void *arg) {
        * of truly flat progress (same432 >= 12) or 120 s of unmoving frame
        * (framelo432 >= 24); the 45 s stall catcher stays as a backstop. */
       if (!fired432 && ((fr == 1 && (same432 >= 12 || framelo432 >= 24)) ||
-                        (fr <= 0 && (same432 >= 4 || framelo432 >= 4)))) {
+                        (fr <= 0 && same432 >= 4 && framelo432 >= 4))) {
         fired432 = 1;
         if (sf) {
           fprintf(sf, "[d432] FROZEN: frame=%d same_sig=%d frame_still=%d "
@@ -6630,6 +6638,7 @@ extern int gettid_fake(void);
 __attribute__((used)) static unsigned nx_rd478_pre_n;
 __attribute__((used)) static unsigned nx_rd478_post_n;
 __attribute__((used)) static unsigned nx_rd478_bad_n;
+volatile uint64_t nx_rd498_file;
 __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t obj,
     uint64_t fileobj, uint64_t off, uint64_t osp, uint64_t ctx) {
   uint64_t size = 0;
@@ -6648,12 +6657,36 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
    * checks the type entry's descriptor first and waits until it leaves the
    * fallback (bounded 1500 ms, once per file+tidx), and the #495 wait reacts
    * to any builder progress since the last wait (bounded total 8 s). */
+  /* #498: since #497 we know the type entry e0 for tidx 6..19 stays the
+   * fallback descriptor (libunity+0x16ef240) for the whole 1500 ms wait
+   * (14/14 in #497), yet the reads after the wait came back complete (0
+   * SHORT / 0 layout errors vs 24 / 59 in #496).  So the wait itself helped
+   * but e0 never changes; log e0/e6/e7 before and after a shortened wait
+   * (500 ms) once per file+tidx, and dump the type entry state for the
+   * first 4 reads of every tidx to see when (if ever) it changes. */
+  nx_rd498_file = file;
+  uint64_t types = 0, e0 = 0, e6 = 0, e7 = 0;
+  volatile uint64_t *te = 0;
+  if (file && nx365_readable(file, 8))
+    types = *(volatile uint64_t *)(uintptr_t)file;
+  if (types && tidx < 65536u &&
+      nx365_readable(types + (uint64_t)tidx * 0xe8u + 0x40, 8)) {
+    te = (volatile uint64_t *)(uintptr_t)(types + (uint64_t)tidx * 0xe8u);
+    e0 = te[0]; e6 = te[6]; e7 = te[7];
+  }
+  nx_rd498_prog++;
   {
-    uint64_t types = 0, e0 = 0;
-    if (file && nx365_readable(file, 8))
-      types = *(volatile uint64_t *)(uintptr_t)file;
-    if (types && tidx < 65536u && nx365_readable(types + (uint64_t)tidx * 0xe8u + 8, 8))
-      e0 = *(volatile uint64_t *)(uintptr_t)(types + (uint64_t)tidx * 0xe8u);
+    static unsigned pt498[64];
+    if (tidx < 64u && pt498[tidx] < 4u) {
+      pt498[tidx]++;
+      debugPrintf("[rd498] pre tidx=%u off=0x%llx size=%llu e0=%llx e6=%llx e7=%llx tid=%d\n",
+                  tidx, (unsigned long long)off_early,
+                  (unsigned long long)size, (unsigned long long)e0,
+                  (unsigned long long)e6, (unsigned long long)e7,
+                  gettid_fake());
+    }
+  }
+  {
     uintptr_t fb = (uintptr_t)unity_mod.load_virtbase + 0x16ef240u;
     if (e0 && e0 == (uint64_t)fb) {
       static struct { uint64_t file; uint32_t tidx; } wseen[64];
@@ -6664,18 +6697,20 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
       if (!seen && wn < 64u) {
         wseen[wn].file = file; wseen[wn].tidx = tidx; wn++;
         int waited = 0;
-        while (waited < 1500) {
+        uint64_t e6a = e6;
+        while (waited < 500) {
           svcSleepThread(5000000ULL);
           waited += 5;
-          if (!nx365_readable(types + (uint64_t)tidx * 0xe8u, 8)) break;
-          e0 = *(volatile uint64_t *)(uintptr_t)(types + (uint64_t)tidx * 0xe8u);
+          if (!nx365_readable(types + (uint64_t)tidx * 0xe8u + 0x40, 8)) break;
+          e0 = te[0]; e6 = te[6]; e7 = te[7];
           if (e0 != (uint64_t)fb) break;
         }
         if (wn <= 24u || (wn & 7u) == 0u)
-          debugPrintf("[rd497] #%u fallback desc tidx=%u off=0x%llx tid=%d seq=%u btid=%d waited %d ms -> desc=0x%llx\n",
+          debugPrintf("[rd498] #%u fallback desc tidx=%u off=0x%llx tid=%d seq=%u btid=%d waited %d ms -> desc=0x%llx e6=%llx->%llx e7=%llx\n",
                       wn, tidx, (unsigned long long)off_early, gettid_fake(),
                       nx495_build_seq, nx495_build_tid, waited,
-                      (unsigned long long)e0);
+                      (unsigned long long)e0, (unsigned long long)e6a,
+                      (unsigned long long)e6, (unsigned long long)e7);
       }
     }
     static unsigned s_done;
@@ -6797,7 +6832,24 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
     size = *(volatile uint32_t *)(uintptr_t)(obj + 16);
     tidx = *(volatile uint32_t *)(uintptr_t)(obj + 20);
   }
+  nx_rd498_prog++;
   int bad = (got != size);
+  {
+    static unsigned qt498[64];
+    if (tidx < 64u && qt498[tidx] < 4u) {
+      qt498[tidx]++;
+      uint64_t e0 = 0, e6 = 0, f = nx_rd498_file, types = 0;
+      if (f && nx365_readable(f, 8)) types = *(volatile uint64_t *)(uintptr_t)f;
+      if (types && nx365_readable(types + (uint64_t)tidx * 0xe8u + 0x40, 8)) {
+        volatile uint64_t *te = (volatile uint64_t *)(uintptr_t)(types + (uint64_t)tidx * 0xe8u);
+        e0 = te[0]; e6 = te[6];
+      }
+      debugPrintf("[rd498] post tidx=%u off=0x%llx size=%llu got=%llu e0=%llx e6=%llx tid=%d\n",
+                  tidx, (unsigned long long)off, (unsigned long long)size,
+                  (unsigned long long)got, (unsigned long long)e0,
+                  (unsigned long long)e6, gettid_fake());
+    }
+  }
   if (bad) {
     if (++nx_rd478_bad_n > 24u) return;
   } else if (n > 64u) {
