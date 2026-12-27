@@ -6689,16 +6689,24 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
   {
     uintptr_t fb = (uintptr_t)unity_mod.load_virtbase + 0x16ef240u;
     if (e0 && e0 == (uint64_t)fb) {
-      static struct { uint64_t file; uint32_t tidx; } wseen[64];
+      /* #499: #498 (500 ms wait) brought the short reads / layout warnings
+       * back (24 SHORT, 316 layout; every read whose e0 was the fallback
+       * descriptor came back short), while #497's 1500 ms waits had 0 SHORT
+       * and 0 layout warnings for the 14 types it reached before the freeze
+       * detector killed it.  So the wait length itself is the lever: back to
+       * 1500 ms, and grow the wait table (64 -> 256) because #498 filled all
+       * 64 slots before frame 1's PreloadManager reads (tidx 44..53 then had
+       * no wait at all and went short). */
+      static struct { uint64_t file; uint32_t tidx; } wseen[256];
       static unsigned wn;
       int seen = 0;
       for (unsigned i = 0; i < wn; i++)
         if (wseen[i].file == file && wseen[i].tidx == tidx) { seen = 1; break; }
-      if (!seen && wn < 64u) {
+      if (!seen && wn < 256u) {
         wseen[wn].file = file; wseen[wn].tidx = tidx; wn++;
         int waited = 0;
         uint64_t e6a = e6;
-        while (waited < 500) {
+        while (waited < 1500) {
           svcSleepThread(5000000ULL);
           waited += 5;
           if (!nx365_readable(types + (uint64_t)tidx * 0xe8u + 0x40, 8)) break;
