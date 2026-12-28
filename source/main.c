@@ -6750,11 +6750,14 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
                   (unsigned long long)size, (unsigned long long)e0,
                   (unsigned long long)e6, (unsigned long long)e7,
                   gettid_fake());
+      extern void nx_api505_dump(const char *);
+      nx_api505_dump("pre");
     }
   }
   {
     uintptr_t fb = (uintptr_t)unity_mod.load_virtbase + 0x16ef240u;
     if (e0 && e0 == (uint64_t)fb) {
+      { extern void nx_api505_arm(void); nx_api505_arm(); }
       /* #504: dump the whole type entry once per tidx before the read; in a
        * good run this must be compared with the #503 TE2 dump of a bad read. */
       static uint64_t tep_seen;
@@ -6983,6 +6986,7 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
                   tidx, (unsigned long long)off, (unsigned long long)size,
                   (unsigned long long)got, (unsigned long long)e0,
                   (unsigned long long)e6, gettid_fake());
+      { extern void nx_api505_dump(const char *); nx_api505_dump("post"); }
     }
   }
   if (bad) {
@@ -7524,7 +7528,8 @@ static void nx_null455_install(uintptr_t ub) {
 volatile uint64_t nx_rs458_cont, nx_rs458_fail, nx_rs458_zero;
 volatile uint64_t nx_rs456_cont;     /* legacy slot kept for other refs */
 volatile uint64_t nx_rea458_cont, nx_rea458_memcpy;
-__attribute__((used, noinline)) static void nx_rs458_pre(uint64_t ent, uint64_t path) {
+__attribute__((used, noinline)) static void nx_rs458_pre(uint64_t ent, uint64_t path,
+                                                          uint64_t caller) {
   static unsigned n;
   unsigned k = ++n;
   if (k > 96u) return;
@@ -7535,12 +7540,13 @@ __attribute__((used, noinline)) static void nx_rs458_pre(uint64_t ent, uint64_t 
     aux  = *(volatile uint64_t *)(uintptr_t)(ent + 16);
     st   = *(volatile uint32_t *)(uintptr_t)(ent + 24);
   }
-  debugPrintf("[rs458pre] #%u ent=%p rok=%d arch=%p aux=%p st=%x path=%llx\n",
+  debugPrintf("[rs458pre] #%u ent=%p rok=%d arch=%p aux=%p st=%x path=%llx caller_off=%llx\n",
               k, (void *)(uintptr_t)ent, rok, (void *)(uintptr_t)arch,
-              (void *)(uintptr_t)aux, st, (unsigned long long)path);
+              (void *)(uintptr_t)aux, st, (unsigned long long)path,
+              (unsigned long long)(caller - (uint64_t)(uintptr_t)unity_mod.load_virtbase));
 }
 __attribute__((used, noinline)) static void nx_rs458_post(uint64_t found, uint64_t ent,
-                                                          uint64_t path) {
+                                                          uint64_t path, uint64_t caller) {
   static unsigned n;
   unsigned k = ++n;
   if (k > 96u) return;
@@ -7551,10 +7557,11 @@ __attribute__((used, noinline)) static void nx_rs458_post(uint64_t found, uint64
     aux  = *(volatile uint64_t *)(uintptr_t)(ent + 16);
     st   = *(volatile uint32_t *)(uintptr_t)(ent + 24);
   }
-  debugPrintf("[rs458] #%u foundv=%llu ent=%p rok=%d arch=%p aux=%p st=%x path=%llx\n",
+  debugPrintf("[rs458] #%u foundv=%llu ent=%p rok=%d arch=%p aux=%p st=%x path=%llx caller_off=%llx\n",
               k, (unsigned long long)found, (void *)(uintptr_t)ent, rok,
               (void *)(uintptr_t)arch, (void *)(uintptr_t)aux, st,
-              (unsigned long long)path);
+              (unsigned long long)path,
+              (unsigned long long)(caller - (uint64_t)(uintptr_t)unity_mod.load_virtbase));
 }
 __attribute__((used, noinline)) static void nx_rea458_entry(uint64_t newp, uint64_t oldp,
                                                             uint64_t n) {
@@ -7579,6 +7586,7 @@ __attribute__((naked)) static void nx_tramp_rs458_pre(void) {
     "str x30, [sp, #48]\n"
     "mov x0, x23\n"                  /* x23 = entry from f873c0 */
     "mov x1, x22\n"                  /* x22 = pathID */
+    "ldr x2, [sp, #64]\n"            /* saved caller lr of f8537c */
     "bl nx_rs458_pre\n"
     "ldr x30, [sp, #48]\n"
     "ldp x4, x5, [sp, #32]\n"
@@ -7606,6 +7614,7 @@ __attribute__((naked)) static void nx_tramp_rs458_post(void) {
     "str x30, [sp, #48]\n"
     "mov x1, x23\n"                  /* helper arg1 = entry */
     "mov x2, x22\n"                  /* helper arg2 = pathID */
+    "ldr x3, [sp, #64]\n"            /* saved caller lr of f8537c */
     "bl nx_rs458_post\n"             /* x0 = foundv */
     "ldr x30, [sp, #48]\n"
     "ldp x4, x5, [sp, #32]\n"
