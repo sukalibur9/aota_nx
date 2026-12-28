@@ -3543,16 +3543,26 @@ __attribute__((used, noinline)) static void nx_q372_hit(uintptr_t node, uintptr_
       q372_r.count = *(const uintptr_t *)(q + 24);
     }
   }
-  if (q372_r.hits <= 12 || (q372_r.hits & 511ull) == 0ull)
-    debugPrintf("[q372] NULL cb #%llu site=%llu node=%p q=%p begin=%p end=%p cnt=0x%llx "
+  if (q372_r.hits <= 12 || (q372_r.hits & 4095ull) == 0ull) {
+    extern int gettid_fake(void);
+    uintptr_t lb = 0, le = 0, lc = 0;
+    if (q && nx365_readable(q + 8, 24)) {
+      lb = *(const uintptr_t *)(q + 8);
+      le = *(const uintptr_t *)(q + 16);
+      lc = *(const uintptr_t *)(q + 24);
+    }
+    debugPrintf("[q372] NULL cb #%llu site=%llu tid=%d node=%p q=%p live_begin=%p live_end=%p "
+                "live_cnt=0x%llx first_begin=%p first_end=%p first_cnt=0x%llx "
                 "w0=%llx w1=%llx w2=%llx w3=%llx lr=0x%llx\n",
                 (unsigned long long)q372_r.hits, (unsigned long long)site,
-                (void *)node, (void *)q,
+                gettid_fake(), (void *)node, (void *)q,
+                (void *)lb, (void *)le, (unsigned long long)lc,
                 (void *)q372_r.begin, (void *)q372_r.end,
                 (unsigned long long)q372_r.count,
                 (unsigned long long)q372_r.w[0], (unsigned long long)q372_r.w[1],
                 (unsigned long long)q372_r.w[2], (unsigned long long)q372_r.w[3],
                 (unsigned long long)lr);
+  }
 }
 
 /* Build #379: that drain loop is emitted SIXTEEN times in libunity (one per
@@ -6745,6 +6755,29 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
   {
     uintptr_t fb = (uintptr_t)unity_mod.load_virtbase + 0x16ef240u;
     if (e0 && e0 == (uint64_t)fb) {
+      /* #504: dump the whole type entry once per tidx before the read; in a
+       * good run this must be compared with the #503 TE2 dump of a bad read. */
+      static uint64_t tep_seen;
+      if (tidx < 64u && !(tep_seen & (1ull << tidx)) && te) {
+        tep_seen |= (1ull << tidx);
+        debugPrintf("[rd504] TEP tidx=%u q0..q14 %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                    tidx, (unsigned long long)te[0], (unsigned long long)te[1],
+                    (unsigned long long)te[2], (unsigned long long)te[3],
+                    (unsigned long long)te[4], (unsigned long long)te[5],
+                    (unsigned long long)te[6], (unsigned long long)te[7],
+                    (unsigned long long)te[8], (unsigned long long)te[9],
+                    (unsigned long long)te[10], (unsigned long long)te[11],
+                    (unsigned long long)te[12], (unsigned long long)te[13],
+                    (unsigned long long)te[14]);
+        debugPrintf("[rd504] TEP tidx=%u q15..q28 %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                    tidx, (unsigned long long)te[15], (unsigned long long)te[16],
+                    (unsigned long long)te[17], (unsigned long long)te[18],
+                    (unsigned long long)te[19], (unsigned long long)te[20],
+                    (unsigned long long)te[21], (unsigned long long)te[22],
+                    (unsigned long long)te[23], (unsigned long long)te[24],
+                    (unsigned long long)te[25], (unsigned long long)te[26],
+                    (unsigned long long)te[27], (unsigned long long)te[28]);
+      }
       /* #499: #498 (500 ms wait) brought the short reads / layout warnings
        * back (24 SHORT, 316 layout; every read whose e0 was the fallback
        * descriptor came back short), while #497's 1500 ms waits had 0 SHORT
@@ -6910,6 +6943,32 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
   }
   nx_rd498_prog++;
   int bad = (got != size);
+  {
+    /* #504: type entry snapshot at post time for the first read of each
+     * fallback type, good or bad, so a clean run yields the comparison data. */
+    uint64_t ef = nx_rd498_file, tt2 = 0;
+    if (ef && nx365_readable(ef, 8)) tt2 = *(volatile uint64_t *)(uintptr_t)ef;
+    if (tidx < 64u && tt2 && size && got != size &&
+        nx365_readable(tt2 + (uint64_t)tidx * 0xe8u, 232)) {
+      /* already dumped as [rd503] TE2 below */
+    } else if (tidx < 64u && tt2 && size && got == size) {
+      static uint64_t teq_seen;
+      volatile uint64_t *te2 = (volatile uint64_t *)(uintptr_t)(tt2 + (uint64_t)tidx * 0xe8u);
+      if (!(teq_seen & (1ull << tidx)) && nx365_readable((uint64_t)(uintptr_t)te2, 232) &&
+          te2[0] == (uint64_t)((uintptr_t)unity_mod.load_virtbase + 0x16ef240u)) {
+        teq_seen |= (1ull << tidx);
+        debugPrintf("[rd504] TEQ tidx=%u q0..q14 %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                    tidx, (unsigned long long)te2[0], (unsigned long long)te2[1],
+                    (unsigned long long)te2[2], (unsigned long long)te2[3],
+                    (unsigned long long)te2[4], (unsigned long long)te2[5],
+                    (unsigned long long)te2[6], (unsigned long long)te2[7],
+                    (unsigned long long)te2[8], (unsigned long long)te2[9],
+                    (unsigned long long)te2[10], (unsigned long long)te2[11],
+                    (unsigned long long)te2[12], (unsigned long long)te2[13],
+                    (unsigned long long)te2[14]);
+      }
+    }
+  }
   {
     static unsigned qt498[64];
     if (tidx < 64u && qt498[tidx] < 4u) {

@@ -299,6 +299,12 @@ void nx_api467_probe(void) {
 /* Total lines this file may add to debug.log. The scene load asks for hundreds
  * of classes; a flood would push the useful first hits out of the ring. */
 static int g_budget = 500;
+/* #504: layout-window trace armed at the first class_get_fields call (the
+ * start of the layout builder run inside the first fallback object read).
+ * The goal is to see the last class/metadata query of the builder before it
+ * gives up and reads with the fallback descriptor. */
+static int g_lay504_left;
+void nx_lay504_note(const char *s) { (void)s; }
 
 /* ---- #486 layout-type query trace -------------------------------------- */
 static int f486_target(const Il2CppClass *k) {
@@ -606,6 +612,13 @@ static void *w_class_from_name(const Il2CppImage *img, const char *ns, const cha
      * means the MonoScript never reached the lookup. */
     unsigned n = ++g_scene_calls;
     api_tally(iname, c != NULL);
+    extern void nx_lay504_note(const char *);
+    if (g_lay504_left > 0) {
+      g_lay504_left--;
+      debugPrintf("[lay504] cfn img=\"%s\" ns=\"%s\" name=\"%s\" -> %p\n",
+                  iname, ns ? ns : "", name ? name : "", c);
+    }
+    (void)nx_lay504_note;
     if (g_scene_budget-- > 0)
       debugPrintf("[api424] #%u class_from_name img=\"%s\" ns=\"%s\" name=\"%s\" "
                   "-> %p lr=%p\n",
@@ -840,18 +853,49 @@ static const void *w_field_get_type(const void *field) {
 
 /* #495 light wrappers: no logging, just bump the layout-pass progress. */
 static void *w_class_get_fields495(const Il2CppClass *klass, void **iter) {
+  static int armed;
   if (!g_probe467_done) nx_api467_probe();
+  if (!armed) {
+    armed = 1;
+    g_lay504_left = 500;
+    debugPrintf("[lay504] ARM at first class_get_fields (probe_done=%d)\n",
+                g_probe467_done);
+  }
   nx495_bump();
-  return r_get_fields ? r_get_fields(klass, iter) : NULL;
+  void *f = r_get_fields ? r_get_fields(klass, iter) : NULL;
+  if (g_lay504_left > 0) {
+    g_lay504_left--;
+    char b[112]; b[0] = 0;
+    if (klass) f483_cname_buf(klass, b, sizeof(b));
+    debugPrintf("[lay504] get_fields class=%p \"%s\" iter=%p -> %p\n",
+                (const void *)klass, b, iter ? *iter : (void *)1, f);
+  }
+  return f;
 }
 static int w_field_has_attribute495(const void *field, const void *attr) {
   nx495_bump();
-  return r_field_has_attr ? r_field_has_attr(field, attr) : 0;
+  int r = r_field_has_attr ? r_field_has_attr(field, attr) : 0;
+  if (g_lay504_left > 0) {
+    g_lay504_left--;
+    const char *fn = r_field_get_name ? r_field_get_name(field) : 0;
+    char an[64]; an[0] = 0;
+    if (attr) f483_cname_buf((const Il2CppClass *)attr, an, sizeof(an));
+    debugPrintf("[lay504] has_attr field=%p name=\"%s\" attr=\"%s\" -> %d\n",
+                field, fn ? fn : "?", an, r);
+  }
+  return r;
 }
 static const void *w_field_get_type495(const void *field) {
   nx495_bump();
   if (!r_field_get_type486) res("il2cpp_field_get_type", (void **)&r_field_get_type486);
-  return r_field_get_type486 ? r_field_get_type486(field) : 0;
+  const void *t = r_field_get_type486 ? r_field_get_type486(field) : 0;
+  if (g_lay504_left > 0) {
+    g_lay504_left--;
+    char tb[112]; tb[0] = 0;
+    if (t) f486_type(t, tb, sizeof(tb));
+    debugPrintf("[lay504] field_type field=%p -> %s\n", field, tb);
+  }
+  return t;
 }
 
 /* ---- dlsym side ------------------------------------------------------- */
