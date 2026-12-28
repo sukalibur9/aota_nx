@@ -6736,14 +6736,26 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
        * detector killed it.  So the wait length itself is the lever: back to
        * 1500 ms, and grow the wait table (64 -> 256) because #498 filled all
        * 64 slots before frame 1's PreloadManager reads (tidx 44..53 then had
-       * no wait at all and went short). */
-      static struct { uint64_t file; uint32_t tidx; } wseen[256];
+       * no wait at all and went short).
+       * #502 (log #501): frame 0's waits (main thread) were complete and frame-1 reads
+       * tidx 21..22 fine, then PreloadManager tid=2390 read tidx=23
+       * (ControllerDataFiles off=0x1730630 size=2364) got=56 and tidx=24
+       * (size=5284) got=980 -- the old short-read pair.  The wait key was
+       * only (file,tidx), so the frame-1 PreloadManager reads inherited the
+       * frame-0 main-thread waits and skipped the 1500 ms wait.  #498 also
+       * saw PreloadManager reads with no wait go short.  Key the wait by
+       * (file,tidx,reading thread) so every thread waits once per fallback
+       * type before its first read. */
+      static struct { uint64_t file; uint32_t tidx; int tid; } wseen[512];
       static unsigned wn;
+      int mytid = gettid_fake();
       int seen = 0;
       for (unsigned i = 0; i < wn; i++)
-        if (wseen[i].file == file && wseen[i].tidx == tidx) { seen = 1; break; }
-      if (!seen && wn < 256u) {
-        wseen[wn].file = file; wseen[wn].tidx = tidx; wn++;
+        if (wseen[i].file == file && wseen[i].tidx == tidx &&
+            wseen[i].tid == mytid) { seen = 1; break; }
+      if (!seen && wn < 512u) {
+        wseen[wn].file = file; wseen[wn].tidx = tidx;
+        wseen[wn].tid = mytid; wn++;
         int waited = 0;
         uint64_t e6a = e6;
         while (waited < 1500) {
@@ -6753,9 +6765,9 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
           e0 = te[0]; e6 = te[6]; e7 = te[7];
           if (e0 != (uint64_t)fb) break;
         }
-        if (wn <= 24u || (wn & 7u) == 0u)
+        if (wn <= 64u || (wn & 7u) == 0u)
           debugPrintf("[rd498] #%u fallback desc tidx=%u off=0x%llx tid=%d seq=%u btid=%d waited %d ms -> desc=0x%llx e6=%llx->%llx e7=%llx\n",
-                      wn, tidx, (unsigned long long)off_early, gettid_fake(),
+                      wn, tidx, (unsigned long long)off_early, mytid,
                       nx495_build_seq, nx495_build_tid, waited,
                       (unsigned long long)e0, (unsigned long long)e6a,
                       (unsigned long long)e6, (unsigned long long)e7);
