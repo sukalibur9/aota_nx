@@ -5795,17 +5795,14 @@ __attribute__((used, noinline)) static uint64_t nx_pass341_get(uint64_t obj) {
  * an implausible small pointer (the #500 crash was a=2) fall through to C. */
 #define NX_PASS341_VA 0xe90508u /* Build #501: hook the getter entry (was 0xe90518) */
 
+/* #506: #503's asm fast path (no C call on the p56!=0 branch) was the only
+ * behaviour delta between good test #502 and the deterministic bad reads in
+ * #503/#504/#505 (same type entry, same objects; only the pass getter hook
+ * changed).  Restore the #502 trampoline that validates through C on every
+ * call, so the log can tell whether the short-read mode follows that hook or
+ * not. */
 __attribute__((naked)) static void nx_tramp_pass341(void) {
   __asm__ volatile(
-    "ldr x8, [x0, #56]\n"
-    "cbz x8, .L341_slow\n"
-    "cmp x8, #0x10000\n"
-    "b.lo .L341_slow\n"
-    "lsr x9, x8, #39\n"
-    "cbnz x9, .L341_slow\n"
-    "ldr x0, [x8, #8]\n"
-    "ret\n"
-    ".L341_slow:\n"
     "sub sp, sp, #16\n"
     "str x30, [sp]\n"
     "bl nx_pass341_get\n"
@@ -8245,6 +8242,167 @@ static void nx_lay470_add_install(uintptr_t ub) {
   nx_lay470_add_cont = ub + 0xf8d624u;
   nx_rmw442_install_one(ub, 0xf8d614u, exp, (void *)nx_tramp_lay470_add, "lay470a");
 }
+/* ---------------------------------------------------------------------------
+ * Build #506: trace the persistent-manager lookup that fails with
+ * foundv=0 (caller f84830: fid=2 path=0x100000001/1) while good runs never
+ * call it during the Bloom batch.  f846ac(pm,key,flags) does:
+ *   f84c18(pm,key,flags) -> cached object?  if 0:
+ *   f95820([pm+0x80], key, out) -> {fid,path}
+ *   f8537c(pm, fid, path, flags) -> archive lookup (logged by rs458)
+ * Log the key at entry, the cache result, and the {fid,path} that f95820
+ * returns, with the preload-table range fields (+132/+136/+140).
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ly506_skip;
+volatile uint64_t nx_ly506_cont_f8;
+volatile uint64_t nx_ly506_cont_18;
+volatile uint64_t nx_ly506_cont_ac;
+__attribute__((used, noinline)) static void nx_ly506_entry(uint64_t pm, uint64_t key,
+    uint64_t flags, uint64_t lr) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 160u && (k & 31u) != 0u) return;
+  uint64_t tbl = 0, t132 = 0, t136 = 0, t140 = 0;
+  if (pm && nx365_readable(pm + 0x80, 8)) {
+    tbl = *(volatile uint64_t *)(uintptr_t)(pm + 0x80);
+    if (tbl && nx365_readable(tbl + 132, 12)) {
+      t132 = *(volatile uint32_t *)(uintptr_t)(tbl + 132);
+      t136 = *(volatile uint32_t *)(uintptr_t)(tbl + 136);
+      t140 = *(volatile uint32_t *)(uintptr_t)(tbl + 140);
+    }
+  }
+  char sb[40]; int sl = 0;
+  if (key && nx365_readable(key, 32)) {
+    const unsigned char *p = (const unsigned char *)(uintptr_t)key;
+    for (int i = 0; i < 31; i++) {
+      unsigned char c = p[i];
+      if (c >= 0x20 && c < 0x7f) sb[sl++] = (char)c;
+      else break;
+    }
+  }
+  sb[sl] = 0;
+  debugPrintf("[ly506] #%u entry pm=%p key=%llx flags=%llx lr=%llx tbl=%p rng=%llx..%llx t140=%llx s=\"%s\"\n",
+              k, (void *)(uintptr_t)pm, (unsigned long long)key,
+              (unsigned long long)flags, (unsigned long long)lr,
+              (void *)(uintptr_t)tbl, (unsigned long long)t132,
+              (unsigned long long)t136, (unsigned long long)t140, sb);
+}
+__attribute__((naked)) static void nx_tramp_ly506_entry(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x3, x30\n"
+    "ldr w2, [sp, #16]\n"
+    "ldr x1, [sp, #8]\n"
+    "ldr x0, [sp, #0]\n"
+    "bl nx_ly506_entry\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "sub sp, sp, #0x90\n"
+    "stp x30, x25, [sp, #80]\n"
+    "stp x24, x23, [sp, #96]\n"
+    "stp x22, x21, [sp, #112]\n"
+    "adrp x16, nx_ly506_cont_ac\n"
+    "ldr x16, [x16, :lo12:nx_ly506_cont_ac]\n"
+    "br x16\n"
+  );
+}
+__attribute__((used, noinline)) static void nx_ly506_cache(uint64_t val, uint64_t key,
+    uint64_t pm) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 160u && (k & 31u) != 0u) return;
+  debugPrintf("[ly506] cache #%u key=%llx pm=%p -> %p\n", k,
+              (unsigned long long)key, (void *)(uintptr_t)pm,
+              (void *)(uintptr_t)val);
+}
+__attribute__((naked)) static void nx_tramp_ly506_cache(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x0, x0\n"
+    "mov x1, x22\n"
+    "mov x2, x19\n"
+    "bl nx_ly506_cache\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "mov x23, x0\n"
+    "cbnz x0, .Lly506_cskip\n"
+    "ldr x0, [x19, #128]\n"
+    "add x2, sp, #0x20\n"
+    "adrp x16, nx_ly506_cont_f8\n"
+    "ldr x16, [x16, :lo12:nx_ly506_cont_f8]\n"
+    "br x16\n"
+    ".Lly506_cskip:\n"
+    "adrp x16, nx_ly506_skip\n"
+    "ldr x16, [x16, :lo12:nx_ly506_skip]\n"
+    "br x16\n"
+  );
+}
+__attribute__((used, noinline)) static void nx_ly506_out(uint64_t orig_sp, uint64_t ret) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 160u && (k & 31u) != 0u) return;
+  uint64_t fid = 0, path = 0;
+  if (nx365_readable(orig_sp + 32, 16)) {
+    fid = *(volatile uint32_t *)(uintptr_t)(orig_sp + 32);
+    path = *(volatile uint64_t *)(uintptr_t)(orig_sp + 40);
+  }
+  debugPrintf("[ly506] out #%u ret=%llu fid=%llu path=%llx\n", k,
+              (unsigned long long)ret, (unsigned long long)fid,
+              (unsigned long long)path);
+}
+__attribute__((naked)) static void nx_tramp_ly506_out(void) {
+  __asm__ volatile(
+    "mov x9, sp\n"
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x9, x30, [sp, #48]\n"
+    "mov x0, x9\n"
+    "ldr x1, [sp, #0]\n"
+    "bl nx_ly506_out\n"
+    "ldr x30, [sp, #56]\n"
+    "ldr x9, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "tst w0, #1\n"
+    "b.eq .Lly506_oskip\n"
+    "ldr w1, [sp, #32]\n"
+    "ldr x2, [sp, #40]\n"
+    "mov x0, x19\n"
+    "adrp x16, nx_ly506_cont_18\n"
+    "ldr x16, [x16, :lo12:nx_ly506_cont_18]\n"
+    "br x16\n"
+    ".Lly506_oskip:\n"
+    "adrp x16, nx_ly506_skip\n"
+    "ldr x16, [x16, :lo12:nx_ly506_skip]\n"
+    "br x16\n"
+  );
+}
+static void nx_ly506_install(uintptr_t ub) {
+  static const uint32_t exp_ac[4] = { 0xd10243ffu, 0xa90567feu, 0xa9065ff8u, 0xa90757f6u };
+  static const uint32_t exp_f8[4] = { 0xaa0003f7u, 0xb50002c0u, 0xf9404260u, 0x910083e2u };
+  static const uint32_t exp_18[4] = { 0x360001e0u, 0xb94023e1u, 0xf94017e2u, 0xaa1303e0u };
+  nx_ly506_skip    = ub + 0xf84854u;
+  nx_ly506_cont_ac = ub + 0xf846bcu;
+  nx_ly506_cont_f8 = ub + 0xf84808u;
+  nx_ly506_cont_18 = ub + 0xf84828u;
+  nx_rmw442_install_one(ub, 0xf846acu, exp_ac, (void *)nx_tramp_ly506_entry, "ly506-entry");
+  nx_rmw442_install_one(ub, 0xf847f8u, exp_f8, (void *)nx_tramp_ly506_cache, "ly506-cache");
+  nx_rmw442_install_one(ub, 0xf84818u, exp_18, (void *)nx_tramp_ly506_out, "ly506-out");
+}
 static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
   static const uint32_t exp_post[4] = { 0x360002c0u, 0xf9400ae9u, 0xb40003e9u, 0xf9400128u };
@@ -8421,6 +8579,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_cb480_install((uintptr_t)il2cpp_mod.load_virtbase); /* #480: guard the deserialization callback that owns the dict */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
+  nx_ly506_install(ub);      /* #506: key/cache/{fid,path} of the failing persistent lookup */
   nx_lay467_install(ub);     /* #467: dump ObjectInfo at layout-mismatch warning */
   nx_lay469_install(ub);     /* #469: fid path key and resolved path in f873c0 */
   nx_lay470_install(ub);     /* #470: archive name table entry per fid */
