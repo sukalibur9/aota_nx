@@ -5776,10 +5776,26 @@ __attribute__((used, noinline)) static uint64_t nx_pass341_get(uint64_t obj) {
  * branch's own NULL return) hands back. Non-NULL behaviour is bit-identical.
  * Verify-first: the four stock words are compared before anything is written.
  * ------------------------------------------------------------------------- */
+/* #503: #501/#502 kept the #500 asset data healthy up to frame-1 tidx=23 but
+ * from #501 (entry hook at 0xe90508 calling C for every pass lookup) the
+ * frame-1 PreloadManager read tidx=23 got 56/2364 and tidx=24 980/5284 again
+ * (plus the poisoned-free storm and the newlib _malloc_r crash).  The only
+ * source delta #500->#501 was this hook, so the hot first branch now stays in
+ * asm (no C call, no syscall) exactly like stock; only the NULL pass list and
+ * an implausible small pointer (the #500 crash was a=2) fall through to C. */
 #define NX_PASS341_VA 0xe90508u /* Build #501: hook the getter entry (was 0xe90518) */
 
 __attribute__((naked)) static void nx_tramp_pass341(void) {
   __asm__ volatile(
+    "ldr x8, [x0, #56]\n"
+    "cbz x8, .L341_slow\n"
+    "cmp x8, #0x10000\n"
+    "b.lo .L341_slow\n"
+    "lsr x9, x8, #39\n"
+    "cbnz x9, .L341_slow\n"
+    "ldr x0, [x8, #8]\n"
+    "ret\n"
+    ".L341_slow:\n"
     "sub sp, sp, #16\n"
     "str x30, [sp]\n"
     "bl nx_pass341_get\n"
@@ -6923,6 +6939,30 @@ __attribute__((used, noinline)) static void nx_rd478_post(uint64_t pos, uint64_t
     /* #497: builder state at the moment the short read was detected. */
     debugPrintf("[rd497] SHORT tidx=%u tid=%d seq=%u btid=%d\n",
                 tidx, gettid_fake(), nx495_build_seq, nx495_build_tid);
+    /* #503: full type entry (232 B) on a short read, to find the field that
+     * differs between a good and a bad read of the same tidx. */
+    uint64_t tf = nx_rd498_file, tt = 0;
+    if (tf && nx365_readable(tf, 8)) tt = *(volatile uint64_t *)(uintptr_t)tf;
+    if (tt && tidx < 65536u && nx365_readable(tt + (uint64_t)tidx * 0xe8u, 232)) {
+      volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)(tt + (uint64_t)tidx * 0xe8u);
+      debugPrintf("[rd503] TE2 tidx=%u q0..q14 %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                  tidx, (unsigned long long)q[0], (unsigned long long)q[1],
+                  (unsigned long long)q[2], (unsigned long long)q[3],
+                  (unsigned long long)q[4], (unsigned long long)q[5],
+                  (unsigned long long)q[6], (unsigned long long)q[7],
+                  (unsigned long long)q[8], (unsigned long long)q[9],
+                  (unsigned long long)q[10], (unsigned long long)q[11],
+                  (unsigned long long)q[12], (unsigned long long)q[13],
+                  (unsigned long long)q[14]);
+      debugPrintf("[rd503] TE2 tidx=%u q15..q28 %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                  tidx, (unsigned long long)q[15], (unsigned long long)q[16],
+                  (unsigned long long)q[17], (unsigned long long)q[18],
+                  (unsigned long long)q[19], (unsigned long long)q[20],
+                  (unsigned long long)q[21], (unsigned long long)q[22],
+                  (unsigned long long)q[23], (unsigned long long)q[24],
+                  (unsigned long long)q[25], (unsigned long long)q[26],
+                  (unsigned long long)q[27], (unsigned long long)q[28]);
+    }
   }
   if (bad || n <= 4u) {
     uint64_t ro = osp + 0x88;
