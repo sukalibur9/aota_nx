@@ -5681,10 +5681,35 @@ static void nx_errs322_install(uintptr_t ub) {
  * 0xe90530 already returns 0 when [passlist+120]==0 (0xe9054c), so returning
  * 0 from this path is the stock "no pass" answer.
  * ------------------------------------------------------------------------- */
+/* Build #501: #500 crashed at stock 0xe90510 (`ldr x0,[x8,#8]!`) with
+ * x8=[obj+0x38]=2, far=0xa, same caller 0xdee524 / R20 "<Unnamed Pass 0>".
+ * The #476 guard only sat on the second branch (0xe90518); the first branch
+ * (`ldr x8,[obj,#56]; cbz x8; ldr x0,[x8,#8]!; ret`) trusted that field. Both
+ * branches are now validated here, and the trampoline moves to the getter
+ * entry 0xe90508 (only caller is 0xdee524). */
 __attribute__((used, noinline)) static uint64_t nx_pass341_get(uint64_t obj) {
   static unsigned logged;
   if (!obj || !nx365_readable(obj, 88)) {
     if (logged++ < 6) debugPrintf("[pass341] bad obj %p -> 0\n", (void *)(uintptr_t)obj);
+    return 0;
+  }
+  uint64_t a = *(volatile uint64_t *)(uintptr_t)(obj + 56);
+  if (a) {
+    if (nx365_readable(a, 16))
+      return *(volatile uint64_t *)(uintptr_t)(a + 8);
+    if (logged++ < 6) {
+      uint64_t f30 = *(volatile uint64_t *)(uintptr_t)(obj + 0x30);
+      uint64_t f38 = *(volatile uint64_t *)(uintptr_t)(obj + 0x38);
+      uint64_t f40 = *(volatile uint64_t *)(uintptr_t)(obj + 0x40);
+      uint64_t f48 = *(volatile uint64_t *)(uintptr_t)(obj + 0x48);
+      uint64_t f50 = *(volatile uint64_t *)(uintptr_t)(obj + 0x50);
+      uint64_t f58 = *(volatile uint64_t *)(uintptr_t)(obj + 0x58);
+      debugPrintf("[pass341] bad p56=%p obj=%p f30=%llx %llx %llx %llx %llx %llx -> 0\n",
+          (void *)(uintptr_t)a, (void *)(uintptr_t)obj,
+          (unsigned long long)f30, (unsigned long long)f38,
+          (unsigned long long)f40, (unsigned long long)f48,
+          (unsigned long long)f50, (unsigned long long)f58);
+    }
     return 0;
   }
   uint64_t pl = *(volatile uint64_t *)(uintptr_t)(obj + 64);
@@ -5751,7 +5776,7 @@ __attribute__((used, noinline)) static uint64_t nx_pass341_get(uint64_t obj) {
  * branch's own NULL return) hands back. Non-NULL behaviour is bit-identical.
  * Verify-first: the four stock words are compared before anything is written.
  * ------------------------------------------------------------------------- */
-#define NX_PASS341_VA 0xe90518u
+#define NX_PASS341_VA 0xe90508u /* Build #501: hook the getter entry (was 0xe90518) */
 
 __attribute__((naked)) static void nx_tramp_pass341(void) {
   __asm__ volatile(
@@ -5765,7 +5790,8 @@ __attribute__((naked)) static void nx_tramp_pass341(void) {
 }
 
 static void nx_pass341_install(uintptr_t ub) {
-  static const uint32_t exp[4] = { 0xf9402008u, 0xb9805009u, 0xf9402508u, 0x8b090d08u };
+  /* 0xe90508: ldr x8,[x0,#56]; cbz x8,e90518; ldr x0,[x8,#8]!; ret */
+  static const uint32_t exp[4] = { 0xf9401c08u, 0xb4000068u, 0xf8408d00u, 0xd65f03c0u };
   uint32_t cur[4];
   for (int i = 0; i < 4; i++)
     cur[i] = *(volatile uint32_t *)(ub + NX_PASS341_VA + 4u * (uint32_t)i);
@@ -5786,7 +5812,7 @@ static void nx_pass341_install(uintptr_t ub) {
     (uint32_t)((uintptr_t)nx_tramp_pass341 >> 32),
   };
   so_patch_code((void *)(ub + NX_PASS341_VA), patch, sizeof patch);
-  debugPrintf("[pass341] guard @%p -> tramp %p (NULL pass list returns 0, was far=0x48)\n",
+  debugPrintf("[pass341] guard @%p -> tramp %p (getter entry 0xe90508, both paths validated)\n",
               (void *)(ub + NX_PASS341_VA), (void *)nx_tramp_pass341);
 }
 
