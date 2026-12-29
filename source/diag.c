@@ -1197,7 +1197,11 @@ void nx_diag_exit_fault(unsigned long why, unsigned long code,
  * data after the current SP, which is past the cap for any normal chain.
  */
 typedef struct { uint64_t v; uint64_t at; } diag402_cand;
-#define DIAG402_MAX 64
+/* #507: 64 candidates ran out at d=0x1630 (5.6 KB) in test #506: the frame-1
+ * chain now has more than 64 live frames (il2cpp recursion), so the scan never
+ * reached the innermost frames (the 1 ms futex wait loop).  Raise the cap so
+ * the full live chain reaches snoop.log. */
+#define DIAG402_MAX 512
 static uint64_t g_mstk_lo, g_mstk_hi;
 static diag402_cand g_stk402[DIAG402_MAX];
 static int g_stk402_n;

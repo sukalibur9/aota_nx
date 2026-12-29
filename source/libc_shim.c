@@ -717,7 +717,22 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
      * really Unity's {mutex, counter at +0x58} pair or another object. */
     if (g_in_render_loop && port_is_main_thread()) {
       static unsigned mlw_n = 0;
-      if (mlw_n < 4 || (mlw_n & 255) == 0) {
+      static uintptr_t mlw_page = 0;
+      if ((uintptr_t)uaddr != mlw_page) {
+        mlw_page = (uintptr_t)uaddr;
+        /* #507: name the mapping that holds the waited word (test #506 sat in
+         * a 1 ms timeout loop on one address for 116 s; the mapping tells us
+         * whether it is engine data, a stack or a file mapping). */
+        MemoryInfo mi; u32 pi;
+        if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)uaddr)))
+          debugPrintf("[map507] main wait ua=%p in base=%p size=0x%llx perm=%x type=%x tid=%d\n",
+                      (void *)uaddr, (void *)mi.addr, (unsigned long long)mi.size,
+                      (unsigned)mi.perm, (unsigned)mi.type, gettid_fake());
+        else
+          debugPrintf("[map507] main wait ua=%p query FAILED tid=%d\n",
+                      (void *)uaddr, gettid_fake());
+      }
+      if (mlw_n < 4 || (mlw_n & 1023) == 0) {
         u64 w[4] = { 0, 0, 0, 0 };
         if (nx_addr_readable((uintptr_t)uaddr, sizeof(w)))
           __builtin_memcpy(w, (const void *)uaddr, sizeof(w));
