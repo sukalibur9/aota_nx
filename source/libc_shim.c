@@ -806,9 +806,13 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
       /* #508: main waits at manager+0x220 with a 1 ms timeout while the
        * loading manager has pending work; dump the manager object once on the
        * first such wait and once at sample #1024. */
+      /* #509: the old mlw_n==0 test missed the first 1 ms wait when an
+       * earlier main-thread wait had a different value/timeout. Use a flag. */
+      static int mgr509_first = 0;
       if (val == 0 && to && to->tv_sec == 0 && to->tv_nsec == 1000000L &&
-          (mlw_n == 0 || mlw_n == 1024)) {
-        mgr508_dump((uintptr_t)uaddr - 0x220, mlw_n == 0 ? "first1ms" : "sample1024");
+          (!mgr509_first || mlw_n == 1024)) {
+        mgr508_dump((uintptr_t)uaddr - 0x220, mlw_n >= 1024 ? "sample1024" : "first1ms");
+        mgr509_first = 1;
       }
       if (mlw_n < 4 || (mlw_n & 1023) == 0) {
         u64 w[4] = { 0, 0, 0, 0 };

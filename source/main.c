@@ -8256,8 +8256,9 @@ volatile uint64_t nx_ly506_skip;
 volatile uint64_t nx_ly506_cont_f8;
 volatile uint64_t nx_ly506_cont_18;
 volatile uint64_t nx_ly506_cont_ac;
+volatile uint64_t nx_ly509_pk_cont;
 __attribute__((used, noinline)) static void nx_ly506_entry(uint64_t pm, uint64_t key,
-    uint64_t flags, uint64_t lr) {
+    uint64_t flags, uint64_t lr, uint64_t fp) {
   static unsigned n;
   unsigned k = ++n;
   if (k > 160u && (k & 31u) != 0u) return;
@@ -8280,11 +8281,21 @@ __attribute__((used, noinline)) static void nx_ly506_entry(uint64_t pm, uint64_t
     }
   }
   sb[sl] = 0;
-  debugPrintf("[ly506] #%u entry pm=%p key=%llx flags=%llx lr=%llx tbl=%p rng=%llx..%llx t140=%llx s=\"%s\"\n",
+  /* #509: return address in the caller of f62ab0/f846ac (the reader that
+   * asks for this key), from the frame pointer chain. */
+  uint64_t c1 = 0, c2 = 0;
+  if (fp && nx365_readable(fp, 16)) {
+    uint64_t prev = *(volatile uint64_t *)(uintptr_t)fp;
+    c1 = *(volatile uint64_t *)(uintptr_t)(fp + 8);
+    if (prev && nx365_readable(prev, 16))
+      c2 = *(volatile uint64_t *)(uintptr_t)(prev + 8);
+  }
+  debugPrintf("[ly506] #%u entry pm=%p key=%llx flags=%llx lr=%llx tbl=%p rng=%llx..%llx t140=%llx c1=%llx c2=%llx s=\"%s\"\n",
               k, (void *)(uintptr_t)pm, (unsigned long long)key,
               (unsigned long long)flags, (unsigned long long)lr,
               (void *)(uintptr_t)tbl, (unsigned long long)t132,
-              (unsigned long long)t136, (unsigned long long)t140, sb);
+              (unsigned long long)t136, (unsigned long long)t140,
+              (unsigned long long)c1, (unsigned long long)c2, sb);
 }
 __attribute__((naked)) static void nx_tramp_ly506_entry(void) {
   __asm__ volatile(
@@ -8292,13 +8303,14 @@ __attribute__((naked)) static void nx_tramp_ly506_entry(void) {
     "stp x0, x1, [sp, #0]\n"
     "stp x2, x3, [sp, #16]\n"
     "stp x4, x5, [sp, #32]\n"
-    "str x30, [sp, #48]\n"
+    "stp x29, x30, [sp, #48]\n"
     "mov x3, x30\n"
+    "mov x4, x29\n"
     "ldr w2, [sp, #16]\n"
     "ldr x1, [sp, #8]\n"
     "ldr x0, [sp, #0]\n"
     "bl nx_ly506_entry\n"
-    "ldr x30, [sp, #48]\n"
+    "ldp x29, x30, [sp, #48]\n"
     "ldp x4, x5, [sp, #32]\n"
     "ldp x2, x3, [sp, #16]\n"
     "ldp x0, x1, [sp], #64\n"
@@ -8352,14 +8364,60 @@ __attribute__((used, noinline)) static void nx_ly506_out(uint64_t orig_sp, uint6
   static unsigned n;
   unsigned k = ++n;
   if (k > 160u && (k & 31u) != 0u) return;
-  uint64_t fid = 0, path = 0;
+  uint64_t fid = 0, mid = 0, path = 0;
   if (nx365_readable(orig_sp + 32, 16)) {
     fid = *(volatile uint32_t *)(uintptr_t)(orig_sp + 32);
+    mid = *(volatile uint32_t *)(uintptr_t)(orig_sp + 36);
     path = *(volatile uint64_t *)(uintptr_t)(orig_sp + 40);
   }
-  debugPrintf("[ly506] out #%u ret=%llu fid=%llu path=%llx\n", k,
+  debugPrintf("[ly506] out #%u ret=%llu fid=%llu mid=%llx path=%llx\n", k,
               (unsigned long long)ret, (unsigned long long)fid,
-              (unsigned long long)path);
+              (unsigned long long)mid, (unsigned long long)path);
+}
+/* #509: f848b4(pm, m_FileID, rec*, out_key, flags) is the only place that
+ * hands {fid, pathID} to f958e0 to get/allocate a persistent key. Log the
+ * raw incoming pair so we can tell whether the bad {2,1} record comes from
+ * the reader (m_FileID/m_PathID read from the file) or from the key map. */
+__attribute__((used, noinline)) static void nx_ly509_pk(uint64_t pm, uint64_t w1,
+    uint64_t x2, uint64_t flags, uint64_t lr) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 96u && (k & 31u) != 0u) return;
+  uint64_t r0 = 0, r8 = 0;
+  if (x2 && nx365_readable(x2, 16)) {
+    r0 = *(volatile uint32_t *)(uintptr_t)x2;
+    r8 = *(volatile uint64_t *)(uintptr_t)(x2 + 8);
+  }
+  debugPrintf("[ly509] pk #%u pm=%p w1=%llx rec0=%llx rec8=%llx flags=%llx lr=%llx\n",
+              k, (void *)(uintptr_t)pm, (unsigned long long)w1,
+              (unsigned long long)r0, (unsigned long long)r8,
+              (unsigned long long)flags, (unsigned long long)lr);
+}
+__attribute__((naked)) static void nx_tramp_ly509_pk(void) {
+  __asm__ volatile(
+    "sub sp, sp, #64\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x29, x30, [sp, #48]\n"
+    "mov x3, x4\n"
+    "ldr x4, [sp, #56]\n"
+    "ldr x2, [sp, #16]\n"
+    "ldr x1, [sp, #8]\n"
+    "ldr x0, [sp, #0]\n"
+    "bl nx_ly509_pk\n"
+    "ldp x29, x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #64\n"
+    "ldr x25, [x2, #8]\n"
+    "ldr w26, [x2]\n"
+    "mov x21, x3\n"
+    "str w26, [sp, #28]\n"
+    "adrp x16, nx_ly509_pk_cont\n"
+    "ldr x16, [x16, :lo12:nx_ly509_pk_cont]\n"
+    "br x16\n"
+  );
 }
 __attribute__((naked)) static void nx_tramp_ly506_out(void) {
   __asm__ volatile(
@@ -8395,6 +8453,7 @@ static void nx_ly506_install(uintptr_t ub) {
   static const uint32_t exp_ac[4] = { 0xd10243ffu, 0xa90567feu, 0xa9065ff8u, 0xa90757f6u };
   static const uint32_t exp_f8[4] = { 0xaa0003f7u, 0xb50002c0u, 0xf9404260u, 0x910083e2u };
   static const uint32_t exp_18[4] = { 0x360001e0u, 0xb94023e1u, 0xf94017e2u, 0xaa1303e0u };
+  static const uint32_t exp_pk[4] = { 0xf9400459u, 0xb940005au, 0xaa0303f5u, 0xb9001ffau };
   nx_ly506_skip    = ub + 0xf84854u;
   nx_ly506_cont_ac = ub + 0xf846bcu;
   nx_ly506_cont_f8 = ub + 0xf84808u;
@@ -8402,6 +8461,8 @@ static void nx_ly506_install(uintptr_t ub) {
   nx_rmw442_install_one(ub, 0xf846acu, exp_ac, (void *)nx_tramp_ly506_entry, "ly506-entry");
   nx_rmw442_install_one(ub, 0xf847f8u, exp_f8, (void *)nx_tramp_ly506_cache, "ly506-cache");
   nx_rmw442_install_one(ub, 0xf84818u, exp_18, (void *)nx_tramp_ly506_out, "ly506-out");
+  nx_ly509_pk_cont = ub + 0xf848dcu;
+  nx_rmw442_install_one(ub, 0xf848ccu, exp_pk, (void *)nx_tramp_ly509_pk, "ly509-pk");
 }
 static void nx_rs456_install(uintptr_t ub) {
   static const uint32_t exp_pre[4]  = { 0xf9400000u, 0xaa1f03f8u, 0xb4000380u, 0xb9401ae8u };
