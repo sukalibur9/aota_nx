@@ -1067,9 +1067,12 @@ static void watchdog_main(void *unused) {
      * test #331's wd290.log stopped after its boot line, which could equally
      * mean "thread never ran again" or "fsdev write was never committed". */
     if (loops <= 8) xd_stage_raw("stage:wd-awake");
-    if (loops <= 8 || (loops % 30) == 0)
-      wd290_log("[wd292] awake n=%d frame=%d idle_ms=%llu\n", loops, g_frame,
-                (unsigned long long)(tick_to_ns(now - g_last_progress) / 1000000ull));
+    if (loops <= 8 || (loops % 30) == 0) {
+      extern volatile unsigned nx495_build_seq, nx_rd498_prog;
+      wd290_log("[wd292] awake n=%d frame=%d idle_ms=%llu build=%u rd498=%u\n", loops, g_frame,
+                (unsigned long long)(tick_to_ns(now - g_last_progress) / 1000000ull),
+                (unsigned)nx495_build_seq, (unsigned)nx_rd498_prog);
+    }
     /* #291: unconditional early snapshots -- see DIAG_STATE_NS. */
     if (state_dumps < DIAG_STATE_DUMPS &&
         tick_to_ns(now - start) >= (uint64_t)(state_dumps + 1) * DIAG_STATE_NS) {
@@ -1421,10 +1424,18 @@ static void wedge330_main(void *unused) {
      * from being killed: in #401 nothing logged at all after ~7 s, so the pair
      * only trips on a real wedge -- and it now trips twice as fast as #382's
      * 120 s, i.e. while the user is still looking at the black screen. */
-    if (tick_to_ns(flush_idle) >= 60000000000ull) trigger = 2;
-    else if (tick_to_ns(frame_idle) >= 45000000000ull &&
-             tick_to_ns(idle) >= 30000000000ull) trigger = 1;
-    else if (tick_to_ns(idle) >= 120000000000ull) trigger = 3;
+    /* #510: #509 proved frame 1 was still loading when this catcher fired.
+     * Our own 1500 ms fallback-type wait (nx_rd478_pre) makes frame 0 take
+     * ~2 min (78 waits) and frame 1 ~2 min (72 waits); at 116 s the loader
+     * finally woke main ([fxown] WAKE ... by tid=2291) and main resumed
+     * (PhysicsCore2DModule class lookups, prefs, thread create), then ran
+     * ~60 s with no debug line and the old 30/45 s gates broke it. Widen all
+     * windows so a genuinely slow load can finish; a real wedge still trips.
+     * (see AGENTS.md #509) */
+    if (tick_to_ns(flush_idle) >= 90000000000ull) trigger = 2;
+    else if (tick_to_ns(frame_idle) >= 150000000000ull &&
+             tick_to_ns(idle) >= 75000000000ull) trigger = 1;
+    else if (tick_to_ns(idle) >= 180000000000ull) trigger = 3;
     /* #497: #496 stayed in frame 1 for 30 min while producers kept logging
      * (futex/alloc spam), so idle never grew and this catcher never fired --
      * and the snoop thread wedged mid-write, so its own detector never
@@ -1433,8 +1444,8 @@ static void wedge330_main(void *unused) {
     /* #498: #497's 90 s trigger-4 did not fire because the snoop freeze
      * detector faulted first while main was still doing layout/read work.
      * Require the main-thread progress counters to be flat for 30 s too. */
-    else if (tick_to_ns(frame_idle) >= 90000000000ull && fr <= 1 &&
-             tick_to_ns(prog_idle) >= 30000000000ull) trigger = 4;
+    else if (tick_to_ns(frame_idle) >= 240000000000ull && fr <= 1 &&
+             tick_to_ns(prog_idle) >= 60000000000ull) trigger = 4;
     /* #402: the old "still busy" debugPrintf is GONE. Test #401 produced no
      * creport at all, and the only I/O this catcher ever did was that line:
      * once the stdio/fs path wedges (#289) the write never returns, so the
