@@ -8360,19 +8360,82 @@ __attribute__((naked)) static void nx_tramp_ly506_cache(void) {
     "br x16\n"
   );
 }
-__attribute__((used, noinline)) static void nx_ly506_out(uint64_t orig_sp, uint64_t ret) {
-  static unsigned n;
+__attribute__((used, noinline)) static void nx_ly506_out(uint64_t orig_sp, uint64_t ret,
+    uint64_t pm, uint64_t key, uint64_t flags, uint64_t *obj_out) {
+  static unsigned n, nretry;
   unsigned k = ++n;
-  if (k > 160u && (k & 31u) != 0u) return;
+  *obj_out = 0;
   uint64_t fid = 0, mid = 0, path = 0;
   if (nx365_readable(orig_sp + 32, 16)) {
     fid = *(volatile uint32_t *)(uintptr_t)(orig_sp + 32);
     mid = *(volatile uint32_t *)(uintptr_t)(orig_sp + 36);
     path = *(volatile uint64_t *)(uintptr_t)(orig_sp + 40);
   }
-  debugPrintf("[ly506] out #%u ret=%llu fid=%llu mid=%llx path=%llx\n", k,
-              (unsigned long long)ret, (unsigned long long)fid,
-              (unsigned long long)mid, (unsigned long long)path);
+  if (k <= 160u || (k & 31u) == 0u)
+    debugPrintf("[ly506] out #%u ret=%llu fid=%llu mid=%llx path=%llx\n", k,
+                (unsigned long long)ret, (unsigned long long)fid,
+                (unsigned long long)mid, (unsigned long long)path);
+  /* #511: #510 (bad mode, same as #503/#504) fails the very first
+   * non-zero persistent-key lookup during the frame-0 Bloom read: key
+   * 7e2510500002030 -> map result fid=2 path=0x100000001, then f8537c
+   * lookup fails (foundv=0), Unity keeps the fallback MonoBehaviour layout
+   * and the object read is short (52/164) -> 24 SHORT / 316 layout errors /
+   * crash libil2cpp+0x5bc5bbc.  In good #509 the same key never reaches the
+   * map lookup there: f84c18 already returns the cached object (later at
+   * line 13460 -> 0x1014120100), and foundv=0 is zero for the whole run.
+   * All bad results seen in #503/#504/#510 are path=0x100000001 or 1 with
+   * fid=2.  Retry cache + map lookup for a short time: if the other loader
+   * thread catches up, use the corrected location / cached object.  Stock
+   * behaviour is kept when every retry still gives the same bad result. */
+  if ((ret & 1) && (path == 1 || path == 0x100000001) && pm && key) {
+    uint64_t ub = (uint64_t)(uintptr_t)unity_mod.load_virtbase;
+    typedef uint64_t (*pm_fn)(uint64_t, uint64_t, uint64_t);
+    pm_fn fcache = (pm_fn)(uintptr_t)(ub + 0xf84c18u);
+    pm_fn fmap   = (pm_fn)(uintptr_t)(ub + 0xf95820u);
+    if (nretry < 40u) {
+      nretry++;
+      uint64_t map = 0;
+      if (nx365_readable(pm + 128, 8))
+        map = *(volatile uint64_t *)(uintptr_t)(pm + 128);
+      int logit = (nretry <= 8u || (nretry & 3u) == 0u);
+      if (logit && map && nx365_readable(map + 104, 40))
+        debugPrintf("[ly511] map #%u tbl=%llx p104=%llx n112=%llx w120=%llx lo132=%llx hi136=%llx loc140=%llx\n",
+                    nretry, (unsigned long long)map,
+                    (unsigned long long)*(volatile uint64_t *)(uintptr_t)(map + 104),
+                    (unsigned long long)*(volatile uint32_t *)(uintptr_t)(map + 112),
+                    (unsigned long long)*(volatile uint32_t *)(uintptr_t)(map + 120),
+                    (unsigned long long)*(volatile uint32_t *)(uintptr_t)(map + 132),
+                    (unsigned long long)*(volatile uint32_t *)(uintptr_t)(map + 136),
+                    (unsigned long long)*(volatile uint32_t *)(uintptr_t)(map + 140));
+      for (int a = 1; a <= 6; a++) {
+        svcSleepThread(150000000ULL);
+        uint64_t obj = fcache(pm, key, flags);
+        if (obj) {
+          *obj_out = obj;
+          if (logit)
+            debugPrintf("[ly511] retry #%u key=%llx a=%d CACHE obj=%llx\n",
+                        nretry, (unsigned long long)key, a,
+                        (unsigned long long)obj);
+          *(volatile uint64_t *)(uintptr_t)(orig_sp + 40) = 0;
+          return;
+        }
+        uint64_t t[2] = { ~0ull, 0 };
+        uint64_t r = fmap(map, key, (uint64_t)(uintptr_t)t);
+        if (logit)
+          debugPrintf("[ly511] retry #%u key=%llx a=%d map r=%llu fid=%llx mid=%llx path=%llx\n",
+                      nretry, (unsigned long long)key, a,
+                      (unsigned long long)(r & 1),
+                      (unsigned long long)(uint32_t)t[0],
+                      (unsigned long long)(uint32_t)(t[0] >> 32),
+                      (unsigned long long)t[1]);
+        if ((r & 1) && t[1] != 1 && t[1] != 0x100000001) {
+          *(volatile uint64_t *)(uintptr_t)(orig_sp + 32) = t[0];
+          *(volatile uint64_t *)(uintptr_t)(orig_sp + 40) = t[1];
+          return;
+        }
+      }
+    }
+  }
 }
 /* #509: f848b4(pm, m_FileID, rec*, out_key, flags) is the only place that
  * hands {fid, pathID} to f958e0 to get/allocate a persistent key. Log the
@@ -8422,19 +8485,26 @@ __attribute__((naked)) static void nx_tramp_ly509_pk(void) {
 __attribute__((naked)) static void nx_tramp_ly506_out(void) {
   __asm__ volatile(
     "mov x9, sp\n"
-    "sub sp, sp, #64\n"
+    "sub sp, sp, #80\n"
     "stp x0, x1, [sp, #0]\n"
     "stp x2, x3, [sp, #16]\n"
     "stp x4, x5, [sp, #32]\n"
     "stp x9, x30, [sp, #48]\n"
+    "str xzr, [sp, #64]\n"
     "mov x0, x9\n"
     "ldr x1, [sp, #0]\n"
+    "mov x2, x19\n"
+    "mov x3, x22\n"
+    "mov x4, x21\n"
+    "add x5, sp, #64\n"
     "bl nx_ly506_out\n"
+    "ldr x23, [sp, #64]\n"
     "ldr x30, [sp, #56]\n"
     "ldr x9, [sp, #48]\n"
     "ldp x4, x5, [sp, #32]\n"
     "ldp x2, x3, [sp, #16]\n"
-    "ldp x0, x1, [sp], #64\n"
+    "ldp x0, x1, [sp], #80\n"
+    "cbnz x23, .Lly506_ohit\n"
     "tst w0, #1\n"
     "b.eq .Lly506_oskip\n"
     "ldr w1, [sp, #32]\n"
@@ -8442,6 +8512,10 @@ __attribute__((naked)) static void nx_tramp_ly506_out(void) {
     "mov x0, x19\n"
     "adrp x16, nx_ly506_cont_18\n"
     "ldr x16, [x16, :lo12:nx_ly506_cont_18]\n"
+    "br x16\n"
+    ".Lly506_ohit:\n"
+    "adrp x16, nx_ly506_skip\n"
+    "ldr x16, [x16, :lo12:nx_ly506_skip]\n"
     "br x16\n"
     ".Lly506_oskip:\n"
     "adrp x16, nx_ly506_skip\n"
