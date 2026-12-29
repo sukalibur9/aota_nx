@@ -696,6 +696,77 @@ static void fx433_poll_delay(unsigned assists, volatile int32_t *uaddr) {
   svcSleepThread(1000000ULL);
 }
 
+/* #508: the #507 stack scan pinned the frame-1 stall to one exact loop:
+ * libunity+0x10c47bc (the loading-manager wait called from nativeRender via
+ * 0x1108c88) polls a 1 ms futex on manager+0x220 until the manager's worker
+ * thread (arg=manager, entry 0x1239610, tid 1758) posts completions; that
+ * worker thread is parked forever on manager+0x80 (event wait 0x791c98).
+ * The manager is the 0x10c25a8 singleton, 0x378 bytes.  Dump its state and
+ * its two request lists (A: +0x328/+0x338, B: +0x348/+0x358) when main first
+ * enters the 1 ms wait and again at sample #1024, so the next log says which
+ * list/count is stuck and whether a request object is still queued. */
+static u64 mgr508_r64(const unsigned char *b, u64 off) {
+  u64 v = 0;
+  __builtin_memcpy(&v, b + off, 8);
+  return v;
+}
+static void mgr508_dump(uintptr_t mgr, const char *when) {
+  if (!nx_addr_readable(mgr, 0x378)) {
+    debugPrintf("[mgr508] %s mgr=%p unreadable\n", when, (void *)mgr);
+    return;
+  }
+  unsigned char b[0x378];
+  __builtin_memcpy(b, (const void *)mgr, sizeof b);
+  static const u32 offs[] = {
+    0x80,0x88,0x90,0x98,0xa0,0xc0,0x140,0x1d0,
+    0x220,0x260,0x2a0,0x2e0,0x320,0x324,0x328,0x330,
+    0x338,0x340,0x348,0x350,0x358,0x360,0x368,0x370,
+  };
+  debugPrintf("[mgr508] %s mgr=%p tid=%d\n", when, (void *)mgr, gettid_fake());
+  for (unsigned i = 0; i < sizeof offs / sizeof offs[0]; i += 4) {
+    debugPrintf("[mgr508] %s +%03x=%llx +%03x=%llx +%03x=%llx +%03x=%llx\n",
+                when,
+                offs[i], (unsigned long long)mgr508_r64(b, offs[i]),
+                offs[i+1], (unsigned long long)mgr508_r64(b, offs[i+1]),
+                offs[i+2], (unsigned long long)mgr508_r64(b, offs[i+2]),
+                offs[i+3], (unsigned long long)mgr508_r64(b, offs[i+3]));
+  }
+  for (int li = 0; li < 2; li++) {
+    const u64 op = li ? 0x348 : 0x328;
+    const u64 oc = li ? 0x358 : 0x338;
+    u64 lptr = mgr508_r64(b, op), lcnt = mgr508_r64(b, oc);
+    debugPrintf("[mgr508] %s list%s ptr=%llx cnt=%llu\n", when, li ? "B" : "A",
+                (unsigned long long)lptr, (unsigned long long)lcnt);
+    if (!lptr || !lcnt) continue;
+    u64 lim = lcnt > 4 ? 4 : lcnt;
+    if (!nx_addr_readable((uintptr_t)lptr, (size_t)(lim * 8))) {
+      debugPrintf("[mgr508] %s list%s array unreadable\n", when, li ? "B" : "A");
+      continue;
+    }
+    for (u64 k = 0; k < lim; k++) {
+      u64 item = 0;
+      __builtin_memcpy(&item, (const void *)(uintptr_t)(lptr + 8 * k), 8);
+      if (!item || !nx_addr_readable((uintptr_t)item, 0x68)) {
+        debugPrintf("[mgr508] %s item%s[%llu]=%llx (unreadable)\n", when,
+                    li ? "B" : "A", (unsigned long long)k, (unsigned long long)item);
+        continue;
+      }
+      unsigned char ib[0x68];
+      __builtin_memcpy(ib, (const void *)(uintptr_t)item, sizeof ib);
+      debugPrintf("[mgr508] %s item%s[%llu]=%llx vt=%llx f08=%llx f30=%llx f40=%llx f48=%llx f50=%llx f58=%llx f60=%llx\n",
+                  when, li ? "B" : "A", (unsigned long long)k, (unsigned long long)item,
+                  (unsigned long long)mgr508_r64(ib, 0x00),
+                  (unsigned long long)mgr508_r64(ib, 0x08),
+                  (unsigned long long)mgr508_r64(ib, 0x30),
+                  (unsigned long long)mgr508_r64(ib, 0x40),
+                  (unsigned long long)mgr508_r64(ib, 0x48),
+                  (unsigned long long)mgr508_r64(ib, 0x50),
+                  (unsigned long long)mgr508_r64(ib, 0x58),
+                  (unsigned long long)mgr508_r64(ib, 0x60));
+    }
+  }
+}
+
 static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct timespec *to) {
   const int cmd = op & FUTEX_CMD_MASK;
   if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
@@ -731,6 +802,13 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
         else
           debugPrintf("[map507] main wait ua=%p query FAILED tid=%d\n",
                       (void *)uaddr, gettid_fake());
+      }
+      /* #508: main waits at manager+0x220 with a 1 ms timeout while the
+       * loading manager has pending work; dump the manager object once on the
+       * first such wait and once at sample #1024. */
+      if (val == 0 && to && to->tv_sec == 0 && to->tv_nsec == 1000000L &&
+          (mlw_n == 0 || mlw_n == 1024)) {
+        mgr508_dump((uintptr_t)uaddr - 0x220, mlw_n == 0 ? "first1ms" : "sample1024");
       }
       if (mlw_n < 4 || (mlw_n & 1023) == 0) {
         u64 w[4] = { 0, 0, 0, 0 };
