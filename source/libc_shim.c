@@ -3563,17 +3563,57 @@ static int fb_fixed(void *addr, size_t length, int prot) {
  * unrecorded; every consumer path still guards by range, so an unrecorded
  * trim degrades to a VA no-op. */
 #define FB_PHANTOM_MAX 32
-static struct { uint8_t *base; size_t len; } fb_phantom_tab[FB_PHANTOM_MAX];
+static struct { uint8_t *base; size_t len; uint64_t snap[4]; } fb_phantom_tab[FB_PHANTOM_MAX];
 static int fb_phantom_add(uint8_t *base, size_t len) {
   for (int i = 0; i < FB_PHANTOM_MAX; i++)
     if (!fb_phantom_tab[i].len) {
       fb_phantom_tab[i].base = base;
+      for (int k = 0; k < 4; k++)   /* #513: snapshot the first 32 bytes */
+        fb_phantom_tab[i].snap[k] = __atomic_load_n(&((volatile uint64_t *)base)[k], __ATOMIC_RELAXED);
       __atomic_store_n(&fb_phantom_tab[i].len, len, __ATOMIC_RELEASE);   /* #363 */
       debugPrintf("[fb129] phantom tail %p +%zu MB (slot %d)\n",
                   (void *)base, len >> 20, i);
       return 1;
     }
   return 0;
+}
+/* #513: watch the first 32 bytes of every live phantom tail. #512 crashed in
+ * _malloc_r's split path (set_foot store) with a chunk at 0x55c4000000 -- the
+ * very start of block #1's phantom (base + 128 MB) -- whose size field held a
+ * Unity heap pointer (0x55c181c0e8), not a newlib size. No mprotect reached
+ * the phantom ([mp493] = 0), so something wrote there directly. Report every
+ * change (old -> new) with the wrapper site that observed it, so the log
+ * shows when and where the smashing starts. */
+void fb_phantom_watch(const char *site) {
+  static volatile int busy = 0;
+  static unsigned long changes = 0;
+  if (busy) return;
+  busy = 1;
+  for (int i = 0; i < FB_PHANTOM_MAX; i++) {
+    size_t l = __atomic_load_n(&fb_phantom_tab[i].len, __ATOMIC_ACQUIRE);
+    uint8_t *b = fb_phantom_tab[i].base;
+    if (!l || !b) continue;
+    uint64_t now[4];
+    for (int k = 0; k < 4; k++)
+      now[k] = __atomic_load_n(&((volatile uint64_t *)b)[k], __ATOMIC_RELAXED);
+    int diff = 0;
+    for (int k = 0; k < 4; k++)
+      if (now[k] != fb_phantom_tab[i].snap[k]) diff = 1;
+    if (!diff) continue;
+    unsigned long n = ++changes;
+    if (n <= 256ul)
+      debugPrintf("[phw513] #%lu slot=%d base=%p seen at %s: "
+                  "%016llx %016llx %016llx %016llx -> %016llx %016llx %016llx %016llx\n",
+                  n, i, (void *)b, site,
+                  (unsigned long long)fb_phantom_tab[i].snap[0],
+                  (unsigned long long)fb_phantom_tab[i].snap[1],
+                  (unsigned long long)fb_phantom_tab[i].snap[2],
+                  (unsigned long long)fb_phantom_tab[i].snap[3],
+                  (unsigned long long)now[0], (unsigned long long)now[1],
+                  (unsigned long long)now[2], (unsigned long long)now[3]);
+    for (int k = 0; k < 4; k++) fb_phantom_tab[i].snap[k] = now[k];
+  }
+  busy = 0;
 }
 /* 1 if [addr, addr+len) is (the bulk of) a live phantom tail; same matching
  * rules as oc_phantom_match (the trim starts at most one page early and
@@ -3700,19 +3740,23 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
        * Keep TWO alignment units (128 MB) per heap-fallback over-map block so
        * the observed second unit is real, owned memory and the phantom starts
        * at +128 MB (mva_aliases also keeps newlib out of that 128 MB). */
-      if (keptp > onep) {
-        const size_t keep2 = (keptp >= 2u * onep) ? 2u * onep : keptp;
-        alloc = keep2 * MMAP_PAGE;
-        static unsigned fb512_n = 0;
-        if (fb512_n++ < 16u)
-          debugPrintf("[fb512] fallback over-map %u KB: keep %u MB of the %u MB block "
-                      "(phantom %u MB guarded) lr=%p\n",
-                      (unsigned)(length >> 10), (unsigned)(alloc >> 20),
-                      (unsigned)(kept_block >> 20),
-                      (unsigned)((len - alloc) >> 20), caller);
-      } else {
-        alloc = kept_block;
-      }
+      /* #513: #512 kept 128 MB (two units) and the run still died in
+       * _malloc_r: the chunk header at the start of the phantom (block #1
+       * base 0x55bc000000 + 128 MB = 0x55c4000000) had been overwritten with
+       * a Unity heap pointer (0x55c181c0e8) although no mprotect ever touched
+       * the phantom ([mp493] = 0). The engine wrote at +128 MB, exactly where
+       * newlib's next chunk header sits. Back the WHOLE engine block
+       * (kept_block = 256 MB) from newlib again, so every byte the engine can
+       * write inside its block belongs to our single chunk; only the 64 MB
+       * alignment slack stays phantom (the engine trims it at once, [ph459]). */
+      (void)onep;
+      alloc = kept_block;
+      static unsigned fb513_n = 0;
+      if (fb513_n++ < 16u)
+        debugPrintf("[fb513] fallback over-map %u KB: keep full %u MB engine block "
+                    "(phantom %u MB slack) lr=%p\n",
+                    (unsigned)(length >> 10), (unsigned)(alloc >> 20),
+                    (unsigned)((len - alloc) >> 20), caller);
     }
   }
   /* #339: an identical read-only file map gets the same pages (see g_share).
@@ -4113,6 +4157,7 @@ static long file_copy_private(int fd, void *dst, size_t len, long off) {
 void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long offset) {
   (void)addr; (void)prot;
   if (length == 0) length = 1;
+  fb_phantom_watch("mmap");   /* #513 */
 
   /* #490: name the call site of big RW anonymous maps. #489 showed a 16 MB RW
    * anon map repeated 23040 times (13 served, then `[fb316] memalign FAILED`)
@@ -4257,13 +4302,13 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
         length + MMAP_PAGE >= 2 * MMAP_UNITY_ALIGN) {
       unsigned mb413 = (unsigned)(length >> 20);
       /* #414: the engine block is `length + PAGE - MMAP_UNITY_ALIGN` bytes
-       * ([fb129] 327676 KB request -> 256 MB block). #512: the heap-fallback
-       * path now keeps 128 MB (two alignment units, [mp493] in #511) of each
-       * over-map block, so charge the budget that kept size. */
+       * ([fb129] 327676 KB request -> 256 MB block). #513: the heap-fallback
+       * path backs the whole engine block again ([fb513]), so charge the full
+       * block to the budget (cap 1280 MB -> up to five blocks). */
       unsigned mb413_block = (unsigned)
           ((length + MMAP_PAGE - MMAP_UNITY_ALIGN + ((size_t)1 << 20) - 1) >> 20);
       if (mb413_block < 1u) mb413_block = 1u;
-      unsigned mb413_real = mb413_block > 128u ? 128u : mb413_block;
+      unsigned mb413_real = mb413_block;
       unsigned used413 = __atomic_load_n(&g_oc413_fb_mb, __ATOMIC_RELAXED);
       if (used413 + mb413_real > (unsigned)OC413_FALLBACK_MAX_MB) {
         debugPrintf("[oc413] over-map %u MB over heap-fallback budget (%u/%u MB) -> MAP_FAILED lr=%p\n",
@@ -4449,6 +4494,7 @@ static void wb_flush(void *addr, size_t length) {
 }
 
 int munmap_fake(void *addr, size_t length) {
+  fb_phantom_watch("munmap");   /* #513 */
   /* Build #129: a fallback phantom-tail trim is a no-op -- the VA was never
    * allocated, and letting it reach the per-block accounting could free
    * pages of a newer allocation that reused the slack in the meantime. */
@@ -4474,6 +4520,7 @@ int munmap_fake(void *addr, size_t length) {
 // the alias address, PROT_NONE decommits it (safe -- reuse re-mprotects to RW).
 // In heap-backed mode the arena is always RW so this is a no-op.
 int mprotect_fake(void *addr, size_t len, int prot) {
+  fb_phantom_watch("mprotect");   /* #513 */
   /* Diagnostic (fires even heap-backed): measure Unity's commit pattern so we can
    * confirm it commits PROT_NONE reservations via mprotect(RW) and size the
    * overcommit commit-pool. Tracks cumulative RW-commit vs PROT_NONE-decommit

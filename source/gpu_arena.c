@@ -421,6 +421,16 @@ static void m145_track(void *p, size_t sz, uintptr_t caller);
  * or one of its phantom tails still claims (the #362 metadata corruption).
  * Lock-free, so it is safe from the wrappers below. */
 int mva_aliases(const void *p, size_t len);
+/* #513: phantom-tail write watcher (libc_shim.c) + safe realloc copy length. */
+void fb_phantom_watch(const char *site);
+static size_t realloc_copy_limit(const void *p, size_t want) {
+  MemoryInfo mi; u32 pi;
+  if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)p))) return 0;
+  uintptr_t base = (uintptr_t)p, end = (uintptr_t)mi.addr + mi.size;
+  if (base >= end) return 0;
+  size_t avail = (size_t)(end - base);
+  return want < avail ? want : avail;
+}
 
 /* #363: if newlib handed out an aliased block, take a bigger one instead. The
  * request only grows in the pathological case; the caller still gets >= sz
@@ -461,6 +471,7 @@ static void *mva_guard(void *p, size_t al, size_t sz, int use_memalign) {
 
 void *__wrap_malloc(size_t sz) {
 #if CANARY_ENABLE
+  fb_phantom_watch("malloc");
   void *rp = __real_malloc(sz + 8);
   if (!rp) mem403_fail("malloc", sz, 0, (void *)__builtin_return_address(0));   /* #403 */
   void *p = mva_guard(rp, 0, sz, 0);   /* #363 */
@@ -1056,6 +1067,7 @@ uintptr_t mem288_top_caller(unsigned *n, unsigned *live_mb, unsigned *max1_mb) {
 
 void *__wrap_memalign(size_t al, size_t sz) {
 #if CANARY_ENABLE
+  fb_phantom_watch("memalign");
   void *p = mva_guard(__real_memalign(al ? al : 8, sz + 8), al, sz, 1);   /* #363 */
   can_track(p, sz, (uintptr_t)__builtin_return_address(0)); m145_track(p, sz, (uintptr_t)__builtin_return_address(0)); return p;
 #else
@@ -1126,6 +1138,7 @@ void *__wrap_memalign(size_t al, size_t sz) {
 }
 void *__wrap_calloc(size_t n, size_t s) {
 #if CANARY_ENABLE
+  fb_phantom_watch("calloc");
   if (s && n > (SIZE_MAX - 8) / s) return NULL;
   size_t sz = n * s;
   void *p = __real_malloc(sz + 8);
@@ -1139,8 +1152,43 @@ void *__wrap_calloc(size_t n, size_t s) {
 }
 void *__wrap_realloc(void *p, size_t sz) {
 #if CANARY_ENABLE
-  if (p) { can_untrack_check((uintptr_t)p); m145_untrack(p); }
-  void *q = __real_realloc(p, sz + 8); can_track(q, sz, (uintptr_t)__builtin_return_address(0)); m145_track(q, sz, (uintptr_t)__builtin_return_address(0)); return q;
+  const uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+  fb_phantom_watch("realloc");
+  if (p) {
+    /* #513: guard realloc the same way free is guarded (#161/#ocfree). A
+     * managed/OC/fallback pointer -- or any pointer whose chunk head at p-8 is
+     * not a plausible newlib size -- would make _realloc_r splice the free
+     * list with a garbage size (the #511/#512 heap-metadata corruption). Log
+     * it, copy into a fresh newlib block and leak the old one. */
+    uintptr_t a = (uintptr_t)p;
+    uint64_t head = 0;
+    int readable = (a >= 0x1000 && a < 0x8000000000ULL);
+    if (readable) head = *(volatile uint64_t *)(a - 8);
+    const char *why = 0;
+    if ((a & 7) || !readable) why = "misaligned";
+    else if (oc_ptr_is_oc(p)) why = "managed-mmap";
+    else if (gpua_owns(p)) why = "gpu-arena";
+    else {
+      size_t csz = (size_t)(head & ~(uint64_t)7);
+      if ((head & 6) || csz < 32 || (csz & 15) || csz > (size_t)0x40000000) why = "chunk-head";
+    }
+    if (why) {
+      static unsigned rl513_n = 0;
+      unsigned n = ++rl513_n;
+      if (n <= 64u || (n & 63u) == 0u)
+        debugPrintf("[rl513] #%u %s realloc(%p, %zu) head=%016llx caller=%p -- copy+leak\n",
+                    n, why, p, sz, (unsigned long long)head, (void *)ra);
+      void *q = __real_malloc(sz + 8);
+      if (q) {
+        size_t ncopy = (why[0] == 'm' && why[1] == 'i') ? 0 : realloc_copy_limit(p, sz);
+        if (ncopy) memcpy(q, p, ncopy);
+        can_track(q, sz, ra); m145_track(q, sz, ra);
+      }
+      return q;
+    }
+    can_untrack_check(a); m145_untrack(p);
+  }
+  void *q = __real_realloc(p, sz + 8); can_track(q, sz, ra); m145_track(q, sz, ra); return q;
 #else
   /* An arena block is NOT a newlib block: handing it to realloc would corrupt the
    * heap. Copy out to a real allocation and release the arena slot. */
@@ -1210,6 +1258,7 @@ void *__wrap_memcpy(void *dst, const void *src, size_t n) {
 void __wrap_free(void *p) {
   uintptr_t a = (uintptr_t)p;
   if (a == 0) return;                         /* free(NULL): no-op */
+  fb_phantom_watch("free");                   /* #513 */
   if ((a & 7) != 0 || a >= 0x8000000000ULL) { /* misaligned or past user AS */
     static unsigned n = 0;
     if (n++ < 128)
