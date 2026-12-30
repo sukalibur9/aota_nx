@@ -3682,23 +3682,33 @@ static void *mmap_fallback(size_t length, int prot, int flags, int fd, long offs
     if (keptp < needp) {
       const size_t onep = MMAP_UNITY_ALIGN / MMAP_PAGE;
       kept_block = keptp * MMAP_PAGE;
-      /* #493: [mp492] in test #492 showed every heap-fallback over-map block
-       * only ever gets ONE mprotect-rw of 64 MB at its base (blocks 1,2,9,12,14:
-       * `highest protected now 65536 KB of 262144 KB`), and the OC-hosted
-       * 256 MB blocks commit the same 64 MB at base. Backing the full 256 MB
-       * engine block from newlib burned 192 MB of heap per fallback block
-       * (5 x 192 = 960 MB in #492), leaving heap 2777/21 MB; then a 16 MB
-       * malloc retry loop from libil2cpp+0x2c5b438 could not be served and
-       * il2cpp returned NULL (crash +0x2c3ee80). Keep one alignment unit
-       * (64 MB) of real heap and turn the rest of the engine block plus the
-       * wrapper slack into guarded phantom spans (see fb_phantom_add below). */
+      /* #493: keep only one alignment unit (64 MB) of real heap and turn the
+       * rest of the engine block plus the wrapper slack into guarded phantom
+       * spans (see fb_phantom_add below); backing the full 256 MB from newlib
+       * burned 192 MB of heap per block (#492 OOM).
+       *
+       * #512: test #511 disproved "only ONE mprotect-rw at base". Line 15849:
+       *   [mp493] mprotect inside fallback PHANTOM tail 0x5d68000000 len=65536 KB prot=0x3
+       * -- the engine committed the SECOND 64 MB unit of fallback block #1
+       * (base 0x5d64000000) and wrote Unity objects there (128x
+       * [chunk161] POISONED free in 0x5d6800xxxx..0x5d681dxxxx, caller
+       * libunity+0x73d874). That VA is inside the newlib heap arena (newlib had
+       * even handed out a 1 MB allocation at 0x5d68001000 via [mva363] LAST
+       * RESORT), so the engine's writes smashed newlib's free-list/chunk
+       * headers; the next memalign in fallback #4 died in _malloc_r+0x23c
+       * walking a large bin whose link was NULL (x1=0, far=0x8).
+       * Keep TWO alignment units (128 MB) per heap-fallback over-map block so
+       * the observed second unit is real, owned memory and the phantom starts
+       * at +128 MB (mva_aliases also keeps newlib out of that 128 MB). */
       if (keptp > onep) {
-        alloc = onep * MMAP_PAGE;
-        static unsigned fb493_n = 0;
-        if (fb493_n++ < 16u)
-          debugPrintf("[fb493] fallback over-map %u KB: keep 64 MB of the %u MB block "
+        const size_t keep2 = (keptp >= 2u * onep) ? 2u * onep : keptp;
+        alloc = keep2 * MMAP_PAGE;
+        static unsigned fb512_n = 0;
+        if (fb512_n++ < 16u)
+          debugPrintf("[fb512] fallback over-map %u KB: keep %u MB of the %u MB block "
                       "(phantom %u MB guarded) lr=%p\n",
-                      (unsigned)(length >> 10), (unsigned)(kept_block >> 20),
+                      (unsigned)(length >> 10), (unsigned)(alloc >> 20),
+                      (unsigned)(kept_block >> 20),
                       (unsigned)((len - alloc) >> 20), caller);
       } else {
         alloc = kept_block;
@@ -4247,13 +4257,13 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
         length + MMAP_PAGE >= 2 * MMAP_UNITY_ALIGN) {
       unsigned mb413 = (unsigned)(length >> 20);
       /* #414: the engine block is `length + PAGE - MMAP_UNITY_ALIGN` bytes
-       * ([fb129] 327676 KB request -> 256 MB block). #493: the heap-fallback
-       * path now keeps only 64 MB of each over-map block ([mp492] pattern), so
-       * charge the budget the kept size (5 blocks = 320 MB, not 1280 MB). */
+       * ([fb129] 327676 KB request -> 256 MB block). #512: the heap-fallback
+       * path now keeps 128 MB (two alignment units, [mp493] in #511) of each
+       * over-map block, so charge the budget that kept size. */
       unsigned mb413_block = (unsigned)
           ((length + MMAP_PAGE - MMAP_UNITY_ALIGN + ((size_t)1 << 20) - 1) >> 20);
       if (mb413_block < 1u) mb413_block = 1u;
-      unsigned mb413_real = mb413_block > 64u ? 64u : mb413_block;
+      unsigned mb413_real = mb413_block > 128u ? 128u : mb413_block;
       unsigned used413 = __atomic_load_n(&g_oc413_fb_mb, __ATOMIC_RELAXED);
       if (used413 + mb413_real > (unsigned)OC413_FALLBACK_MAX_MB) {
         debugPrintf("[oc413] over-map %u MB over heap-fallback budget (%u/%u MB) -> MAP_FAILED lr=%p\n",
