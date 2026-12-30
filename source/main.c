@@ -7431,6 +7431,62 @@ static void nx_cb480_install(uintptr_t ib) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #514: bad-mode crash guard at libil2cpp+0x5bc5b6c.
+ *
+ * runs/b513log xdraw.log: tid 9501 Loading.PreloadManager, pc
+ * libil2cpp+0x5bc5bbc, ins `ldp w2,w9,[x8,#24]`, x8=[x19+16]=0x270002c
+ * (invalid), x19=0x7784487fb0.  Caller at +0x5bc5e70 does
+ * x0=[x0+16]; if x0!=0 calls +0x5bc5b6c(x0) then sets [x19+32]=1.
+ * Same deterministic fault in #498/#503/#504/#510.  Guard: if the argument
+ * or its +16 pointer is unreadable, skip the body and return to the caller
+ * (which still sets the flag), logging [bm514].  Normal path unchanged.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_bm514_cont, nx_bm514_x20;
+__attribute__((used, noinline)) static int nx_bm514_check(uint64_t x0) {
+  static unsigned n;
+  uint64_t p = 0;
+  int ok = 0;
+  if (x0 && nx365_readable(x0 + 16, 8)) {
+    p = *(volatile uint64_t *)(uintptr_t)(x0 + 16);
+    if (p && nx365_readable(p + 16, 32)) ok = 1;
+  }
+  if (!ok) {
+    unsigned k = ++n;
+    if (k <= 24u || (k & 63u) == 0u)
+      debugPrintf("[bm514] BAD#%u x0=%llx p=%llx -> skip cleanup\n",
+                  k, (unsigned long long)x0, (unsigned long long)p);
+    return 1;
+  }
+  return 0;
+}
+__attribute__((naked)) static void nx_tramp_bm514(void) {
+  __asm__ volatile(
+    "str x30, [sp, #-48]!\n"
+    "stp x22, x21, [sp, #16]\n"
+    "stp x20, x19, [sp, #32]\n"
+    "mov x19, x0\n"
+    "adrp x20, nx_bm514_x20\n"
+    "ldr x20, [x20, :lo12:nx_bm514_x20]\n"
+    "bl nx_bm514_check\n"
+    "cbnz w0, 1f\n"
+    "adrp x16, nx_bm514_cont\n"
+    "ldr x16, [x16, :lo12:nx_bm514_cont]\n"
+    "br x16\n"
+    "1:\n"
+    "ldp x20, x19, [sp, #32]\n"
+    "ldp x22, x21, [sp, #16]\n"
+    "ldr x30, [sp], #48\n"
+    "ret\n"
+  );
+}
+static void nx_bm514_install(uintptr_t ib) {
+  static const uint32_t exp[4] = { 0xf81d0ffeu, 0xa90157f6u, 0xa9024ff4u, 0x90005814u };
+  nx_bm514_cont = ib + 0x5bc5b80u;
+  nx_bm514_x20  = ib + 0x66c5000u;
+  nx_rmw442_install_one(ib, 0x5bc5b6cu, exp, (void *)nx_tramp_bm514, "bm514");
+}
+
+/* ---------------------------------------------------------------------------
  * Build #455: NULL pointer read in 0xe60258 (loaded resource object).
  *
  * runs/b454log (xdraw.log):
@@ -8523,7 +8579,57 @@ __attribute__((naked)) static void nx_tramp_ly506_out(void) {
     "br x16\n"
   );
 }
+/* #514: f848b4(pm, a1, rec*, out_key, flags) entry trace: log the incoming
+ * {rec0, rec8} pair for every persistent-key intern so the bad {2,1} PPtr
+ * source (object data vs key map) is visible in the next log. */
+volatile uint64_t nx_pp514_cont;
+__attribute__((used, noinline)) static void nx_pp514(uint64_t x0, uint64_t x1,
+    uint64_t x2, uint64_t x3, uint64_t x4, uint64_t lr) {
+  static unsigned n;
+  unsigned k = ++n;
+  if (k > 400u && (k & 15u) != 0u) return;
+  uint64_t r0 = 0, r8 = 0;
+  if (x2 && nx365_readable(x2, 16)) {
+    r0 = *(volatile uint32_t *)(uintptr_t)x2;
+    r8 = *(volatile uint64_t *)(uintptr_t)(x2 + 8);
+  }
+  debugPrintf("[pp514] #%u pm=%llx a1=%llx rec0=%llx rec8=%llx out=%llx fl=%llx lr=%llx\n",
+              k, (unsigned long long)x0, (unsigned long long)x1,
+              (unsigned long long)r0, (unsigned long long)r8,
+              (unsigned long long)x3, (unsigned long long)x4,
+              (unsigned long long)lr);
+}
+__attribute__((naked)) static void nx_tramp_pp514(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "str x30, [sp, #48]\n"
+    "mov x5, x30\n"
+    "ldr x0, [sp, #0]\n"
+    "ldr x1, [sp, #8]\n"
+    "ldr x2, [sp, #16]\n"
+    "ldr x3, [sp, #24]\n"
+    "ldr x4, [sp, #32]\n"
+    "bl nx_pp514\n"
+    "ldr x30, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "sub sp, sp, #0x60\n"
+    "str x30, [sp, #16]\n"
+    "stp x26, x25, [sp, #32]\n"
+    "stp x24, x23, [sp, #48]\n"
+    "adrp x16, nx_pp514_cont\n"
+    "ldr x16, [x16, :lo12:nx_pp514_cont]\n"
+    "br x16\n"
+  );
+}
 static void nx_ly506_install(uintptr_t ub) {
+  static const uint32_t exp_pp[4] = { 0xd10183ffu, 0xf9000bfeu, 0xa90267fau, 0xa9035ff8u };
+  nx_pp514_cont = ub + 0xf848c0u;
+  nx_rmw442_install_one(ub, 0xf848b4u, exp_pp, (void *)nx_tramp_pp514, "pp514");
   static const uint32_t exp_ac[4] = { 0xd10243ffu, 0xa90567feu, 0xa9065ff8u, 0xa90757f6u };
   static const uint32_t exp_f8[4] = { 0xaa0003f7u, 0xb50002c0u, 0xf9404260u, 0x910083e2u };
   static const uint32_t exp_18[4] = { 0x360001e0u, 0xb94023e1u, 0xf94017e2u, 0xaa1303e0u };
@@ -8712,6 +8818,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_rd478_install(ub);      /* #478: log short object-data reads that desync the stream */
   nx_dc479_install((uintptr_t)il2cpp_mod.load_virtbase); /* #479: Dictionary.Clear on a corrupt dict */
   nx_cb480_install((uintptr_t)il2cpp_mod.load_virtbase); /* #480: guard the deserialization callback that owns the dict */
+  nx_bm514_install((uintptr_t)il2cpp_mod.load_virtbase); /* #514: guard bad-mode cleanup crash at il2cpp+0x5bc5b6c */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_ly506_install(ub);      /* #506: key/cache/{fid,path} of the failing persistent lookup */
