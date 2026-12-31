@@ -2718,6 +2718,109 @@ static void nx_as516_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #517: garbage u32-vector count in the SHARED stream reader 0x75a25c.
+ *
+ * runs/b516log (xdraw.log):
+ *   tid=3845 Loading.PreloadManager
+ *   desc=0x101 pc=aota_nx+0x943c48 far=0 esr=92000045   (= memset+0x88)
+ *   ins+0 3d800000 str q0,[x0]      (x0 = 0, x1 = 0, x2 = 0xfe000000)
+ *   lr=libunity+0x75a2b0            (after bl 0x7398a4 in 75a25c)
+ *   stk: libunity+0xf3ebe4 <- 0xf3b37c
+ * 0x75a25c is the shared "read u32 count + resize vector" helper (19 call
+ * sites: 0xf3af50, 0xf3ebe0, ...). It reads the count at 75a294/75a288, stores
+ * it at [sp,#12], then:
+ *   75a2a0 sxtw x1,w8; mov x0,x20; mov w2,#1; bl 0x7398a4 (grow)
+ *   75a2b0 ldr w8,[sp,#12]; cbz; ldr x1,[x20]; lsl x2,w8,#2; bl 0xf9cc3c
+ * 0x7398a4 (the vector grow helper) tail-calls memset(base+old*4, 0, (new-old)*4)
+ * and faults with NULL base when the count is garbage. Here w8 was 0x3f800000
+ * (float 1.0f) read from the desynced stream (bad mode again: 24 [rd478] SHORT,
+ * 324 layout warnings, 22 foundv=0; [as516] and [as401] never fired).
+ * Clamp counts > 2M elements (= 8 MB of u32, the st477 rule) to 0: write 0 into
+ * the stock count slot [sp,#12] and skip the grow/read; the stock reload at
+ * 75a2b0 takes its own cbz and returns with an empty vector. Ordinary counts
+ * replay the four displaced words unchanged. Verify-first on the 4 words.
+ * --------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_as517_cont;   /* -> libunity+0x75a2b0 */
+volatile uint64_t nx_as517_resize;     /* -> libunity+0x7398a4 */
+__attribute__((used)) static uint64_t nx_as517_hits;
+__attribute__((used, noinline)) static void nx_as517_bad(uint64_t stream, uint64_t dst,
+                                                         uint32_t count, uint64_t lr) {
+  uint64_t n = ++nx_as517_hits;
+  if (n > 8 && (n & 63u) != 0u) return;
+  uint64_t cur = 0, lim = 0, f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+  nx_as401_rd(stream + 56, &cur);
+  nx_as401_rd(stream + 72, &lim);
+  nx_as401_rd(stream + 0x00, &f0); nx_as401_rd(stream + 0x08, &f1);
+  nx_as401_rd(stream + 0x10, &f2); nx_as401_rd(stream + 0x18, &f3);
+  debugPrintf("[as517] implausible u32-vector count #%llu count=0x%x (%u elems, %u MB) "
+              "stream=0x%llx dst=0x%llx cur=0x%llx lim=0x%llx room=0x%llx lr=0x%llx -> empty\n",
+              (unsigned long long)n, (unsigned)count, (unsigned)count,
+              (unsigned)(((uint64_t)count * 4u) >> 20),
+              (unsigned long long)stream, (unsigned long long)dst,
+              (unsigned long long)cur, (unsigned long long)lim,
+              (unsigned long long)(lim > cur ? lim - cur : 0),
+              (unsigned long long)lr);
+  debugPrintf("[as517] stream+00=0x%llx 0x%llx 0x10=0x%llx 0x18=0x%llx\n",
+              (unsigned long long)f0, (unsigned long long)f1,
+              (unsigned long long)f2, (unsigned long long)f3);
+}
+__attribute__((naked)) static void nx_tramp_as517(void) {
+  __asm__ volatile(
+    "mov w9, #0x00200000\n"              /* 2M elements = 8 MB of u32 */
+    "cmp w8, w9\n"
+    "b.ls 1f\n"
+    "str wzr, [sp, #12]\n"                /* stock reloads count from here */
+    "stp x30, x0, [sp, #-16]!\n"
+    "mov x0, x19\n"                       /* stream */
+    "mov x1, x20\n"                       /* destination vector */
+    "mov w2, w8\n"                        /* count */
+    "mov x3, x30\n"                       /* caller lr */
+    "adrp x16, nx_as517_bad\n"
+    "add x16, x16, :lo12:nx_as517_bad\n"
+    "blr x16\n"
+    "ldp x30, x0, [sp], #16\n"
+    "b 2f\n"
+    "1:\n"
+    "sxtw x1, w8\n"                       /* displaced 0x75a2a0 */
+    "mov x0, x20\n"                       /* displaced 0x75a2a4 */
+    "mov w2, #1\n"                        /* displaced 0x75a2a8 */
+    "stp x30, x0, [sp, #-16]!\n"
+    "adrp x16, nx_as517_resize\n"
+    "ldr x16, [x16, :lo12:nx_as517_resize]\n"
+    "blr x16\n"                           /* displaced 0x75a2ac */
+    "ldp x30, x0, [sp], #16\n"
+    "2:\n"
+    "adrp x16, nx_ret_as517_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_as517_cont]\n"
+    "br x16\n"                            /* -> 0x75a2b0 ldr w8,[sp,#12]; cbz */
+  );
+}
+#define NX_AS517_VA 0x75a2a0u
+static void nx_as517_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0x93407d01u, 0xaa1403e0u, 0x52800022u, 0x97ff7d7eu };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_AS517_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[as517] SKIP: u32-vector count read mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_as517_cont = ub + 0x75a2b0u;
+  nx_as517_resize = ub + 0x7398a4u;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_as517,
+    (uint32_t)((uintptr_t)nx_tramp_as517 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_AS517_VA), patch, sizeof patch);
+  debugPrintf("[as517] hooked shared u32-vector count read @ %p -> tramp %p cont %p resize %p\n",
+              (void *)(ub + NX_AS517_VA), (void *)nx_tramp_as517,
+              (void *)nx_ret_as517_cont, (void *)nx_as517_resize);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #491: the same desynced-stream garbage count, at the 24-byte vector
  * reader (libunity+0xf3f85c).
  *
@@ -8907,6 +9010,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_as491_install(ub);      /* #491: 25 GB 24-byte-vector count from a desynced stream */
   nx_as420_install(ub);      /* #420: memcpy from a NULL array in 0xf3b7f0 */
   nx_as516_install(ub);      /* #516: clamp garbage u32-array count before array_new */
+  nx_as517_install(ub);      /* #517: clamp garbage u32-vector count in shared reader 75a25c */
   nx_sc421_install(ub);      /* #421: who asks for a class and gets NULL */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
