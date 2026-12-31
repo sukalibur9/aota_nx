@@ -2514,10 +2514,11 @@ __attribute__((used, noinline)) static void nx_as401_bad(uint64_t stream, uint64
                                                          uint32_t count, uint64_t lr) {
   uint64_t n = ++nx_as401_hits;
   if (n > 8 && (n & 63u) != 0u) return;
-  uint64_t cur = 0, end = 0, f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+  uint64_t cur = 0, end = 0, lim = 0, f0 = 0, f1 = 0, f2 = 0, f3 = 0;
   uint64_t f4 = 0, f5 = 0, f6 = 0, f7 = 0;
   nx_as401_rd(stream + 0x38, &cur);
   nx_as401_rd(stream + 0x40, &end);
+  nx_as401_rd(stream + 0x48, &lim);   /* #516: stock helper reads limit at stream+72 */
   nx_as401_rd(stream + 0x00, &f0); nx_as401_rd(stream + 0x08, &f1);
   nx_as401_rd(stream + 0x10, &f2); nx_as401_rd(stream + 0x18, &f3);
   nx_as401_rd(stream + 0x20, &f4); nx_as401_rd(stream + 0x28, &f5);
@@ -2525,12 +2526,13 @@ __attribute__((used, noinline)) static void nx_as401_bad(uint64_t stream, uint64
   uint64_t b0 = 0, b1 = 0;
   int rb = nx_as401_rd(cur, &b0) && nx_as401_rd(cur + 8, &b1);
   debugPrintf("[as401] implausible array count #%llu count=0x%x (%u elems, %u MB) "
-              "stream=0x%llx dst=0x%llx cur=0x%llx end=0x%llx room=0x%llx lr=0x%llx -> empty\n",
+              "stream=0x%llx dst=0x%llx cur=0x%llx end=0x%llx lim=0x%llx room=0x%llx lr=0x%llx -> empty\n",
               (unsigned long long)n, (unsigned)count, (unsigned)count,
               (unsigned)(((uint64_t)count * 4u) >> 20),
               (unsigned long long)stream, (unsigned long long)dst,
               (unsigned long long)cur, (unsigned long long)end,
-              (unsigned long long)(end > cur ? end - cur : 0),
+              (unsigned long long)lim,
+              (unsigned long long)(lim > cur ? lim - cur : 0),
               (unsigned long long)lr);
   debugPrintf("[as401] stream+00=0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx "
               "curbytes=%s 0x%llx 0x%llx\n",
@@ -2607,6 +2609,112 @@ static void nx_as401_install(uintptr_t ub) {
   debugPrintf("[as401] hooked array-count read @ %p -> tramp %p cont %p resize %p\n",
               (void *)(ub + NX_AS401_VA), (void *)nx_tramp_as401,
               (void *)nx_ret_as401_cont, (void *)nx_as401_resize);
+}
+
+/* ---------------------------------------------------------------------------
+ * Build #516: garbage u32-array count at the il2cpp array alloc of 0xf3b7f0.
+ *
+ * runs/b515log (xdraw.log):
+ *   tid=1338 Loading.PreloadManager
+ *   desc=0x101 pc=libil2cpp.so+0x2c3e0b8 far=0 esr=92000045
+ *   ins+0 a9007c13 stp x19,xzr,[x0]     (x0 = NULL)
+ *   x19=klass 0x8c38e6b0, x20=0x746665, x21=klass+0x135, x22=0x1d19994
+ *   stk: libunity+0x10d5b74 <- 0xf3b84c <- 0xf3b860 <- 0xf3b37c
+ * 0x2c3e068 is il2cpp_array_new_specific (klass, count); count = x20 =
+ * 0x746665 = ASCII "eft" from the desynced stream (same bytes as #420).
+ * The count reached it through libunity 0xf3b7f0 -> bl 10d5b58 at 0xf3b85c:
+ *   0xf3b844 ldr x0,[x20,#56]   (klass)
+ *   0xf3b848 bl  10d5eb4        (element size)
+ *   0xf3b84c ldr x8,[x20,#56]
+ *   0xf3b850 sxtw x1,w0
+ *   0xf3b854 ldr x2,[sp,#16]    (count read by helper 0xf3b8bc)
+ *   0xf3b858 mov x0,x8
+ *   0xf3b85c bl  10d5b58        -> il2cpp_array_new_specific -> alloc NULL
+ * The count 0x746665 passed as401's 64M threshold, then the ~30 MB alloc
+ * returned NULL (heap 2177/47 MB at line 16783, five 256 MB heap-fallback
+ * blocks) and the stock stp wrote to NULL. Clamp implausible counts
+ * (> 2M elements = 8 MB of u32, the st477 rule) to 0 before the call and
+ * write the clamp back to the stock count slot [sp,#16] so the later
+ * memcpy at 0xf3b8a0 (as420) copies 0 bytes. Verify-first on the four
+ * words at 0xf3b84c.
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_ret_as516_cont;   /* -> libunity+0xf3b85c */
+__attribute__((used)) static uint64_t nx_as516_hits;
+__attribute__((used, noinline)) static uint64_t nx_as516_check(uint64_t klass, uint64_t esz,
+    uint64_t count, uint64_t stream, uint64_t obj, uint64_t desc) {
+  if (count <= 0x00200000ull) return count;
+  uint64_t n = ++nx_as516_hits;
+  if (n <= 8u || (n & 63u) == 0u) {
+    uint64_t cur = 0, lim = 0;
+    nx_as401_rd(stream + 56, &cur);
+    nx_as401_rd(stream + 72, &lim);
+    debugPrintf("[as516] implausible u32-array count #%llu count=0x%llx (%llu elems, %llu MB) "
+                "esz=%llu klass=0x%llx stream=0x%llx cur=0x%llx lim=0x%llx obj=0x%llx "
+                "desc=0x%llx -> empty\n",
+                (unsigned long long)n, (unsigned long long)count,
+                (unsigned long long)count,
+                (unsigned long long)((count * (esz ? esz : 4ull)) >> 20),
+                (unsigned long long)esz, (unsigned long long)klass,
+                (unsigned long long)stream, (unsigned long long)cur,
+                (unsigned long long)lim, (unsigned long long)obj,
+                (unsigned long long)desc);
+  }
+  return 0;
+}
+__attribute__((naked)) static void nx_tramp_as516(void) {
+  __asm__ volatile(
+    "ldr x8, [x20, #56]\n"               /* displaced 0xf3b84c */
+    "sxtw x1, w0\n"                      /* displaced 0xf3b850 */
+    "ldr x2, [sp, #16]\n"                /* displaced 0xf3b854 */
+    "mov x0, x8\n"                       /* displaced 0xf3b858 */
+    "mov w9, #0x00200000\n"
+    "cmp x2, x9\n"
+    "b.ls 1f\n"
+    "sub sp, sp, #48\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x8, [sp, #16]\n"
+    "str x30, [sp, #32]\n"
+    "mov x3, x21\n"                      /* stream */
+    "mov x4, x19\n"                      /* target object */
+    "mov x5, x20\n"                      /* type descriptor */
+    "adrp x16, nx_as516_check\n"
+    "add x16, x16, :lo12:nx_as516_check\n"
+    "blr x16\n"
+    "mov x2, x0\n"
+    "str x2, [sp, #64]\n"                /* clamp caller's [sp,#16] */
+    "ldr x0, [sp, #0]\n"
+    "ldr x1, [sp, #8]\n"
+    "ldr x8, [sp, #24]\n"
+    "ldr x30, [sp, #32]\n"
+    "add sp, sp, #48\n"
+    "1:\n"
+    "adrp x16, nx_ret_as516_cont\n"
+    "ldr x16, [x16, :lo12:nx_ret_as516_cont]\n"
+    "br x16\n"                           /* -> 0xf3b85c bl 10d5b58 */
+  );
+}
+#define NX_AS516_VA 0xf3b84cu
+static void nx_as516_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf9401e88u, 0x93407c01u, 0xf9400be2u, 0xaa0803e0u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_AS516_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[as516] SKIP: u32-array alloc site mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ret_as516_cont = ub + 0xf3b85cu;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_as516,
+    (uint32_t)((uintptr_t)nx_tramp_as516 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_AS516_VA), patch, sizeof patch);
+  debugPrintf("[as516] hooked u32-array alloc @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_AS516_VA), (void *)nx_tramp_as516,
+              (void *)nx_ret_as516_cont);
 }
 
 /* ---------------------------------------------------------------------------
@@ -8798,6 +8906,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_as401_install(ub);      /* #401: 7 GB array count from a desynced stream */
   nx_as491_install(ub);      /* #491: 25 GB 24-byte-vector count from a desynced stream */
   nx_as420_install(ub);      /* #420: memcpy from a NULL array in 0xf3b7f0 */
+  nx_as516_install(ub);      /* #516: clamp garbage u32-array count before array_new */
   nx_sc421_install(ub);      /* #421: who asks for a class and gets NULL */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
