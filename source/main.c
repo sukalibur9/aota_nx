@@ -8628,7 +8628,7 @@ __attribute__((naked)) static void nx_tramp_pp514(void) {
 }
 static void nx_ly506_install(uintptr_t ub) {
   static const uint32_t exp_pp[4] = { 0xd10183ffu, 0xf9000bfeu, 0xa90267fau, 0xa9035ff8u };
-  nx_pp514_cont = ub + 0xf848c0u;
+  nx_pp514_cont = ub + 0xf848c4u; /* #515: b4+0x10 (c0 is high half of tramp literal) */
   nx_rmw442_install_one(ub, 0xf848b4u, exp_pp, (void *)nx_tramp_pp514, "pp514");
   static const uint32_t exp_ac[4] = { 0xd10243ffu, 0xa90567feu, 0xa9065ff8u, 0xa90757f6u };
   static const uint32_t exp_f8[4] = { 0xaa0003f7u, 0xb50002c0u, 0xf9404260u, 0x910083e2u };
