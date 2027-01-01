@@ -2088,6 +2088,8 @@ void nx_pat521_dump(FILE *f) {
  * every call and saving x0/x30/x19/x22. All hooks verify-first. */
 volatile uint64_t nx_p522_cnt[8];
 volatile uint64_t nx_p522_v[32];
+volatile uint64_t nx_p522_null;
+volatile uint64_t nx_p522_nv[8];
 volatile uint64_t nx_ret_522_c40_z, nx_ret_522_c40_b, nx_ret_522_e33aec,
                   nx_ret_522_loop, nx_ret_522_e38708, nx_ret_522_e3a3b0,
                   nx_ret_522_e34328, nx_ret_522_e34674;
@@ -2175,6 +2177,20 @@ __attribute__((naked)) static void nx_tramp_522_c40(void) {
     "add x16, x16, :lo12:nx_p522_v\n"
     "stp x0, x30, [x16]\n"
     "stp x19, x22, [x16, #16]\n"
+    "cbnz x0, .Lp522a_xok\n"
+    "adrp x16, nx_p522_null\n"
+    "add x16, x16, :lo12:nx_p522_null\n"
+    ".Lp522a_ninc:\n"
+    "ldaxr x17, [x16]\n"
+    "add x17, x17, #1\n"
+    "stlxr w15, x17, [x16]\n"
+    "cbnz w15, .Lp522a_ninc\n"
+    "adrp x16, nx_p522_nv\n"
+    "add x16, x16, :lo12:nx_p522_nv\n"
+    "stp x19, x22, [x16]\n"
+    "stp x0, x30, [x16, #16]\n"
+    "ret\n"
+    ".Lp522a_xok:\n"
     "ldr x8, [x0, #16]\n"
     "cbnz x8, .Lp522a_body\n"
     "adrp x16, nx_ret_522_c40_z\n"
@@ -2273,6 +2289,10 @@ void nx_pat522_dump(FILE *f) {
   fprintf(f, "[p522] loop idx=%llx list=%llx item=%llx w=%llx\n",
           (unsigned long long)nx_p522_v[12], (unsigned long long)nx_p522_v[13],
           (unsigned long long)nx_p522_v[14], (unsigned long long)nx_p522_v[15]);
+  fprintf(f, "[p522] null n=%llu x19=%llx x22=%llx x0=%llx lr=%llx\n",
+          (unsigned long long)nx_p522_null,
+          (unsigned long long)nx_p522_nv[0], (unsigned long long)nx_p522_nv[1],
+          (unsigned long long)nx_p522_nv[2], (unsigned long long)nx_p522_nv[3]);
   if (!ub) return;
   uint64_t w[6] = { 0, 0, 0, 0, 0, 0 };
   uintptr_t rva = ub + 0x17966e0u;
@@ -2307,19 +2327,37 @@ void nx_pat522_dump(FILE *f) {
   } else fprintf(f, "[p522] x0obj unreadable @ %p\n", (void *)x0);
   /* Caller object from 0x10d3824(): x19 saved at e344c0 entry, arr +0x34E0, cnt +0x34F0. */
   uintptr_t co = (uintptr_t)nx_p522_v[2];
-  if (co && nx365_readable(co + 0x34E0u, 0x18)) {
+  if (!co) co = (uintptr_t)nx_p522_nv[0];
+  if (co && nx365_readable(co + 0x34C0u, 0x48)) {
     uint64_t arr = *(volatile uint64_t *)(co + 0x34E0u);
     uint64_t cnt = *(volatile uint64_t *)(co + 0x34F0u);
-    fprintf(f, "[p522] callobj %p arr=%llx cnt=%llu\n", (void *)co,
-            (unsigned long long)arr, (unsigned long long)cnt);
+    uint64_t hit = (uintptr_t)nx_p522_nv[1];
+    fprintf(f, "[p522] callobj %p arr=%llx cnt=%llu hitx22=%llx\n", (void *)co,
+            (unsigned long long)arr, (unsigned long long)cnt, (unsigned long long)hit);
+    fprintf(f, "[p522] callraw");
+    for (int k = 0; k < 9; k++) {
+      uint64_t v = *(volatile uint64_t *)(co + 0x34C0u + 8u * (uintptr_t)k);
+      fprintf(f, " %llx", (unsigned long long)v);
+    }
+    fprintf(f, "\n");
     if (arr && nx365_readable((uintptr_t)arr, 8 * 8)) {
-      uint64_t lim = cnt > 8 ? 8 : cnt;
+      uint64_t lim = cnt > 32 ? 32 : cnt;
+      uint64_t hidx = 0xffffffffu;
+      if (hit >= arr + 8 && ((hit - arr) & 7) == 0) hidx = (hit - arr) / 8 - 1;
+      fprintf(f, "[p522] callidx hit=%lld\n", (long long)hidx);
       for (uint64_t k = 0; k < lim; k++) {
-        uint64_t p = *(volatile uint64_t *)((uintptr_t)arr + 8u * (uintptr_t)k);
-        uint64_t c = 0;
-        if (p && nx365_readable((uintptr_t)p + 16u, 8)) c = *(volatile uint64_t *)((uintptr_t)p + 16u);
-        fprintf(f, "[p522] callitem[%llu]=%llx cnt=%llu\n", (unsigned long long)k,
-                (unsigned long long)p, (unsigned long long)c);
+        uint64_t p = 0;
+        if (nx365_readable((uintptr_t)arr + 8u * (uintptr_t)k, 8))
+          p = *(volatile uint64_t *)((uintptr_t)arr + 8u * (uintptr_t)k);
+        uint64_t c = 0, w0 = 0, w1 = 0;
+        if (p && nx365_readable((uintptr_t)p + 48u, 4)) {
+          c = *(volatile uint64_t *)((uintptr_t)p + 16u);
+          w0 = *(volatile uint64_t *)((uintptr_t)p);
+          w1 = *(volatile uint64_t *)((uintptr_t)p + 8u);
+        }
+        fprintf(f, "[p522] callitem[%llu]=%llx cnt=%llu w0=%llx w1=%llx\n",
+                (unsigned long long)k, (unsigned long long)p,
+                (unsigned long long)c, (unsigned long long)w0, (unsigned long long)w1);
       }
     }
   } else fprintf(f, "[p522] callobj unreadable @ %p\n", (void *)co);
