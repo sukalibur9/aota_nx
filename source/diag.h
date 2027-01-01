@@ -119,6 +119,11 @@ void diag432_dump_all(FILE *f);
 void diag434_live_pc(FILE *f);
 void diag432_fault(unsigned long why);
 
+/* Build #518: called from the futex wait when an address escalates to a
+ * stuck/timeout wait. Logs the waiting thread's active return addresses and
+ * the words around the futex so the missing producer can be named. */
+void diag518_stuck(const void *ua, int val);
+
 /* Build #329: set by the wedge catcher just before it faults on purpose, so the
  * exception handler skips its fs-based dump and re-raises straight away. The
  * resulting Atmosphere creport (written by another process) is the only dump

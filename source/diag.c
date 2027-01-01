@@ -99,6 +99,7 @@ typedef struct {
   volatile uint64_t     wakes_total;
   volatile uint64_t     futex_spins;
   volatile uint64_t     last_active;    /* tick of last beacon activity           */
+  int                   stack_idx;      /* #518: g_thr426 index of this stack, -1  */
   volatile int          in_fs;          /* #327: inside an fs request right now   */
   /* Build #367: the same protection for the fs calls that go through the libc
    * shim (open/stat/opendir/mkdir). #366 was lost to this: the watchdog saw the
@@ -178,11 +179,15 @@ static DiagThread *diag_self(void) {
 }
 
 /* ------------------------------------------------------------------ public */
+static int diag426_find_stack(uintptr_t sp);
 void diag_thread_register(const void *entry, int is_main_engine) {
   DiagThread *t = diag_self();
   if (!t) return;
   t->entry = entry;
   t->is_main_engine = is_main_engine;
+  { uintptr_t sp = 0;
+    __asm__ volatile ("mov %0, sp" : "=r" (sp));
+    t->stack_idx = diag426_find_stack(sp); }
   if (is_main_engine && t->name[0] == 'T')   /* keep until Unity renames it */
     snprintf(t->name, sizeof(t->name), "engine_main");
 }
@@ -1288,11 +1293,81 @@ void diag402_dump(FILE *f) {
 static struct { void *buf; uintptr_t top; } g_thr426[DIAG426_MAX];
 static unsigned g_thr426_n;
 
+static int diag426_find_stack(uintptr_t sp) {
+  for (unsigned i = 0; i < g_thr426_n; i++) {
+    uintptr_t lo = (uintptr_t)g_thr426[i].buf, hi = g_thr426[i].top;
+    if (sp > lo && sp <= hi) return (int)i;
+  }
+  return -1;
+}
+
 void diag426_add_stack(void *buf, void *top) {
   if (!buf || !top || g_thr426_n >= DIAG426_MAX) return;
   g_thr426[g_thr426_n].buf = buf;
   g_thr426[g_thr426_n].top = (uintptr_t)top;
   g_thr426_n++;
+}
+
+/* #518: dump the calling thread's own active return addresses and the
+ * words around a futex that escalated to a stuck wait. Called from the wait
+ * path itself (so the caller frames are the live engine chain). */
+extern int gettid_fake(void);
+void diag518_stuck(const void *ua, int val) {
+  uintptr_t a = (uintptr_t)ua;
+  static uintptr_t seen[24];
+  static int seen_n;
+  int dup = 0;
+  for (int i = 0; i < seen_n; i++) if (seen[i] == a) dup = 1;
+  if (dup || seen_n >= 24) return;
+  seen[seen_n++] = a;
+  const char *nm = diag_self_name();
+  { MemoryInfo mi; u32 pi;
+    if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)a)))
+      debugPrintf("[st518] ua=%p val=%d tid=%d name=%s map base=%p size=0x%llx perm=%x type=%x\n",
+                  (void *)a, val, gettid_fake(), nm,
+                  (void *)mi.addr, (unsigned long long)mi.size,
+                  (unsigned)mi.perm, (unsigned)mi.type);
+    else
+      debugPrintf("[st518] ua=%p val=%d tid=%d name=%s query FAILED\n",
+                  (void *)a, val, gettid_fake(), nm);
+  }
+  for (int blk = 0; blk < 2; blk++) {
+    uintptr_t base = a - 0x40u + (uintptr_t)blk * 0x40u;
+    char buf[256]; size_t off = 0;
+    off += (size_t)snprintf(buf + off, sizeof buf - off, "[st518] obj%c%p:",
+                            blk ? '+' : '-', (void *)base);
+    for (int i = 0; i < 8; i++) {
+      uint64_t v = 0;
+      uintptr_t p = base + 8u * (uintptr_t)i;
+      MemoryInfo mi; u32 pi;
+      if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)p)) && (mi.perm & Perm_R) &&
+          p + 8 <= (uintptr_t)mi.addr + mi.size)
+        v = *(volatile uint64_t *)p;
+      off += (size_t)snprintf(buf + off, sizeof buf - off, " %llx", (unsigned long long)v);
+    }
+    debugPrintf("%s\n", buf);
+  }
+  /* Active return addresses just above our own SP (the live frames that led
+   * into this futex wait), resolved to module+offset. */
+  uintptr_t sp = 0;
+  __asm__ volatile ("mov %0, sp" : "=r" (sp));
+  uintptr_t s0 = sp & ~7ull;
+  int shown = 0;
+  for (uintptr_t q = s0; q < s0 + 0x2000u && shown < 16; q += 8) {
+    uint64_t v = *(volatile uint64_t *)q;
+    if (v < 0x1000 || (v & 3)) continue;
+    if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
+    MemoryInfo pmi; u32 ppi;
+    if (R_FAILED(svcQueryMemory(&pmi, &ppi, v - 4)) || !(pmi.perm & Perm_R)) continue;
+    uint32_t prev = *(volatile uint32_t *)(uintptr_t)(v - 4);
+    int is_bl  = (prev & 0xFC000000u) == 0x94000000u;
+    int is_blr = (prev & 0xFFFFFC1Fu) == 0xD63F0000u;
+    if (!is_bl && !is_blr) continue;
+    char s[48]; resolve_addr(s, sizeof s, v);
+    debugPrintf("[st518] bt #%d d=0x%llx %s%s\n", shown,
+                (unsigned long long)(q - s0), s, is_blr ? " (blr)" : "");
+    shown++;
+  }
 }
 
 void diag426_dump(FILE *f) {
@@ -1303,8 +1378,15 @@ void diag426_dump(FILE *f) {
     uintptr_t lo = (uintptr_t)g_thr426[s].buf;
     if (!lo || top <= lo + 0x1000) continue;
     if (top - lo > 0x40000ull) lo = top - 0x40000ull;   /* 256 KB buffer */
+    char tname[40]; tname[0] = 0;
+    for (int i = 0; i < DIAG_MAX_THREADS; i++) {
+      if (!g_threads[i].in_use || g_threads[i].stack_idx != (int)s) continue;
+      snprintf(tname, sizeof tname, "%s", g_threads[i].name[0] ? g_threads[i].name : "?");
+      break;
+    }
+    fprintf(f, "[thr426] s%02u name=%s\n", s, tname[0] ? tname : "?");
     int shown = 0;
-    for (uintptr_t a = lo; a + 8 <= top && shown < 10; a += 8) {
+    for (uintptr_t a = lo; a + 8 <= top && shown < 16; a += 8) {
       uint64_t v = *(const uint64_t *)a;
       if (v < 0x1000 || (v & 3)) continue;
       if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;

@@ -566,7 +566,7 @@ static int fxown_slot(uintptr_t a) {
 }
 static void fxown_spin(volatile int32_t *uaddr) {
   uintptr_t a = (uintptr_t)uaddr;
-  if (a < 0x2400000000ULL) return;            /* skip job/loader region */
+  if (a < 0x100000000ULL) return;             /* #518: include 9-digit VA ASLR layouts */
   fx_lock(&fxown_lk);
   int s = fxown_slot(a); unsigned c = ++fxown_c[s];
   fx_unlock(&fxown_lk);
@@ -1059,6 +1059,7 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
                           (unsigned long long)(ns / 1000000ULL),
                           __builtin_return_address(0), __builtin_return_address(1),
                           __builtin_return_address(2), __builtin_return_address(3));
+              diag518_stuck((const void *)uaddr, val);
             }
             errno = ETIMEDOUT; ret = -1;
           }
@@ -1153,6 +1154,7 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
                         (void *)uaddr, val, gettid_fake(),
                         __builtin_return_address(0), __builtin_return_address(1),
                         __builtin_return_address(2), __builtin_return_address(3));
+            diag518_stuck((const void *)uaddr, val);
           }
           errno = ETIMEDOUT; ret = -1;
         }
