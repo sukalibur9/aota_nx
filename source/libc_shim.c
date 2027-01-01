@@ -707,6 +707,7 @@ static void fx433_poll_delay(unsigned assists, volatile int32_t *uaddr) {
  * its two request lists (A: +0x328/+0x338, B: +0x348/+0x358) when main first
  * enters the 1 ms wait and again at sample #1024, so the next log says which
  * list/count is stuck and whether a request object is still queued. */
+static uintptr_t g_mgr520 = 0;   /* #520: loading-manager object seen by main */
 static u64 mgr508_r64(const unsigned char *b, u64 off) {
   u64 v = 0;
   __builtin_memcpy(&v, b + off, 8);
@@ -769,6 +770,10 @@ static void mgr508_dump(uintptr_t mgr, const char *when) {
   }
 }
 
+void nx_mgr520_dump(const char *when) {
+  if (g_mgr520) mgr508_dump(g_mgr520, when);
+}
+
 static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct timespec *to) {
   const int cmd = op & FUTEX_CMD_MASK;
   if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
@@ -813,8 +818,20 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
       static int mgr509_first = 0;
       if (val == 0 && to && to->tv_sec == 0 && to->tv_nsec == 1000000L &&
           (!mgr509_first || mlw_n == 1024)) {
-        mgr508_dump((uintptr_t)uaddr - 0x220, mlw_n >= 1024 ? "sample1024" : "first1ms");
+        g_mgr520 = (uintptr_t)uaddr - 0x220;
+        mgr508_dump(g_mgr520, mlw_n >= 1024 ? "sample1024" : "first1ms");
         mgr509_first = 1;
+      }
+      /* #520: the main thread spends all of frame 1 in this 1 ms wait loop
+       * (115712 waits in #519) while PreloadManager waits forever on
+       * manager+0x80. Scan the main thread's own stack once per address after
+       * 300 waits, so the log names the engine function that polls here. */
+      if (mlw_n >= 300) {
+        static uintptr_t mainscan_ua = 0;
+        if ((uintptr_t)uaddr != mainscan_ua) {
+          mainscan_ua = (uintptr_t)uaddr;
+          diag518_stuck((const void *)uaddr, val);
+        }
       }
       if (mlw_n < 4 || (mlw_n & 1023) == 0) {
         u64 w[4] = { 0, 0, 0, 0 };

@@ -1331,12 +1331,16 @@ static int st519_readable(uintptr_t p, size_t n) {
 extern int gettid_fake(void);
 void diag518_stuck(const void *ua, int val) {
   uintptr_t a = (uintptr_t)ua;
-  static uintptr_t seen[24];
+  static uintptr_t seen[64];
   static int seen_n;
   int dup = 0;
   for (int i = 0; i < seen_n; i++) if (seen[i] == a) dup = 1;
-  if (dup || seen_n >= 24) return;
-  seen[seen_n++] = a;
+  /* #520: #519's total cap of 24 was used up by the idle startup workers
+   * (18593..18616), so the 25th stuck address -- Loading.PreloadManager at
+   * manager+0x80 in frame 1 -- was skipped and never scanned. Only skip a
+   * duplicate address; when the table is full still scan with an empty slot. */
+  if (dup) return;
+  if (seen_n < 64) seen[seen_n++] = a;
   const char *nm = diag_self_name();
   { MemoryInfo mi; u32 pi;
     if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)a)))

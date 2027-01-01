@@ -1760,6 +1760,8 @@ static void *nx_jobsnoop_thread(void *arg) {
            * (fl=2,<short> frozen, 20-36 KB queued, drop=0), so the tail of the
            * run is still in the RAM ring.  Copy it to snoop.log, which this
            * thread can still write. */
+          /* #520: late loading-manager state into the ring before the dump. */
+          { extern void nx_mgr520_dump(const char *); nx_mgr520_dump("frozen"); }
           { extern void log_dump_pending(FILE *); log_dump_pending(sf); }
           /* #472: write the pause-free dump FIRST (pure RAM reads, cannot
            * wedge), then the live pc sample (pauses main).  #437 lost the
