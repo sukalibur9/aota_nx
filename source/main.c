@@ -1762,8 +1762,8 @@ static void *nx_jobsnoop_thread(void *arg) {
            * thread can still write. */
           /* #520: late loading-manager state into the ring before the dump. */
           { extern void nx_mgr520_dump(const char *); nx_mgr520_dump("frozen"); }
-          /* #521: frame-1 init-loop counters and registry state. */
-          { extern void nx_pat521_dump(FILE *); nx_pat521_dump(sf); }
+          /* #522: fixed frame-1 init-loop counters and registry state. */
+          { extern void nx_pat522_dump(FILE *); nx_pat522_dump(sf); }
           { extern void log_dump_pending(FILE *); log_dump_pending(sf); }
           /* #472: write the pause-free dump FIRST (pure RAM reads, cannot
            * wedge), then the live pc sample (pauses main).  #437 lost the
@@ -1816,8 +1816,8 @@ static void *nx_jobsnoop_thread(void *arg) {
               (unsigned long long)nx_complete_count, heap_used, heap_free,
               log_flush_seq(), fl431st, fl431last, log_dropped_lines());
       fflush(sf);
-      /* #521: periodic counters of the frame-1 init loop. */
-      { extern void nx_pat521_dump(FILE *); nx_pat521_dump(sf); }
+      /* #522: periodic counters of the frame-1 init loop. */
+      { extern void nx_pat522_dump(FILE *); nx_pat522_dump(sf); }
       /* #310: failed svcArbitrateLock records (bss, written by the lock
        * tramp without any I/O) are printed here, on this thread, which has
        * never wedged on the file path. */
@@ -2064,6 +2064,274 @@ void nx_pat521_dump(FILE *f) {
                 (unsigned long long)e0, (unsigned long long)e1);
       }
     } else fprintf(f, "[p521] x0list arr=%llx cnt=%llu (not read)\n", (unsigned long long)arr, (unsigned long long)cnt);
+  }
+  fflush(f);
+}
+/* Build #522: #521's counters were mis-indexed (the saved x0/x30 at [cnt+8]
+ * overwrote the next counters, and byte offsets 48..120 fell outside cnt[6]
+ * into the a0/a1 arrays), so the huge "loop"/"e387" values were actually
+ * x0=0x3dce9798 and LR=libunity+0xe34410 saved at the single 0xe33aec entry.
+ * What #521 proved: 0xe33aec ran exactly once, called from 0xe34408/0xe3440c
+ * right at the frame-1 transition, and main never returned from it. #520 and
+ * #521 creport agree: main PC=libunity+0xe344c4 (cbz x8 at entry of
+ * 0xe344c0), LR=libunity+0xe33b78 (return from bl at 0xe33b74), X8=0xe,
+ * X0=libunity+0x17c1ef0 (the #521 dump read 0x17b1ef0, one page low).
+ * X19=heap object (0xcdc173010 in #521) is the object from 0x10d3824();
+ * 0xe33aec walks [x19+13536] for [x19+13552] entries at 0xe33b8c..0xe33ba4
+ * and calls 0xe344c0 per entry. An entry with count [x0+16]==0 takes the
+ * cbz at 0xe344c4 and never reaches loop head 0xe34508 -- which is why the
+ * #521 loop/e387 counters stayed 0 while the stack stayed identical: main
+ * spins in the 0xe33b8c list walk. #522: fixed counters/storage, dumps the
+ * real object ub+0x17c1ef0 and the caller object [x19+13536]/[+13552] + array
+ * head, and hooks 0xe344c0 itself with a veneer that replays ldr x8,[x0,#16]
+ * then branches to 0xe345cc (count==0) or sub/str + 0xe344d0 (body), counting
+ * every call and saving x0/x30/x19/x22. All hooks verify-first. */
+volatile uint64_t nx_p522_cnt[8];
+volatile uint64_t nx_p522_v[32];
+volatile uint64_t nx_ret_522_c40_z, nx_ret_522_c40_b, nx_ret_522_e33aec,
+                  nx_ret_522_loop, nx_ret_522_e38708, nx_ret_522_e3a3b0,
+                  nx_ret_522_e34328, nx_ret_522_e34674;
+#define P522_ENTRY_TRAMP(NAME, CNT, VOFF, DISP_ASM) \
+  __attribute__((naked)) static void nx_tramp_522_##NAME(void) { \
+    __asm__ volatile( \
+      "adrp x16, nx_p522_cnt\n" \
+      "add x16, x16, :lo12:nx_p522_cnt\n" \
+      "add x16, x16, #" CNT "\n" \
+      ".Lp522c_" #NAME ":\n" \
+      "ldaxr x17, [x16]\n" \
+      "add x17, x17, #1\n" \
+      "stlxr w15, x17, [x16]\n" \
+      "cbnz w15, .Lp522c_" #NAME "\n" \
+      "adrp x16, nx_p522_v\n" \
+      "add x16, x16, :lo12:nx_p522_v\n" \
+      "add x16, x16, #" VOFF "\n" \
+      "stp x0, x30, [x16]\n" \
+      "stp x19, x22, [x16, #16]\n" \
+      DISP_ASM \
+      "adrp x16, nx_ret_522_" #NAME "\n" \
+      "ldr x16, [x16, :lo12:nx_ret_522_" #NAME "]\n" \
+      "br x16\n" \
+    ); \
+  }
+P522_ENTRY_TRAMP(e33aec, "16", "64",
+  "sub sp, sp, #0xb0\n"
+  "stp x29, x30, [sp, #80]\n"
+  "stp x28, x27, [sp, #96]\n"
+  "stp x26, x25, [sp, #112]\n")
+P522_ENTRY_TRAMP(e38708, "32", "128",
+  "sub sp, sp, #0x60\n"
+  "stp x30, x23, [sp, #48]\n"
+  "stp x22, x21, [sp, #64]\n"
+  "stp x20, x19, [sp, #80]\n")
+P522_ENTRY_TRAMP(e3a3b0, "40", "160",
+  "sub sp, sp, #0x60\n"
+  "stp x30, x23, [sp, #48]\n"
+  "stp x22, x21, [sp, #64]\n"
+  "stp x20, x19, [sp, #80]\n")
+P522_ENTRY_TRAMP(e34328, "48", "192",
+  "str x30, [sp, #-48]!\n"
+  "stp x22, x21, [sp, #16]\n"
+  "stp x20, x19, [sp, #32]\n"
+  "ldr x8, [x0, #16]\n")
+P522_ENTRY_TRAMP(e34674, "56", "224",
+  "sub sp, sp, #0x40\n"
+  "stp x30, x1, [sp, #32]\n"
+  "stp x20, x19, [sp, #48]\n"
+  "ldr w9, [x0, #48]\n")
+__attribute__((naked)) static void nx_tramp_522_loop(void) {
+  __asm__ volatile(
+    "adrp x16, nx_p522_cnt\n"
+    "add x16, x16, :lo12:nx_p522_cnt\n"
+    "add x16, x16, #24\n"
+    ".Lp522l_inc:\n"
+    "ldaxr x17, [x16]\n"
+    "add x17, x17, #1\n"
+    "stlxr w15, x17, [x16]\n"
+    "cbnz w15, .Lp522l_inc\n"
+    "adrp x16, nx_p522_v\n"
+    "add x16, x16, :lo12:nx_p522_v\n"
+    "add x16, x16, #96\n"
+    "stp x21, x19, [x16]\n"
+    "ldr x9, [x19, #8]\n"
+    "add x9, x9, x21, lsl #4\n"
+    "ldp x0, x9, [x9]\n"
+    "ldr w10, [x0, #48]\n"
+    "stp x0, x9, [x16, #16]\n"
+    "adrp x16, nx_ret_522_loop\n"
+    "ldr x16, [x16, :lo12:nx_ret_522_loop]\n"
+    "br x16\n"
+  );
+}
+__attribute__((naked)) static void nx_tramp_522_c40(void) {
+  __asm__ volatile(
+    "adrp x16, nx_p522_cnt\n"
+    "add x16, x16, :lo12:nx_p522_cnt\n"
+    ".Lp522a_inc:\n"
+    "ldaxr x17, [x16]\n"
+    "add x17, x17, #1\n"
+    "stlxr w15, x17, [x16]\n"
+    "cbnz w15, .Lp522a_inc\n"
+    "adrp x16, nx_p522_v\n"
+    "add x16, x16, :lo12:nx_p522_v\n"
+    "stp x0, x30, [x16]\n"
+    "stp x19, x22, [x16, #16]\n"
+    "ldr x8, [x0, #16]\n"
+    "cbnz x8, .Lp522a_body\n"
+    "adrp x16, nx_ret_522_c40_z\n"
+    "ldr x16, [x16, :lo12:nx_ret_522_c40_z]\n"
+    "br x16\n"
+    ".Lp522a_body:\n"
+    "adrp x16, nx_p522_cnt\n"
+    "add x16, x16, :lo12:nx_p522_cnt\n"
+    "add x16, x16, #8\n"
+    ".Lp522a_binc:\n"
+    "ldaxr x17, [x16]\n"
+    "add x17, x17, #1\n"
+    "stlxr w15, x17, [x16]\n"
+    "cbnz w15, .Lp522a_binc\n"
+    "adrp x16, nx_p522_v\n"
+    "add x16, x16, :lo12:nx_p522_v\n"
+    "add x16, x16, #32\n"
+    "stp x0, x30, [x16]\n"
+    "stp x19, x22, [x16, #16]\n"
+    "sub sp, sp, #0x80\n"
+    "str x30, [sp, #48]\n"
+    "adrp x16, nx_ret_522_c40_b\n"
+    "ldr x16, [x16, :lo12:nx_ret_522_c40_b]\n"
+    "br x16\n"
+  );
+}
+static void nx_pat522_hook(uintptr_t ub, uint32_t va, const char *name,
+                           void *tramp, volatile uint64_t *ret_slot,
+                           const uint32_t expect[4]) {
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + va + 4u * (uint32_t)i);
+  if (memcmp(cur, expect, sizeof cur) != 0) {
+    debugPrintf("[p522] SKIP %s: prologue mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                name, cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  *ret_slot = ub + va + 16;
+  uint32_t patch[4] = {
+    0x58000050u, 0xd61f0200u,
+    (uint32_t)(uintptr_t)tramp, (uint32_t)((uintptr_t)tramp >> 32),
+  };
+  so_patch_code((void *)(ub + va), patch, sizeof patch);
+  debugPrintf("[p522] hooked %s @ %p\n", name, (void *)(ub + va));
+}
+static void nx_pat522_install(uintptr_t ub) {
+  static const uint32_t exp_aec[4]  = { 0xd102c3ff, 0xa9057bfd, 0xa9066ffc, 0xa90767fa };
+  static const uint32_t exp_loop[4] = { 0xf9400669, 0x8b151129, 0xa9402520, 0xb940300a };
+  static const uint32_t exp_h1[4]   = { 0xd10183ff, 0xa9035ffe, 0xa90457f6, 0xa9054ff4 };
+  static const uint32_t exp_h2[4]   = { 0xf81d0ffe, 0xa90157f6, 0xa9024ff4, 0xf9400808 };
+  static const uint32_t exp_h3[4]   = { 0xd10103ff, 0xa90207fe, 0xa9034ff4, 0xb9403009 };
+  static const uint32_t exp_c40[4]  = { 0xf9400808, 0xb4000848, 0xd10203ff, 0xf9001bfe };
+  nx_pat522_hook(ub, 0xe33aecu, "e33aec", (void *)nx_tramp_522_e33aec, &nx_ret_522_e33aec, exp_aec);
+  nx_pat522_hook(ub, 0xe34508u, "loop", (void *)nx_tramp_522_loop, &nx_ret_522_loop, exp_loop);
+  nx_pat522_hook(ub, 0xe38708u, "e38708", (void *)nx_tramp_522_e38708, &nx_ret_522_e38708, exp_h1);
+  nx_pat522_hook(ub, 0xe3a3b0u, "e3a3b0", (void *)nx_tramp_522_e3a3b0, &nx_ret_522_e3a3b0, exp_h1);
+  nx_pat522_hook(ub, 0xe34328u, "e34328", (void *)nx_tramp_522_e34328, &nx_ret_522_e34328, exp_h2);
+  nx_pat522_hook(ub, 0xe34674u, "e34674", (void *)nx_tramp_522_e34674, &nx_ret_522_e34674, exp_h3);
+  {
+    uint32_t cur[4];
+    for (int i = 0; i < 4; i++)
+      cur[i] = *(volatile uint32_t *)(ub + 0xe344c0u + 4u * (uint32_t)i);
+    if (memcmp(cur, exp_c40, sizeof cur) != 0) {
+      debugPrintf("[p522] SKIP e344c0: prologue mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                  cur[0], cur[1], cur[2], cur[3]);
+    } else {
+      nx_ret_522_c40_z = ub + 0xe345ccu;
+      nx_ret_522_c40_b = ub + 0xe344d0u;
+      void *tramp = (void *)nx_tramp_522_c40;
+      uint32_t patch[4] = {
+        0x58000050u, 0xd61f0200u,
+        (uint32_t)(uintptr_t)tramp, (uint32_t)((uintptr_t)tramp >> 32),
+      };
+      so_patch_code((void *)(ub + 0xe344c0u), patch, sizeof patch);
+      debugPrintf("[p522] hooked e344c0 @ %p\n", (void *)(ub + 0xe344c0u));
+    }
+  }
+}
+void nx_pat522_dump(FILE *f) {
+  if (!f) return;
+  uintptr_t ub = (uintptr_t)unity_mod.load_virtbase;
+  fprintf(f, "[p522] cnt c40=%llu body=%llu aec=%llu loop=%llu e387=%llu e3a3=%llu e343=%llu e346=%llu\n",
+          (unsigned long long)nx_p522_cnt[0], (unsigned long long)nx_p522_cnt[1],
+          (unsigned long long)nx_p522_cnt[2], (unsigned long long)nx_p522_cnt[3],
+          (unsigned long long)nx_p522_cnt[4], (unsigned long long)nx_p522_cnt[5],
+          (unsigned long long)nx_p522_cnt[6], (unsigned long long)nx_p522_cnt[7]);
+  fprintf(f, "[p522] c40  item=%llx lr=%llx x19=%llx x22=%llx\n",
+          (unsigned long long)nx_p522_v[0], (unsigned long long)nx_p522_v[1],
+          (unsigned long long)nx_p522_v[2], (unsigned long long)nx_p522_v[3]);
+  fprintf(f, "[p522] body item=%llx lr=%llx x19=%llx x22=%llx\n",
+          (unsigned long long)nx_p522_v[4], (unsigned long long)nx_p522_v[5],
+          (unsigned long long)nx_p522_v[6], (unsigned long long)nx_p522_v[7]);
+  fprintf(f, "[p522] aec  x0=%llx lr=%llx x19=%llx x22=%llx\n",
+          (unsigned long long)nx_p522_v[8], (unsigned long long)nx_p522_v[9],
+          (unsigned long long)nx_p522_v[10], (unsigned long long)nx_p522_v[11]);
+  fprintf(f, "[p522] loop idx=%llx list=%llx item=%llx w=%llx\n",
+          (unsigned long long)nx_p522_v[12], (unsigned long long)nx_p522_v[13],
+          (unsigned long long)nx_p522_v[14], (unsigned long long)nx_p522_v[15]);
+  if (!ub) return;
+  uint64_t w[6] = { 0, 0, 0, 0, 0, 0 };
+  uintptr_t rva = ub + 0x17966e0u;
+  if (nx365_readable(rva, sizeof w)) {
+    for (int i = 0; i < 6; i++) w[i] = *(volatile uint64_t *)(rva + 8u * (uintptr_t)i);
+    fprintf(f, "[p522] reg g1760=%llx g1768=%llx g1776=%llx g1784=%llx w1808=%llx guard1800=%llx\n",
+            (unsigned long long)w[0], (unsigned long long)w[1],
+            (unsigned long long)w[2], (unsigned long long)w[3],
+            (unsigned long long)w[4], (unsigned long long)w[5]);
+  } else fprintf(f, "[p522] reg unreadable @ %p\n", (void *)rva);
+  for (int i = 0; i < 4; i++) {
+    uintptr_t o = (uintptr_t)w[i];
+    if (!o || !nx365_readable(o, 0x40)) continue;
+    char b[160]; int n = 0;
+    for (int k = 0; k < 5; k++) {
+      uint64_t v = *(volatile uint64_t *)(o + 8u * (uintptr_t)k);
+      n += snprintf(b + n, sizeof b - (size_t)n, " %llx", (unsigned long long)v);
+    }
+    fprintf(f, "[p522] obj%d %p:%s\n", i, (void *)o, b);
+  }
+  /* Real static object (creport X0 = ub+0x17c1ef0). */
+  uintptr_t x0 = ub + 0x17c1ef0u;
+  if (nx365_readable(x0, 0x40)) {
+    char b[160]; int n = 0;
+    for (int k = 0; k < 8; k++) {
+      uint64_t v = *(volatile uint64_t *)(x0 + 8u * (uintptr_t)k);
+      n += snprintf(b + n, sizeof b - (size_t)n, " %llx", (unsigned long long)v);
+    }
+    uint64_t arr = *(volatile uint64_t *)(x0 + 8), cnt = *(volatile uint64_t *)(x0 + 16);
+    fprintf(f, "[p522] x0obj %p:%s | arr=%llx cnt=%llu\n", (void *)x0, b,
+            (unsigned long long)arr, (unsigned long long)cnt);
+  } else fprintf(f, "[p522] x0obj unreadable @ %p\n", (void *)x0);
+  /* Caller object from 0x10d3824(): x19 saved at e344c0 entry, arr +0x34E0, cnt +0x34F0. */
+  uintptr_t co = (uintptr_t)nx_p522_v[2];
+  if (co && nx365_readable(co + 0x34E0u, 0x18)) {
+    uint64_t arr = *(volatile uint64_t *)(co + 0x34E0u);
+    uint64_t cnt = *(volatile uint64_t *)(co + 0x34F0u);
+    fprintf(f, "[p522] callobj %p arr=%llx cnt=%llu\n", (void *)co,
+            (unsigned long long)arr, (unsigned long long)cnt);
+    if (arr && nx365_readable((uintptr_t)arr, 8 * 8)) {
+      uint64_t lim = cnt > 8 ? 8 : cnt;
+      for (uint64_t k = 0; k < lim; k++) {
+        uint64_t p = *(volatile uint64_t *)((uintptr_t)arr + 8u * (uintptr_t)k);
+        uint64_t c = 0;
+        if (p && nx365_readable((uintptr_t)p + 16u, 8)) c = *(volatile uint64_t *)((uintptr_t)p + 16u);
+        fprintf(f, "[p522] callitem[%llu]=%llx cnt=%llu\n", (unsigned long long)k,
+                (unsigned long long)p, (unsigned long long)c);
+      }
+    }
+  } else fprintf(f, "[p522] callobj unreadable @ %p\n", (void *)co);
+  /* Body item object (x0 at e344c0 with count != 0). */
+  uintptr_t bi = (uintptr_t)nx_p522_v[4];
+  if (bi && nx365_readable(bi, 0x40)) {
+    char b[160]; int n = 0;
+    for (int k = 0; k < 8; k++) {
+      uint64_t v = *(volatile uint64_t *)(bi + 8u * (uintptr_t)k);
+      n += snprintf(b + n, sizeof b - (size_t)n, " %llx", (unsigned long long)v);
+    }
+    fprintf(f, "[p522] bodyobj %p:%s\n", (void *)bi, b);
   }
   fflush(f);
 }
@@ -9167,7 +9435,7 @@ static int nx_patch_libunity(uintptr_t ub) {
     }
   }
   nx_jobcount_install(ub);   /* Build #120: hook job push/schedule/complete entries */
-  nx_pat521_install(ub);     /* #521: count calls in the frame-1 init loop (e33aec/e344c0) */
+  nx_pat522_install(ub);     /* #522: fixed counters + e344c0 entry hook for frame-1 init loop */
   nx_guard155_install(ub);   /* Build #155: guard trampoline (AFTER branch forces) */
   nx_msg311_install(ub);     /* Build #311/#313: drop NULL message-registry entries */
   nx_msg315_install(ub);     /* Build #315: compact the array right before the sort */
