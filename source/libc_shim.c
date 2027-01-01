@@ -416,6 +416,8 @@ void futex_dump_slots(FILE *f) {
  * short enough that a permanently undriven wait stops lying in under a
  * fifth of a second. */
 #define FUTEX_ASSIST_LIMIT 16u
+/* #519: assist count at which the one-shot deep stuck scan runs (~2.5 s). */
+#define DIAG518_ASSIST 256u
 
 /* ---------------------------------------------------------------------------
  * Build #419: name the producers a stuck waiter is missing.
@@ -1059,6 +1061,17 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
                           (unsigned long long)(ns / 1000000ULL),
                           __builtin_return_address(0), __builtin_return_address(1),
                           __builtin_return_address(2), __builtin_return_address(3));
+            }
+            /* #519: #518 fired the deep scan at assist 17, which is only
+             * 160 ms into a normal startup wait (GC helper during metadata
+             * load) and crashed the waiter instead of helping. Wait until
+             * the wait is proven long-stuck (~2.5 s) before scanning. */
+            if (assists == DIAG518_ASSIST) {
+              fxstuck_note((const void *)uaddr);
+              debugPrintf("[fxstuck] ua=%p val=%d tid=%d long assist=%u callers=%p,%p,%p,%p\n",
+                          (void *)uaddr, val, gettid_fake(), assists,
+                          __builtin_return_address(0), __builtin_return_address(1),
+                          __builtin_return_address(2), __builtin_return_address(3));
               diag518_stuck((const void *)uaddr, val);
             }
             errno = ETIMEDOUT; ret = -1;
@@ -1152,6 +1165,14 @@ static long futex_impl(volatile int32_t *uaddr, int op, int val, const struct ti
             fxstuck_note((const void *)uaddr);
             debugPrintf("[fxstuck] ua=%p val=%d tid=%d cycle=inf callers=%p,%p,%p,%p\n",
                         (void *)uaddr, val, gettid_fake(),
+                        __builtin_return_address(0), __builtin_return_address(1),
+                        __builtin_return_address(2), __builtin_return_address(3));
+          }
+          /* #519: scan only a wait that is proven long-stuck (see timed path). */
+          if (assists == DIAG518_ASSIST) {
+            fxstuck_note((const void *)uaddr);
+            debugPrintf("[fxstuck] ua=%p val=%d tid=%d long assist=%u callers=%p,%p,%p,%p\n",
+                        (void *)uaddr, val, gettid_fake(), assists,
                         __builtin_return_address(0), __builtin_return_address(1),
                         __builtin_return_address(2), __builtin_return_address(3));
             diag518_stuck((const void *)uaddr, val);

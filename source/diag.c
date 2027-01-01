@@ -1308,6 +1308,23 @@ void diag426_add_stack(void *buf, void *top) {
   g_thr426_n++;
 }
 
+/* #519: check that [p, p+n) is readable without faulting. The stack scan
+ * below must never touch an unmapped page: #518 faulted at 0x4cdad79000, one
+ * page past the waiting thread's stack top (buf=0x4cdad38000..0x4cdad78000). */
+static int st519_readable(uintptr_t p, size_t n) {
+  while (n) {
+    MemoryInfo mi; u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)p))) return 0;
+    if (!(mi.perm & Perm_R)) return 0;
+    uintptr_t end = (uintptr_t)mi.addr + mi.size;
+    if (end <= p) return 0;
+    size_t chunk = end - p;
+    if (chunk > n) chunk = n;
+    p += chunk; n -= chunk;
+  }
+  return 1;
+}
+
 /* #518: dump the calling thread's own active return addresses and the
  * words around a futex that escalated to a stuck wait. Called from the wait
  * path itself (so the caller frames are the live engine chain). */
@@ -1352,13 +1369,21 @@ void diag518_stuck(const void *ua, int val) {
   uintptr_t sp = 0;
   __asm__ volatile ("mov %0, sp" : "=r" (sp));
   uintptr_t s0 = sp & ~7ull;
+  uintptr_t stop = s0 + 0x4000u;
+  { int si = diag426_find_stack(s0);
+    if (si >= 0 && (uintptr_t)g_thr426[si].top > s0 &&
+        (uintptr_t)g_thr426[si].top < stop)
+      stop = (uintptr_t)g_thr426[si].top & ~7ull; }
+  debugPrintf("[st518] stack scan sp=%p stop=%p\n", (void *)s0, (void *)stop);
   int shown = 0;
-  for (uintptr_t q = s0; q < s0 + 0x2000u && shown < 16; q += 8) {
+  for (uintptr_t q = s0; q < stop && shown < 24; q += 8) {
+    if (!st519_readable(q, 8)) { debugPrintf("[st518] stack scan unreadable @ %p -> stop\n", (void *)q); break; }
     uint64_t v = *(volatile uint64_t *)q;
     if (v < 0x1000 || (v & 3)) continue;
     if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
     MemoryInfo pmi; u32 ppi;
     if (R_FAILED(svcQueryMemory(&pmi, &ppi, v - 4)) || !(pmi.perm & Perm_R)) continue;
+    if (!st519_readable((uintptr_t)(v - 4), 4)) continue;
     uint32_t prev = *(volatile uint32_t *)(uintptr_t)(v - 4);
     int is_bl  = (prev & 0xFC000000u) == 0x94000000u;
     int is_blr = (prev & 0xFFFFFC1Fu) == 0xD63F0000u;
