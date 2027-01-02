@@ -8172,6 +8172,111 @@ static void nx_bm514_install(uintptr_t ib) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #524: bad-mode OOM crash in the il2cpp GC scan loop.
+ *
+ * runs/b523log (xdraw.log, tid 1099 Unity Main Thread, stack rooted at
+ * nativeInjectEvent):
+ *   desc=0x101 pc=libil2cpp.so+0x2c56a40 far=0x42aadc00360d1778 esr=92000004
+ *   ins+0 ldr x8,[x8]; x8=0x42aadc00360d1778, x10=[x23]=0x42aadc00360d1770,
+ *   x23=0x600409e920, x21=0x6001952be0, old x8=0xffffffffffffffeb (-21).
+ *
+ * 0x2c56a30..0x2c56a44 is the tagged-pointer path of the scan loop:
+ *   ldr x10,[x23]; cbz x10,skip; sub x8,x10,x8; sub x8,x8,#0xd;
+ *   ldr x8,[x8]; cbnz x8,loop
+ * With x8=-0x15 the computed address is [x23]+8 = 0x42aadc00360d1778, not a
+ * 39-bit user address at all (Switch user VA is 0..0x7fffffffff), so the load
+ * faults.  Same run: heap 2676/120 MB, 4 fallback blocks, two 105 MB
+ * libil2cpp symbolication maps failed (memalign FAILED).
+ *
+ * Guard: at 0x2c56a3c compute the same address; if it is not a 39-bit user
+ * address, log and take the exit stock takes when [x8]==0
+ * (sub x21,x21,#0x10; b 0x2c56d78) instead of dereferencing it.  Canonical
+ * addresses replay stock (ldr; zero -> skip exit, nonzero -> 0x2c56a10).
+ * ------------------------------------------------------------------------- */
+volatile uint64_t nx_gc524_n;
+volatile uint64_t nx_gc524_v[8];   /* ptr, base, obj, sp, x19, x20, lr */
+volatile uint64_t nx_gc524_loop10, nx_gc524_loopd78;
+__attribute__((used, noinline)) static void nx_gc524_bad(uint64_t ptr, uint64_t base,
+                                                         uint64_t obj, uint64_t spv,
+                                                         uint64_t x19, uint64_t x20,
+                                                         uint64_t lr) {
+  extern int gettid_fake(void);
+  uint64_t n = ++nx_gc524_n;
+  nx_gc524_v[0] = ptr;  nx_gc524_v[1] = base; nx_gc524_v[2] = obj;
+  nx_gc524_v[3] = spv;  nx_gc524_v[4] = x19;  nx_gc524_v[5] = x20;
+  nx_gc524_v[6] = lr;
+  if (n <= 16u || (n & 255u) == 0u)
+    debugPrintf("[gc524] BAD#%llu tid=%d ptr=%llx base=%llx obj=%llx sp=%llx x19=%llx x20=%llx lr=%llx -> skip mark entry\n",
+                (unsigned long long)n, gettid_fake(),
+                (unsigned long long)ptr, (unsigned long long)base,
+                (unsigned long long)obj, (unsigned long long)spv,
+                (unsigned long long)x19, (unsigned long long)x20,
+                (unsigned long long)lr);
+}
+__attribute__((naked)) static void nx_tramp_gc524(void) {
+  __asm__ volatile(
+    "sub x8, x8, #0xd\n"
+    "lsr x11, x8, #39\n"
+    "cbnz x11, 1f\n"
+    "ldr x8, [x8]\n"
+    "cbz x8, 2f\n"
+    "adrp x16, nx_gc524_loop10\n"
+    "ldr x16, [x16, :lo12:nx_gc524_loop10]\n"
+    "br x16\n"
+    "2:\n"
+    "sub x21, x21, #0x10\n"
+    "adrp x16, nx_gc524_loopd78\n"
+    "ldr x16, [x16, :lo12:nx_gc524_loopd78]\n"
+    "br x16\n"
+    "1:\n"
+    "sub sp, sp, #0xb0\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x9, [sp, #64]\n"
+    "stp x10, x11, [sp, #80]\n"
+    "stp x12, x13, [sp, #96]\n"
+    "stp x14, x15, [sp, #112]\n"
+    "str x16, [sp, #128]\n"
+    "str x17, [sp, #136]\n"
+    "str x18, [sp, #144]\n"
+    "str x30, [sp, #152]\n"
+    "mov x0, x8\n"
+    "mov x1, x10\n"
+    "mov x2, x23\n"
+    "mov x3, x21\n"
+    "mov x4, x19\n"
+    "mov x5, x20\n"
+    "mov x6, x30\n"
+    "bl nx_gc524_bad\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x8, x9, [sp, #64]\n"
+    "ldp x10, x11, [sp, #80]\n"
+    "ldp x12, x13, [sp, #96]\n"
+    "ldp x14, x15, [sp, #112]\n"
+    "ldr x16, [sp, #128]\n"
+    "ldr x17, [sp, #136]\n"
+    "ldr x18, [sp, #144]\n"
+    "ldr x30, [sp, #152]\n"
+    "add sp, sp, #0xb0\n"
+    "sub x21, x21, #0x10\n"
+    "adrp x16, nx_gc524_loopd78\n"
+    "ldr x16, [x16, :lo12:nx_gc524_loopd78]\n"
+    "br x16\n"
+  );
+}
+static void nx_gc524_install(uintptr_t ib) {
+  static const uint32_t exp[4] = { 0xd1003508u, 0xf9400108u, 0xb5fffe68u, 0xd10042b5u };
+  nx_gc524_loop10  = ib + 0x2c56a10u;
+  nx_gc524_loopd78 = ib + 0x2c56d78u;
+  nx_rmw442_install_one(ib, 0x2c56a3cu, exp, (void *)nx_tramp_gc524, "gc524");
+}
+
+/* ---------------------------------------------------------------------------
  * Build #455: NULL pointer read in 0xe60258 (loaded resource object).
  *
  * runs/b454log (xdraw.log):
@@ -9507,6 +9612,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_dc479_install((uintptr_t)il2cpp_mod.load_virtbase); /* #479: Dictionary.Clear on a corrupt dict */
   nx_cb480_install((uintptr_t)il2cpp_mod.load_virtbase); /* #480: guard the deserialization callback that owns the dict */
   nx_bm514_install((uintptr_t)il2cpp_mod.load_virtbase); /* #514: guard bad-mode cleanup crash at il2cpp+0x5bc5b6c */
+  nx_gc524_install((uintptr_t)il2cpp_mod.load_virtbase); /* #524: non-user address in il2cpp GC scan -> skip entry */
   nx_null455_install(ub);    /* #455: NULL byte ptr in resource object 0xe60258 */
   nx_rs456_install(ub);      /* #456: archive status / lookup in resource loader f8537c */
   nx_ly506_install(ub);      /* #506: key/cache/{fid,path} of the failing persistent lookup */

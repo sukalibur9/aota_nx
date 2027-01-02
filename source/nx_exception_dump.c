@@ -676,6 +676,23 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
       if (r->klass && xd_readable(r->klass, 0x40)) xd_dump_range("KLS479", r->klass, 0x40);
     }
   }
+  /* #524: the il2cpp GC marker's non-user-address skips, so the last one is
+   * visible even when its debug line was lost behind the fault. */
+  {
+    extern volatile uint64_t nx_gc524_n;
+    extern volatile uint64_t nx_gc524_v[8];
+    if (nx_gc524_n) {
+      bs("[xd] gc524 n="); bdec((long long)nx_gc524_n, 0, '0', 0, 0);
+      bs(" ptr="); bhex((u64)nx_gc524_v[0], 16);
+      bs(" base="); bhex((u64)nx_gc524_v[1], 16);
+      bs(" obj="); bhex((u64)nx_gc524_v[2], 16);
+      bs(" sp="); bhex((u64)nx_gc524_v[3], 16);
+      bs(" x19="); bhex((u64)nx_gc524_v[4], 16);
+      bs(" x20="); bhex((u64)nx_gc524_v[5], 16);
+      bs(" lr="); bhex((u64)nx_gc524_v[6], 16);
+      bs("\n");
+    }
+  }
   bs("[xd] ============== END EXCEPTION DUMP ==============\n");
 
   xd_finish();
