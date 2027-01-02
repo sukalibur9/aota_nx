@@ -3295,6 +3295,102 @@ static void nx_as517_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #527: hash-map grow with a garbage count after the asset stream
+ * desynced (#526).
+ *
+ * runs/b526log (xdraw.log):
+ *   [xd] faulting thread tid=1671 (Loading.PreloadManager)
+ *   [xd] desc=0x101 pc=sdmc:/switch/aota/libunity.so+0x72eb00 far=0x20 esr=92000045
+ *   [xd] lr=sdmc:/switch/aota/libunity.so+0x72ead8
+ *   x0=0 x19=0x3c23d70a x20=0x4e77110448 x22=0
+ * pc = libunity+0x72eb00 = `strh w10,[x9]` with x9 = x22*0x28 + [x20] + 0x20
+ * (far=0x20 because the map's entries base [x20] was NULL after the 40 GB
+ * grow failed with OOM).  0x72eaac is the shared 0x28-byte-entry map grow:
+ *   0x72eaac str x30,[sp,#-48]! ; stp x22,x21 ; stp x20,x19 ;
+ *   0x72eab8 ldp x22,x8,[x0,#16] ; ... ; 0x72eacc bl 0x72eb7c (grow)
+ *   0x72ead8 str x19,[x20,#16] ; clear entries old..new
+ * Caller 0xf3bd68 (`bl 0x72eaac`) reads a u32 count from its stream at
+ * 0xf3bd44 and passes it as the new count (w2=1).  In #526 the desynced
+ * stream gave count 0x3c23d70a (from the Resource stream text), the grow
+ * failed, [x20] stayed NULL and the init loop wrote NULL+0x20.
+ *
+ * Guard at entry 0x72eaac: if new count > 2M entries (80 MB of 0x28 bytes)
+ * log [ht527] and return without touching the map.  Callers reload [vec+16]
+ * (old count, 0 here) and take their own cbz -> skip the entry loop.
+ * Normal counts replay the four displaced words unchanged.
+ * --------------------------------------------------------------------------- */
+volatile uint64_t nx_ht527_cont;       /* -> libunity+0x72eabc */
+__attribute__((used)) static unsigned nx_ht527_hits;
+__attribute__((used, noinline)) int nx_ht527_grow(uint64_t map, uint64_t newcnt,
+                                                        uint64_t lr) {
+  if (newcnt <= 0x00200000ull) return 0;
+  unsigned n = ++nx_ht527_hits;
+  if (n > 8u && (n & 63u) != 0u) return 1;
+  uint64_t base = 0, cnt = 0, cap = 0;
+  if (map && nx365_readable((uintptr_t)map, 32)) {
+    base = *(volatile uint64_t *)(uintptr_t)map;
+    cnt  = *(volatile uint64_t *)(uintptr_t)(map + 16);
+    cap  = *(volatile uint64_t *)(uintptr_t)(map + 24);
+  }
+  debugPrintf("[ht527] implausible hash-map grow #%u map=%p new=%llu base=%p count=%llu cap=%llu lr=%p -> skipped\n",
+              n, (void *)(uintptr_t)map, (unsigned long long)newcnt,
+              (void *)(uintptr_t)base, (unsigned long long)cnt,
+              (unsigned long long)cap, (void *)(uintptr_t)lr);
+  return 1;
+}
+__attribute__((naked)) static void nx_tramp_ht527(void) {
+  __asm__ volatile(
+    "sub sp, sp, #80\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "mov x2, x30\n"                      /* caller lr */
+    "bl nx_ht527_grow\n"
+    "mov w9, w0\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x0, x1, [sp], #80\n"
+    "cbnz w9, .Lht527_skip\n"
+    "str x30, [sp, #-48]!\n"              /* displaced 0x72eaac */
+    "stp x22, x21, [sp, #16]\n"           /* displaced 0x72eab0 */
+    "stp x20, x19, [sp, #32]\n"           /* displaced 0x72eab4 */
+    "ldp x22, x8, [x0, #16]\n"            /* displaced 0x72eab8 */
+    "adrp x16, nx_ht527_cont\n"
+    "ldr x16, [x16, :lo12:nx_ht527_cont]\n"
+    "br x16\n"
+    ".Lht527_skip:\n"
+    "ret\n"
+  );
+}
+#define NX_HT527_VA 0x72eaacu
+static void nx_ht527_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf81d0ffeu, 0xa90157f6u, 0xa9024ff4u, 0xa9412016u };
+  uint32_t cur[4];
+  for (int i = 0; i < 4; i++)
+    cur[i] = *(volatile uint32_t *)(ub + NX_HT527_VA + 4u * (uint32_t)i);
+  if (memcmp(cur, exp, sizeof cur) != 0) {
+    debugPrintf("[ht527] SKIP: map-grow prologue mismatch (have 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+                cur[0], cur[1], cur[2], cur[3]);
+    return;
+  }
+  nx_ht527_cont = ub + 0x72eabcu;
+  uint32_t patch[4] = {
+    0x58000050u,  /* ldr x16, [pc, #8] */
+    0xd61f0200u,  /* br x16 */
+    (uint32_t)(uintptr_t)nx_tramp_ht527,
+    (uint32_t)((uintptr_t)nx_tramp_ht527 >> 32),
+  };
+  so_patch_code((void *)(ub + NX_HT527_VA), patch, sizeof patch);
+  debugPrintf("[ht527] hooked hash-map grow @ %p -> tramp %p cont %p\n",
+              (void *)(ub + NX_HT527_VA), (void *)nx_tramp_ht527,
+              (void *)nx_ht527_cont);
+}
+
+/* ---------------------------------------------------------------------------
  * Build #491: the same desynced-stream garbage count, at the 24-byte vector
  * reader (libunity+0xf3f85c).
  *
@@ -9591,6 +9687,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_as420_install(ub);      /* #420: memcpy from a NULL array in 0xf3b7f0 */
   nx_as516_install(ub);      /* #516: clamp garbage u32-array count before array_new */
   nx_as517_install(ub);      /* #517: clamp garbage u32-vector count in shared reader 75a25c */
+  nx_ht527_install(ub);      /* #527: skip 40 GB hash-map grow when the stream desynced */
   nx_sc421_install(ub);      /* #421: who asks for a class and gets NULL */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */
