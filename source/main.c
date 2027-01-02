@@ -3391,6 +3391,109 @@ static void nx_ht527_install(uintptr_t ub) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build #529: NULL-vtable virtual call in the PreloadManager finalize path
+ * after the bad-mode desync (#528).
+ *
+ * runs/b528log (xdraw.log):
+ *   [xd] faulting thread tid=2108 (Loading.PreloadManager)
+ *   [xd] desc=0x101 pc=libunity.so+0xf85b6c far=0x20 esr=92000005
+ *   [xd] lr=libunity.so+0xf85b60
+ *   x0=0x40484e9a30 x8=0 x23/x24/x28=0x4048071840
+ * pc = libunity+0xf85b6c = `ldr x8,[x8,#32]` after `ldr x8,[x0]`; [x0]
+ * (the object's vtable) was 0.  0xf85b14 is the job finalize:
+ *   0xf85b5c bl f84bb8 ; 0xf85b60 ldr x23,[sp,#8] ; ldr x0,[x23,#32]
+ *   0xf85b68 ldr x8,[x0] ; 0xf85b6c ldr x8,[x8,#32] ; 0xf85b70 blr x8
+ *   0xf85b74 mov w8,#1 ; str x20,[x23,#24] ; strb w22,[x23,#40] ; ...
+ * The virtual call's return value is ignored (w8 is reloaded with #1 right
+ * after), so when the object / vtable / method slot is NULL or not code,
+ * log [pv529] and skip the call; the job is still marked done.
+ * ------------------------------------------------------------------------- */
+#define NX_PV529_VA 0xf85b60u
+static void nx_rmw442_install_one(uintptr_t ub, uint32_t va, const uint32_t exp[4],
+                                  void *tramp, const char *what);
+volatile uint64_t nx_pv529_cont;       /* -> libunity+0xf85b74 */
+typedef struct {
+  unsigned calls, bad;
+  uintptr_t job, obj, vt, vte, lr;
+  int tid;
+} nx_rec529_t;
+__attribute__((used)) static nx_rec529_t nx_rec529;
+__attribute__((used)) static unsigned nx_pv529_calls, nx_pv529_bad;
+const void *nx_rec529_ptr(void) { return (const void *)&nx_rec529; }
+extern int xd_exec_ok(uintptr_t addr);
+extern int gettid_fake(void);
+__attribute__((used, noinline)) int nx_pv529_check(uint64_t obj, uint64_t job,
+                                                  uint64_t lr) {
+  nx_pv529_calls++;
+  uint64_t vt = 0, vte = 0;
+  int ok = 0;
+  if (obj && nx365_readable((uintptr_t)obj, 8)) {
+    vt = *(volatile uint64_t *)(uintptr_t)obj;
+    if (vt && nx365_readable((uintptr_t)vt, 0x28)) {
+      vte = *(volatile uint64_t *)(uintptr_t)(vt + 0x20);
+      if (xd_exec_ok((uintptr_t)vte)) ok = 1;
+    }
+  }
+  if (!ok) {
+    unsigned b = ++nx_pv529_bad;
+    nx_rec529.calls = nx_pv529_calls; nx_rec529.bad = nx_pv529_bad;
+    nx_rec529.job = job; nx_rec529.obj = obj; nx_rec529.vt = vt;
+    nx_rec529.vte = vte; nx_rec529.lr = lr; nx_rec529.tid = gettid_fake();
+    if (b <= 16u || (b & 63u) == 0u)
+      debugPrintf("[pv529] bad vtable #%u job=%p obj=%p vt=%p vte=%p lr=%p tid=%d calls=%u bad=%u -> skip call\n",
+                  b, (void *)(uintptr_t)job, (void *)(uintptr_t)obj,
+                  (void *)(uintptr_t)vt, (void *)(uintptr_t)vte,
+                  (void *)(uintptr_t)lr, gettid_fake(), nx_pv529_calls, b);
+  }
+  return ok;
+}
+__attribute__((naked)) static void nx_tramp_pv529(void) {
+  __asm__ volatile(
+    "sub sp, sp, #96\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "ldr x23, [sp, #104]\n"        /* displaced 0xf85b60: [caller sp+8] */
+    "ldr x0, [x23, #32]\n"         /* displaced 0xf85b64 */
+    "mov x1, x23\n"
+    "mov x2, x30\n"
+    "bl nx_pv529_check\n"
+    "mov w9, w0\n"
+    "cbnz w9, .Lpv529_call\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "add sp, sp, #96\n"
+    "adrp x16, nx_pv529_cont\n"
+    "ldr x16, [x16, :lo12:nx_pv529_cont]\n"
+    "br x16\n"
+    ".Lpv529_call:\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldr x8, [x0]\n"               /* displaced 0xf85b68 */
+    "ldr x8, [x8, #32]\n"          /* displaced 0xf85b6c */
+    "blr x8\n"                      /* displaced 0xf85b70 */
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "add sp, sp, #96\n"
+    "adrp x16, nx_pv529_cont\n"
+    "ldr x16, [x16, :lo12:nx_pv529_cont]\n"
+    "br x16\n"
+  );
+}
+static void nx_pv529_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xf94007f7u, 0xf94012e0u, 0xf9400008u, 0xf9401108u };
+  nx_pv529_cont = ub + 0xf85b74u;
+  nx_rmw442_install_one(ub, NX_PV529_VA, exp, (void *)nx_tramp_pv529, "pv529");
+}
+
+/* ---------------------------------------------------------------------------
  * Build #491: the same desynced-stream garbage count, at the 24-byte vector
  * reader (libunity+0xf3f85c).
  *
@@ -7601,6 +7704,30 @@ __attribute__((used, noinline)) static void nx_rd478_pre(uint64_t file, uint64_t
                       nx495_build_seq, nx495_build_tid, waited,
                       (unsigned long long)e0, (unsigned long long)e6a,
                       (unsigned long long)e6, (unsigned long long)e7);
+        /* #529: once per file, count how many of the first 64 type entries
+         * already have the +0x3c hash (e7 >> 32): good #527 had them filled
+         * for the new file before the first object reads, bad #528 had 0. */
+        {
+          static uint64_t hseen[16];
+          int known = 0;
+          for (int i = 0; i < 16; i++) if (hseen[i] == file) { known = 1; break; }
+          if (!known) {
+            for (int i = 0; i < 16; i++) if (!hseen[i]) { hseen[i] = file; break; }
+            unsigned hashed = 0, nent = 0;
+            if (types) {
+              for (unsigned t = 0; t < 64u; t++) {
+                uintptr_t pe = (uintptr_t)types + (uint64_t)t * 0xe8u;
+                if (!nx365_readable(pe + 0x38u, 8)) break;
+                uint64_t q7 = *(volatile uint64_t *)(uintptr_t)(pe + 0x38u);
+                nent++;
+                if ((q7 >> 32) != 0) hashed++;
+              }
+            }
+            debugPrintf("[rd529] file=%p tidx=%u e7=%llx hashed=%u/%u tid=%d\n",
+                        (void *)(uintptr_t)file, tidx,
+                        (unsigned long long)e7, hashed, nent, mytid);
+          }
+        }
       }
     }
     static unsigned s_done;
@@ -9688,6 +9815,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_as516_install(ub);      /* #516: clamp garbage u32-array count before array_new */
   nx_as517_install(ub);      /* #517: clamp garbage u32-vector count in shared reader 75a25c */
   nx_ht527_install(ub);      /* #527: skip 40 GB hash-map grow when the stream desynced */
+  nx_pv529_install(ub);      /* #529: skip NULL-vtable virtual call in job finalize */
   nx_sc421_install(ub);      /* #421: who asks for a class and gets NULL */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */

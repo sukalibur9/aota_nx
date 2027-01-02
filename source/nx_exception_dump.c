@@ -726,6 +726,27 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
       if (r->klass && xd_readable(r->klass, 0x40)) xd_dump_range("KLS479", r->klass, 0x40);
     }
   }
+  /* #529: snapshot from the NULL-vtable virtual call guard (main.c). */
+  {
+    typedef struct {
+      unsigned calls, bad;
+      uintptr_t job, obj, vt, vte, lr;
+      int tid;
+    } Rec529;
+    extern const void *nx_rec529_ptr(void);
+    const Rec529 *r = (const Rec529 *)nx_rec529_ptr();
+    if (r && r->calls) {
+      bs("[xd] pv529 calls="); bdec((long long)r->calls, 0, '0', 0, 0);
+      bs(" bad="); bdec((long long)r->bad, 0, '0', 0, 0);
+      bs(" job="); bhex((u64)r->job, 16);
+      bs(" obj="); bhex((u64)r->obj, 16);
+      bs(" vt="); bhex((u64)r->vt, 16);
+      bs(" vte="); bhex((u64)r->vte, 16);
+      bs(" lr="); bhex((u64)r->lr, 16);
+      bs(" tid="); bdec((long long)r->tid, 0, '0', 0, 0);
+      bs("\n");
+    }
+  }
   /* #524: the il2cpp GC marker's non-user-address skips, so the last one is
    * visible even when its debug line was lost behind the fault. */
   {
