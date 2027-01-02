@@ -70,10 +70,13 @@ static int xd_nested_breaks;   /* #331: breaks taken from the nested path */
 /* #525: two threads can fault at almost the same moment. Test #524's nested
  * handler ran on a second thread and wrote its line through xd_raw_write at
  * the SAME file offset as the first handler's beacon, overwriting the beacon
- * (the first fault's identity was lost). The file offset and the FsFile are
- * therefore serialized, and the first fault's context is snapshotted here so
- * the nested line can print BOTH faults. */
-static volatile int xd_io_busy;   /* spin lock around xd_rf / xd_rf_off */
+ * (the first fault's identity was lost). The first fault's context is
+ * snapshotted here so the nested line can print BOTH faults.
+ * #526: test #525 deadlocked in the #525 spin lock before frame 0: the lock
+ * was held across fsFileWrite (blocking IPC), and a busy-spin with no yield
+ * starved the holder on the same core. Never hold a spin lock across IPC:
+ * reserve a unique file offset with an atomic fetch_add instead, so two
+ * concurrent writers can never share an offset and nobody ever waits. */
 static volatile u64 xd_f_tid, xd_f_pc, xd_f_lr, xd_f_far, xd_f_esr, xd_f_sp, xd_f_x0;
 static volatile int xd_f_ready;
 
@@ -102,21 +105,18 @@ static s64    xd_rf_off;
 
 static int xd_raw_ok(void) { return xd_rf_ok && !xd_rf_dead; }
 
-/* 0 = delivered and flushed, -1 = unusable for the rest of the run */
+/* 0 = delivered and flushed, -1 = unusable for the rest of the run.
+ * #526: lock-free. The offset is reserved atomically BEFORE the write, so
+ * concurrent writers (including the nested handler) each get their own
+ * non-overlapping bytes and no thread ever spins on another's IPC. */
 static int xd_raw_write(const char *p, size_t n) {
-  while (__atomic_test_and_set(&xd_io_busy, __ATOMIC_ACQUIRE)) { }
-  int rc;
-  if (!xd_raw_ok() || !n) {
-    rc = xd_raw_ok() ? 0 : -1;
-  } else if (R_FAILED(fsFileWrite(&xd_rf, xd_rf_off, p, n, FsWriteOption_Flush))) {
+  if (!xd_raw_ok() || !n) return xd_raw_ok() ? 0 : -1;
+  s64 off = __atomic_fetch_add(&xd_rf_off, (s64)n, __ATOMIC_SEQ_CST);
+  if (R_FAILED(fsFileWrite(&xd_rf, off, p, n, FsWriteOption_Flush))) {
     xd_rf_dead = 1;
-    rc = -1;
-  } else {
-    xd_rf_off += (s64)n;
-    rc = 0;
+    return -1;
   }
-  __atomic_clear(&xd_io_busy, __ATOMIC_RELEASE);
-  return rc;
+  return 0;
 }
 
 static Thread xd_thr;
@@ -477,7 +477,8 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
     xd_nested_breaks++;
     char nb[768];
     size_t k = 0;
-    for (int i = 0; i < 20000 && !__atomic_load_n(&xd_f_ready, __ATOMIC_ACQUIRE); i++) { }
+    for (int i = 0; i < 2000 && !__atomic_load_n(&xd_f_ready, __ATOMIC_ACQUIRE); i++)
+      svcSleepThread(1000000ULL);   /* #526: yield, never busy-spin */
     nb_str(nb, &k, sizeof nb, "\n[xd] ==== nested exception inside handler ====\n");
     nb_str(nb, &k, sizeof nb, "[xd] first tid="); nb_dec(nb, &k, sizeof nb, (long long)xd_f_tid);
     nb_str(nb, &k, sizeof nb, " pc="); nb_hex(nb, &k, sizeof nb, xd_f_pc, 16);
