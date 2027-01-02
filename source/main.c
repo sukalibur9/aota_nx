@@ -3472,7 +3472,7 @@ __attribute__((naked)) static void nx_tramp_pv529(void) {
     "ldr x16, [x16, :lo12:nx_pv529_cont]\n"
     "br x16\n"
     ".Lpv529_call:\n"
-    "ldp x0, x1, [sp, #0]\n"
+    "ldr x0, [x23, #32]\n"          /* 0xf85b64 value: x0 = obj, not saved x0 */
     "ldr x8, [x0]\n"               /* displaced 0xf85b68 */
     "ldr x8, [x8, #32]\n"          /* displaced 0xf85b6c */
     "blr x8\n"                      /* displaced 0xf85b70 */
@@ -3491,6 +3491,66 @@ static void nx_pv529_install(uintptr_t ub) {
   static const uint32_t exp[4] = { 0xf94007f7u, 0xf94012e0u, 0xf9400008u, 0xf9401108u };
   nx_pv529_cont = ub + 0xf85b74u;
   nx_rmw442_install_one(ub, NX_PV529_VA, exp, (void *)nx_tramp_pv529, "pv529");
+}
+
+/* ---------------------------------------------------------------------------
+ * Build #530: CustomRenderTextureManager::InitCustomRenderTextures shader
+ * lookup returned NULL (runs/b529log xdraw.log):
+ *   [xd] faulting thread tid=2260 (Unity Main Thread)
+ *   [xd] desc=0x101 pc=libunity.so+0xe73e3c far=0 esr=92000005
+ *   [xd] lr=libunity.so+0xe73e3c x20=0
+ *   ins+0 = f9400288 ldr x8,[x20]   (inside libunity+0xe73e0c)
+ * Caller libunity+0xd6a028 (function d69fec, strings show
+ * ./Runtime/Graphics/CustomRenderTextureManager.cpp / InitCustomRenderTextures):
+ *   bl e619d8  (look up shader "Hidden/BlitCopy" in the engine table)
+ *   w1=0x3d; w2=0; bl e73e0c   <- x0 = lookup result
+ * libunity+0xe73e0c saves x20=x0 then does `ldr x8,[x20]` at 0xe73e3c.
+ * #529 ran in bad mode (406 serialization layout errors) and the lookup
+ * returned NULL.  Guard the entry: when x0 is NULL, log [crt530] and return
+ * 0; otherwise replay the four displaced words and continue at 0xe73e1c.
+ * ------------------------------------------------------------------------- */
+#define NX_CRT530_VA 0xe73e0cu
+volatile uint64_t nx_crt530_cont;       /* -> libunity+0xe73e1c */
+__attribute__((used)) static unsigned nx_crt530_hits;
+__attribute__((used, noinline)) static void nx_crt530_null(uint64_t lr) {
+  unsigned n = ++nx_crt530_hits;
+  if (n <= 8u || (n & 63u) == 0u)
+    debugPrintf("[crt530] shader lookup NULL -> skip e73e0c, return 0 (lr=%p #%u)\n",
+                (void *)(uintptr_t)lr, n);
+}
+__attribute__((naked)) static void nx_tramp_crt530(void) {
+  __asm__ volatile(
+    "cbnz x0, .Lcrt530_ok\n"
+    "sub sp, sp, #96\n"
+    "stp x0, x1, [sp, #0]\n"
+    "stp x2, x3, [sp, #16]\n"
+    "stp x4, x5, [sp, #32]\n"
+    "stp x6, x7, [sp, #48]\n"
+    "stp x8, x30, [sp, #64]\n"
+    "mov x0, x30\n"
+    "bl nx_crt530_null\n"
+    "ldp x0, x1, [sp, #0]\n"
+    "ldp x2, x3, [sp, #16]\n"
+    "ldp x4, x5, [sp, #32]\n"
+    "ldp x6, x7, [sp, #48]\n"
+    "ldp x8, x30, [sp, #64]\n"
+    "add sp, sp, #96\n"
+    "mov x0, xzr\n"
+    "ret\n"
+    ".Lcrt530_ok:\n"
+    "stp x30, x21, [sp, #-32]!\n"    /* displaced 0xe73e0c */
+    "stp x20, x19, [sp, #16]\n"     /* displaced 0xe73e10 */
+    "mov w19, w1\n"                  /* displaced 0xe73e14 */
+    "mov x20, x0\n"                  /* displaced 0xe73e18 */
+    "adrp x16, nx_crt530_cont\n"
+    "ldr x16, [x16, :lo12:nx_crt530_cont]\n"
+    "br x16\n"
+  );
+}
+static void nx_crt530_install(uintptr_t ub) {
+  static const uint32_t exp[4] = { 0xa9be57feu, 0xa9014ff4u, 0x2a0103f3u, 0xaa0003f4u };
+  nx_crt530_cont = ub + 0xe73e1cu;
+  nx_rmw442_install_one(ub, NX_CRT530_VA, exp, (void *)nx_tramp_crt530, "crt530");
 }
 
 /* ---------------------------------------------------------------------------
@@ -9816,6 +9876,7 @@ static int nx_patch_libunity(uintptr_t ub) {
   nx_as517_install(ub);      /* #517: clamp garbage u32-vector count in shared reader 75a25c */
   nx_ht527_install(ub);      /* #527: skip 40 GB hash-map grow when the stream desynced */
   nx_pv529_install(ub);      /* #529: skip NULL-vtable virtual call in job finalize */
+  nx_crt530_install(ub);     /* #530: NULL shader lookup in InitCustomRenderTextures */
   nx_sc421_install(ub);      /* #421: who asks for a class and gets NULL */
   nx_es370_install(ub);      /* Build #370: table with no bucket array = not found */
   nx_q372_install(ub);       /* #372/#379: a null queue callback is a no-op (all 16 copies) */

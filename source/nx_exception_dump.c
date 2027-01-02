@@ -370,7 +370,13 @@ int xd_exec_ok(uintptr_t addr) {
   if (!addr || (addr & 3u)) return 0;
   MemoryInfo mi; u32 pi;
   if (R_FAILED(svcQueryMemory(&mi, &pi, addr))) return 0;
-  if (mi.type != MemType_CodeStatic && mi.type != MemType_CodeMutable) return 0;
+  /* #530: .so modules are mapped by so_util.c with svcMapProcessCodeMemory,
+   * so their code pages report MemType_ModuleCodeStatic(8)/ModuleCodeMutable(9),
+   * not CodeStatic(3)/CodeMutable(4).  #529 pv529 flagged every libunity
+   * method slot as "not code" because of this. */
+  if (mi.type != MemType_CodeStatic && mi.type != MemType_CodeMutable &&
+      mi.type != MemType_ModuleCodeStatic && mi.type != MemType_ModuleCodeMutable)
+    return 0;
   if (!(mi.perm & Perm_X)) return 0;
   return addr < (uintptr_t)mi.addr + mi.size ? 1 : 0;
 }
