@@ -1224,6 +1224,8 @@ static void main_stack_note(void) {
   }
 }
 
+static int st519_readable(uintptr_t p, size_t n);   /* #528: defined in the #426 section */
+
 static int stk402_scan(void) {
   g_stk402_n = 0;
   g_stk422_skip = 0;
@@ -1238,6 +1240,15 @@ static int stk402_scan(void) {
    * candidates are the live outermost frames above the current SP. */
   for (uint64_t a = hi; a > lo && g_stk402_n < DIAG402_MAX; ) {
     a -= 8;
+    /* #528: stack ranges can contain unmapped pages (#527 faulted in
+     * diag426_dump at 0x18c3ae8000 inside its 256 KB stack buffer). Check
+     * before every read; on a hole jump to the page below it. */
+    if (!st519_readable((uintptr_t)a, 8)) {
+      uint64_t pg = a & ~0xfffull;
+      if (pg == 0) break;
+      a = pg;
+      continue;
+    }
     uint64_t v = *(const uint64_t *)(uintptr_t)a;
     if (v < 0x1000 || (v & 3)) continue;
     if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
@@ -1415,22 +1426,30 @@ void diag426_dump(FILE *f) {
     }
     fprintf(f, "[thr426] s%02u name=%s\n", s, tname[0] ? tname : "?");
     int shown = 0;
-    for (uintptr_t a = lo; a + 8 <= top && shown < 16; a += 8) {
+    for (uintptr_t a = lo; a + 8 <= top && shown < 16; ) {
+      /* #528: skip unmapped pages inside a registered stack (see #527). */
+      if (!st519_readable(a, 8)) {
+        uintptr_t nx = (a & ~0xfffull) + 0x1000ull;
+        if (nx <= a) break;
+        a = nx;
+        continue;
+      }
       uint64_t v = *(const uint64_t *)a;
-      if (v < 0x1000 || (v & 3)) continue;
-      if (!so_find_module_by_addr((const void *)(uintptr_t)v)) continue;
+      if (v < 0x1000 || (v & 3)) { a += 8; continue; }
+      if (!so_find_module_by_addr((const void *)(uintptr_t)v)) { a += 8; continue; }
       { MemoryInfo pmi; u32 ppi;
         if (R_FAILED(svcQueryMemory(&pmi, &ppi, v - 4)) || !(pmi.perm & Perm_R))
-          continue; }
+          { a += 8; continue; } }
       uint32_t prev = *(const uint32_t *)(uintptr_t)(v - 4);
       int is_bl  = (prev & 0xFC000000u) == 0x94000000u;
       int is_blr = (prev & 0xFFFFFC1Fu) == 0xD63F0000u;
-      if (!is_bl && !is_blr) continue;
+      if (!is_bl && !is_blr) { a += 8; continue; }
       { char nm[40];
         resolve_addr(nm, sizeof nm, v);
         fprintf(f, "[thr426] s%02u #%d d=0x%05llx %s\n", s, shown,
                 (unsigned long long)(top - a), nm); }
       shown++;
+      a += 8;
     }
     if (!shown) fprintf(f, "[thr426] s%02u buf=0x%llx top=0x%llx no-frames\n",
                         s, (unsigned long long)(uintptr_t)g_thr426[s].buf,
