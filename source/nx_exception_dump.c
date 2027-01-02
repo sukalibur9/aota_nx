@@ -67,6 +67,15 @@ static size_t xd_len;
 static size_t xd_flushed;
 static volatile int xd_busy;   /* handler already running (reentrancy guard) */
 static int xd_nested_breaks;   /* #331: breaks taken from the nested path */
+/* #525: two threads can fault at almost the same moment. Test #524's nested
+ * handler ran on a second thread and wrote its line through xd_raw_write at
+ * the SAME file offset as the first handler's beacon, overwriting the beacon
+ * (the first fault's identity was lost). The file offset and the FsFile are
+ * therefore serialized, and the first fault's context is snapshotted here so
+ * the nested line can print BOTH faults. */
+static volatile int xd_io_busy;   /* spin lock around xd_rf / xd_rf_off */
+static volatile u64 xd_f_tid, xd_f_pc, xd_f_lr, xd_f_far, xd_f_esr, xd_f_sp, xd_f_x0;
+static volatile int xd_f_ready;
 
 static int xd_fd = -1;         /* sdmc:/switch/aota/xd.log, opened at boot */
 
@@ -95,13 +104,19 @@ static int xd_raw_ok(void) { return xd_rf_ok && !xd_rf_dead; }
 
 /* 0 = delivered and flushed, -1 = unusable for the rest of the run */
 static int xd_raw_write(const char *p, size_t n) {
-  if (!xd_raw_ok() || !n) return xd_raw_ok() ? 0 : -1;
-  if (R_FAILED(fsFileWrite(&xd_rf, xd_rf_off, p, n, FsWriteOption_Flush))) {
+  while (__atomic_test_and_set(&xd_io_busy, __ATOMIC_ACQUIRE)) { }
+  int rc;
+  if (!xd_raw_ok() || !n) {
+    rc = xd_raw_ok() ? 0 : -1;
+  } else if (R_FAILED(fsFileWrite(&xd_rf, xd_rf_off, p, n, FsWriteOption_Flush))) {
     xd_rf_dead = 1;
-    return -1;
+    rc = -1;
+  } else {
+    xd_rf_off += (s64)n;
+    rc = 0;
   }
-  xd_rf_off += (s64)n;
-  return 0;
+  __atomic_clear(&xd_io_busy, __ATOMIC_RELEASE);
+  return rc;
 }
 
 static Thread xd_thr;
@@ -401,6 +416,31 @@ static void xd_dump_range(const char *tag, uintptr_t base, size_t bytes) {
   }
 }
 
+/* #525: buffer-local formatter for the nested-fault path, so it never touches
+ * the shared xd_buf/xd_len that the first handler is still filling. */
+static void nb_str(char *b, size_t *k, size_t cap, const char *s) {
+  while (*s && *k + 1 < cap) b[(*k)++] = *s++;
+}
+static void nb_hex(char *b, size_t *k, size_t cap, u64 v, int digits) {
+  char d[16];
+  int n = 0;
+  if (!v) d[n++] = '0';
+  while (v) {
+    unsigned x = (unsigned)(v & 0xF);
+    d[n++] = (char)(x < 10 ? '0' + x : 'a' + x - 10);
+    v >>= 4;
+  }
+  for (int i = n; i < digits && *k + 1 < cap; i++) b[(*k)++] = '0';
+  while (n && *k + 1 < cap) b[(*k)++] = d[--n];
+}
+static void nb_dec(char *b, size_t *k, size_t cap, long long v) {
+  char d[24];
+  int n = 0;
+  if (v < 0) { nb_str(b, k, cap, "-"); v = -v; }
+  do { d[n++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+  while (n && *k + 1 < cap) b[(*k)++] = d[--n];
+}
+
 void __libnx_exception_handler(ThreadExceptionDump *ctx) {
   char b1[96], b2[96], b3[96];
 
@@ -424,41 +464,50 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
    * Deliver the partial buffer first -- the first pass never reaches xd_finish
    * on the fault path -- then name this pass's own context, so one run says
    * which of the two it was and where the handler stopped. */
-  if (xd_busy) {
-    /* #331: break ONCE, then park. Test #330 repeated the break, and every
-     * break re-enters this handler, so the report showed eight copies of the
-     * recursion instead of the fault. The record itself is on xdraw.log by
-     * now (raw channel); one break is enough to make creport write the file. */
+  int lost = __atomic_exchange_n(&xd_busy, 1, __ATOMIC_ACQ_REL);
+  if (lost) {
+    /* #525: two threads can fault at the same moment. Build this record in a
+     * local buffer (never the shared xd_buf) and write it through the locked
+     * raw channel, so the first handler's beacon is never overwritten. Print
+     * the FIRST fault's context too, then park -- the first handler finishes
+     * its dump and breaks. */
     if (xd_nested_breaks >= 1) {
       for (;;) svcSleepThread(1000000000ULL);
     }
     xd_nested_breaks++;
-    if (xd_len > XD_BUF_SIZE - 192) xd_len = XD_BUF_SIZE - 192;
-    if (xd_flushed > xd_len) xd_flushed = xd_len;
-    size_t had = xd_len;
-    bs("\n[xd] ==== nested exception inside handler ====\n");
-    bs("[xd] nested desc=0x"); bhex((u64)ctx->error_desc, 0);
-    bs(" pc="); bhex(ctx->pc.x, 16);
-    bs(" lr="); bhex(ctx->lr.x, 16);
-    bs(" far="); bhex(ctx->far.x, 16);
-    bs(" esr="); bhex((u64)ctx->esr, 8);
-    bs(" sp="); bhex(ctx->sp.x, 16);
-    bs(" x0="); bhex(ctx->cpu_gprs[0].x, 16);
-    bs(" dumped="); bdec((long long)had, 0, '0', 0, 0);
-    bs(" raw="); bdec(xd_raw_ok() ? 1 : 0, 0, '0', 0, 0);
-    bs("\n");
-    xd_flush_pending();
-    if (xd_raw_ok()) {         /* #331: only break when the record is on disk */
-      svcBreak(BreakReason_Panic, 0, 0);
-    }
+    char nb[768];
+    size_t k = 0;
+    for (int i = 0; i < 20000 && !__atomic_load_n(&xd_f_ready, __ATOMIC_ACQUIRE); i++) { }
+    nb_str(nb, &k, sizeof nb, "\n[xd] ==== nested exception inside handler ====\n");
+    nb_str(nb, &k, sizeof nb, "[xd] first tid="); nb_dec(nb, &k, sizeof nb, (long long)xd_f_tid);
+    nb_str(nb, &k, sizeof nb, " pc="); nb_hex(nb, &k, sizeof nb, xd_f_pc, 16);
+    nb_str(nb, &k, sizeof nb, " lr="); nb_hex(nb, &k, sizeof nb, xd_f_lr, 16);
+    nb_str(nb, &k, sizeof nb, " far="); nb_hex(nb, &k, sizeof nb, xd_f_far, 16);
+    nb_str(nb, &k, sizeof nb, " esr="); nb_hex(nb, &k, sizeof nb, xd_f_esr, 8);
+    nb_str(nb, &k, sizeof nb, " sp="); nb_hex(nb, &k, sizeof nb, xd_f_sp, 16);
+    nb_str(nb, &k, sizeof nb, " x0="); nb_hex(nb, &k, sizeof nb, xd_f_x0, 16);
+    nb_str(nb, &k, sizeof nb, "\n[xd] nested desc=0x"); nb_hex(nb, &k, sizeof nb, (u64)ctx->error_desc, 0);
+    nb_str(nb, &k, sizeof nb, " pc="); nb_hex(nb, &k, sizeof nb, ctx->pc.x, 16);
+    nb_str(nb, &k, sizeof nb, " lr="); nb_hex(nb, &k, sizeof nb, ctx->lr.x, 16);
+    nb_str(nb, &k, sizeof nb, " far="); nb_hex(nb, &k, sizeof nb, ctx->far.x, 16);
+    nb_str(nb, &k, sizeof nb, " esr="); nb_hex(nb, &k, sizeof nb, (u64)ctx->esr, 8);
+    nb_str(nb, &k, sizeof nb, " sp="); nb_hex(nb, &k, sizeof nb, ctx->sp.x, 16);
+    nb_str(nb, &k, sizeof nb, " x0="); nb_hex(nb, &k, sizeof nb, ctx->cpu_gprs[0].x, 16);
+    nb_str(nb, &k, sizeof nb, " dumped="); nb_dec(nb, &k, sizeof nb, (long long)xd_len);
+    nb_str(nb, &k, sizeof nb, " raw="); nb_dec(nb, &k, sizeof nb, xd_raw_ok() ? 1 : 0);
+    nb_str(nb, &k, sizeof nb, "\n");
+    (void)xd_raw_write(nb, k);
     for (;;) svcSleepThread(1000000000ULL);
   }
-  xd_busy = 1;
   xd_len = 0;
   xd_flushed = 0;
 
   u64 fault_tid = 0;
   svcGetThreadId(&fault_tid, CUR_THREAD_HANDLE);
+  xd_f_tid = fault_tid; xd_f_pc = ctx->pc.x; xd_f_lr = ctx->lr.x;
+  xd_f_far = ctx->far.x; xd_f_esr = (u64)ctx->esr; xd_f_sp = ctx->sp.x;
+  xd_f_x0 = ctx->cpu_gprs[0].x;
+  __atomic_store_n(&xd_f_ready, 1, __ATOMIC_RELEASE);
   bs("[xd] ================= USER EXCEPTION =================\n");
   bs("[xd] faulting thread tid="); bdec((long long)fault_tid, 0, '0', 0, 0);
   bs("\n");
